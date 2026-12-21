@@ -1,0 +1,8 @@
+target
+.git
+.agents
+docs
+tests
+scripts
+.env
+*.md

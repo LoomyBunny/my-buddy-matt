@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>my-buddy-matt</title>
+    <link rel="stylesheet" href="/static/styles.css">
+    <script src="/static/htmx.min.js" defer></script>
+    <script src="/static/app.js" defer></script>
+  </head>
+  <body hx-boost="true">
+    <header class="app-header">
+      <h1>my-buddy-matt</h1>
+      <span class="host-user">Host: {{ host_name }}</span>
+    </header>
+
+    <main id="content">
+      <section class="empty-library" aria-labelledby="empty-title">
+        <h2 id="empty-title">Your Library is empty</h2>
+        <p>
+          No playable Tracks are available yet. Add audio Media Files to
+          <code>{{ music_dir }}</code>, then restart the Instance.
+        </p>
+      </section>
+    </main>
+
+    <footer id="player" class="player" aria-label="Player">
+      <audio id="player-audio" preload="none"></audio>
+      <div class="player-controls">
+        <button id="player-toggle" type="button" disabled>Play</button>
+        <span id="player-track">No Track selected</span>
+      </div>
+    </footer>
+  </body>
+</html>

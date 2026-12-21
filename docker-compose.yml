@@ -1,0 +1,17 @@
+services:
+  my-buddy-matt:
+    image: ghcr.io/loomybunny/my-buddy-matt:latest
+    build: .
+    restart: unless-stopped
+    ports:
+      - "${PORT:-8080}:8080"
+    environment:
+      MUSIC_DIR: /music
+      DATA_DIR: /data
+      PORT: 8080
+    volumes:
+      - ./music:/music:ro
+      - my-buddy-matt-data:/data
+
+volumes:
+  my-buddy-matt-data:

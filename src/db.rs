@@ -1,0 +1,55 @@
+use std::path::Path;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
+use sqlx::SqlitePool;
+
+pub const DATABASE_FILENAME: &str = "app.db";
+
+pub async fn open(data_dir: &Path) -> Result<SqlitePool> {
+    std::fs::create_dir_all(data_dir)
+        .with_context(|| format!("failed to create data directory {}", data_dir.display()))?;
+
+    let database_path = data_dir.join(DATABASE_FILENAME);
+    let options = SqliteConnectOptions::new()
+        .filename(&database_path)
+        .create_if_missing(true)
+        .journal_mode(SqliteJournalMode::Wal)
+        .synchronous(SqliteSynchronous::Normal)
+        .foreign_keys(true)
+        .busy_timeout(Duration::from_secs(5));
+
+    let pool = SqlitePoolOptions::new()
+        .max_connections(5)
+        .connect_with(options)
+        .await
+        .with_context(|| {
+            format!(
+                "failed to open SQLite database at {}",
+                database_path.display()
+            )
+        })?;
+
+    sqlx::migrate!("./migrations")
+        .run(&pool)
+        .await
+        .context("failed to run database migrations")?;
+
+    ensure_default_host(&pool).await?;
+
+    Ok(pool)
+}
+
+async fn ensure_default_host(pool: &SqlitePool) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO users (display_name, role) \
+         SELECT 'Host', 'host' \
+         WHERE NOT EXISTS (SELECT 1 FROM users WHERE role = 'host')",
+    )
+    .execute(pool)
+    .await
+    .context("failed to initialize the default Host User")?;
+
+    Ok(())
+}

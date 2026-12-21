@@ -1,0 +1,110 @@
+:root {
+  color-scheme: light dark;
+  --bg: #111318;
+  --panel: #1b1f27;
+  --text: #eef1f6;
+  --muted: #a8b0bf;
+  --accent: #6ea8fe;
+  --border: #2d3340;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+  background: var(--bg);
+  color: var(--text);
+}
+
+.app-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: 1rem 1.5rem;
+  background: var(--panel);
+  border-bottom: 1px solid var(--border);
+}
+
+.app-header h1 {
+  margin: 0;
+  font-size: 1.25rem;
+}
+
+.host-user {
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+
+main {
+  flex: 1;
+  padding: 2rem 1.5rem 8rem;
+}
+
+.empty-library {
+  max-width: 36rem;
+  margin: 4rem auto;
+  padding: 2rem;
+  text-align: center;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 0.75rem;
+}
+
+.empty-library h2 {
+  margin-top: 0;
+}
+
+.empty-library p {
+  color: var(--muted);
+  line-height: 1.5;
+}
+
+code {
+  color: var(--accent);
+}
+
+.player {
+  position: fixed;
+  inset: auto 0 0 0;
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+  padding: 1rem 1.5rem;
+  background: var(--panel);
+  border-top: 1px solid var(--border);
+}
+
+.player audio {
+  display: none;
+}
+
+.player-controls {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+}
+
+.player button {
+  padding: 0.5rem 1rem;
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 0.375rem;
+  cursor: pointer;
+}
+
+.player button:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+
+#player-track {
+  color: var(--muted);
+}
