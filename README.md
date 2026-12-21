@@ -44,7 +44,7 @@ docker compose up -d
 | -------------------- | -------- | ----------------------------------------------- |
 | `MUSIC_DIR`          | `/music` | Read-only folder containing the Library's files |
 | `DATA_DIR`           | `/data`  | Writable folder for the SQLite database         |
-| `PORT`               | `8080`   | HTTP listen port inside the container           |
+| `PORT`               | `8080`   | HTTP listen port (publish the same port on the host) |
 
 ## Development
 

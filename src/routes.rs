@@ -1,3 +1,4 @@
+use std::fmt::Display;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -9,6 +10,8 @@ use axum::routing::get;
 use axum::{Json, Router};
 use serde::Serialize;
 use sqlx::SqlitePool;
+
+use crate::db::HOST_ROLE;
 
 const HTMX_JS: &[u8] = include_bytes!("../static/htmx.min.js");
 const APP_JS: &[u8] = include_bytes!("../static/app.js");
@@ -30,14 +33,11 @@ pub fn router(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
-#[derive(sqlx::FromRow)]
-struct HostRow {
-    #[allow(dead_code)]
+#[derive(sqlx::FromRow, Serialize)]
+struct Host {
     id: i64,
     display_name: String,
-    #[allow(dead_code)]
     role: String,
-    #[allow(dead_code)]
     created_at: String,
 }
 
@@ -55,25 +55,16 @@ async fn index(State(state): State<Arc<AppState>>) -> Result<Html<String>, Respo
         host_name: &host.display_name,
         music_dir: &music_dir,
     };
-    let html = template.render().map_err(|error| {
-        tracing::error!(%error, "failed to render index template");
-        (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
-    })?;
+    let html = template
+        .render()
+        .map_err(|error| internal_error(error, "failed to render index template"))?;
 
     Ok(Html(html))
 }
 
 #[derive(Serialize)]
-struct HostView {
-    id: i64,
-    display_name: String,
-    role: String,
-    created_at: String,
-}
-
-#[derive(Serialize)]
 struct StatusResponse {
-    host: HostView,
+    host: Host,
     user_count: i64,
 }
 
@@ -82,32 +73,24 @@ async fn status(State(state): State<Arc<AppState>>) -> Result<Json<StatusRespons
     let user_count = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM users")
         .fetch_one(&state.pool)
         .await
-        .map_err(|error| {
-            tracing::error!(%error, "failed to count Users");
-            (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
-        })?;
+        .map_err(|error| internal_error(error, "failed to count Users"))?;
 
-    Ok(Json(StatusResponse {
-        host: HostView {
-            id: host.id,
-            display_name: host.display_name,
-            role: host.role,
-            created_at: host.created_at,
-        },
-        user_count,
-    }))
+    Ok(Json(StatusResponse { host, user_count }))
 }
 
-async fn load_host(pool: &SqlitePool) -> Result<HostRow, Response> {
-    sqlx::query_as::<_, HostRow>(
-        "SELECT id, display_name, role, created_at FROM users WHERE role = 'host' LIMIT 1",
+async fn load_host(pool: &SqlitePool) -> Result<Host, Response> {
+    sqlx::query_as::<_, Host>(
+        "SELECT id, display_name, role, created_at FROM users WHERE role = ? LIMIT 1",
     )
+    .bind(HOST_ROLE)
     .fetch_one(pool)
     .await
-    .map_err(|error| {
-        tracing::error!(%error, "failed to load the Host User");
-        (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
-    })
+    .map_err(|error| internal_error(error, "failed to load the Host User"))
+}
+
+fn internal_error(error: impl Display, context: &'static str) -> Response {
+    tracing::error!(%error, "{context}");
+    (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
 }
 
 async fn healthz() -> &'static str {

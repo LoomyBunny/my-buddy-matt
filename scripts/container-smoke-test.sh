@@ -7,12 +7,11 @@ CONTAINER_1=""
 CONTAINER_2=""
 
 cleanup() {
-  if [[ -n "$CONTAINER_1" ]]; then
-    docker rm -f "$CONTAINER_1" >/dev/null 2>&1 || true
-  fi
-  if [[ -n "$CONTAINER_2" ]]; then
-    docker rm -f "$CONTAINER_2" >/dev/null 2>&1 || true
-  fi
+  for container in "$CONTAINER_1" "$CONTAINER_2"; do
+    if [[ -n "$container" ]]; then
+      docker rm -f "$container" >/dev/null 2>&1 || true
+    fi
+  done
   chmod -R u+w "$WORKDIR" >/dev/null 2>&1 || true
   rm -rf "$WORKDIR"
 }
@@ -35,9 +34,6 @@ start_container() {
     -v "$MUSIC_DIR:/music:ro" \
     -v "$DATA_DIR:/data" \
     "$IMAGE" >/dev/null
-  local endpoint
-  endpoint="$(docker port "$name" 8080/tcp | head -n 1)"
-  echo "${endpoint##*:}"
 }
 
 wait_for_ready() {
@@ -66,7 +62,7 @@ snapshot_music() {
 MUSIC_BEFORE="$(snapshot_music)"
 
 CONTAINER_1="matt-smoke-$$-1"
-start_container "$CONTAINER_1" >/dev/null
+start_container "$CONTAINER_1"
 PORT_1="$(wait_for_ready "$CONTAINER_1")"
 
 PAGE="$(curl -fsS "http://127.0.0.1:$PORT_1/")"
@@ -91,7 +87,7 @@ docker rm -f "$CONTAINER_1" >/dev/null
 CONTAINER_1=""
 
 CONTAINER_2="matt-smoke-$$-2"
-start_container "$CONTAINER_2" >/dev/null
+start_container "$CONTAINER_2"
 PORT_2="$(wait_for_ready "$CONTAINER_2")"
 
 STATUS_2="$(curl -fsS "http://127.0.0.1:$PORT_2/api/status")"

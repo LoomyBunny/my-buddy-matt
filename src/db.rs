@@ -6,6 +6,7 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, S
 use sqlx::SqlitePool;
 
 pub const DATABASE_FILENAME: &str = "app.db";
+pub const HOST_ROLE: &str = "host";
 
 pub async fn open(data_dir: &Path) -> Result<SqlitePool> {
     std::fs::create_dir_all(data_dir)
@@ -44,9 +45,11 @@ pub async fn open(data_dir: &Path) -> Result<SqlitePool> {
 async fn ensure_default_host(pool: &SqlitePool) -> Result<()> {
     sqlx::query(
         "INSERT INTO users (display_name, role) \
-         SELECT 'Host', 'host' \
-         WHERE NOT EXISTS (SELECT 1 FROM users WHERE role = 'host')",
+         SELECT 'Host', ? \
+         WHERE NOT EXISTS (SELECT 1 FROM users WHERE role = ?)",
     )
+    .bind(HOST_ROLE)
+    .bind(HOST_ROLE)
     .execute(pool)
     .await
     .context("failed to initialize the default Host User")?;
