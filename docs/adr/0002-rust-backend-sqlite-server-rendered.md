@@ -1,0 +1,3 @@
+# Rust backend with embedded SQLite and server-rendered frontend
+
+The app ships as one self-contained container with a Rust backend (axum, SQLx, SQLite) and a server-rendered web UI (Askama templates, HTMX, and a small vanilla-JS audio player). SQLite is sufficient for the target scale — tens of thousands of tracks and thousands of video items — because media bytes are streamed from disk and only metadata lives in the database; WAL mode and FTS5 cover concurrency and search. The alternative of a Python/FastAPI backend was rejected as the core runtime (container-first deployment and performance favour a static Rust binary), and a React/SPA frontend was rejected to avoid a second toolchain and build pipeline.
