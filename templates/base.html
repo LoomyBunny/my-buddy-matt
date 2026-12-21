@@ -1,4 +1,4 @@
-<!doctype html>
+{% if !htmx %}<!doctype html>
 <html lang="en">
   <head>
     <meta charset="utf-8">
@@ -8,22 +8,16 @@
     <script src="/static/htmx.min.js" defer></script>
     <script src="/static/app.js" defer></script>
   </head>
-  <body hx-boost="true">
+  <body>
     <header class="app-header">
-      <h1>my-buddy-matt</h1>
+      <a class="brand" href="/" hx-get="/" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">my-buddy-matt</a>
       <span class="host-user">Host: {{ host_name }}</span>
     </header>
-
+{% endif %}
     <main id="content">
-      <section class="empty-library" aria-labelledby="empty-title">
-        <h2 id="empty-title">Your Library is empty</h2>
-        <p>
-          No playable Tracks are available yet. Add audio Media Files to
-          <code>{{ music_dir }}</code>, then restart the Instance.
-        </p>
-      </section>
+{% block content %}{% endblock %}
     </main>
-
+{% if !htmx %}
     <footer id="player" class="player" aria-label="Player">
       <audio id="player-audio" preload="none"></audio>
       <div class="player-controls">
@@ -33,3 +27,4 @@
     </footer>
   </body>
 </html>
+{% endif %}

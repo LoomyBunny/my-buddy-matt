@@ -1,0 +1,55 @@
+<section class="scan-status state-{{ scan_state }}" data-scan-state="{{ scan_state }}" aria-label="Library scan status">
+  {% match scan %}
+  {% when Some with (status) %}
+  {% if status.is_scanning() %}
+  <p class="scan-state">Scanning Library</p>
+  <p class="scan-summary">
+    <strong>Library scan in progress:</strong>
+    {{ status.discovered }} Media Files discovered,
+    {{ status.indexed() }} Tracks indexed,
+    {{ status.added }} added,
+    {{ status.updated }} updated,
+    {{ status.unchanged }} unchanged,
+    {{ status.skipped }} skipped{% if status.removed > 0 %},
+    {{ status.removed }} removed{% endif %}.
+  </p>
+  {% else %}
+  {% if status.is_failed() %}
+  <p class="scan-state">Library scan failed</p>
+  <p class="scan-summary">
+    Library scan failed{% match status.failure_message %}{% when Some with (message) %}: {{ message }}{% when None %}.{% endmatch %}
+    {{ status.discovered }} Media Files discovered,
+    {{ status.added }} added,
+    {{ status.updated }} updated,
+    {{ status.unchanged }} unchanged,
+    {{ status.skipped }} skipped{% if status.removed > 0 %},
+    {{ status.removed }} removed{% endif %}.
+  </p>
+  {% else %}
+  <p class="scan-state">Library scan completed</p>
+  <p class="scan-summary">
+    Library scan finished
+    {% match status.finished_at %}{% when Some with (finished_at) %}<time datetime="{{ finished_at }}">{{ finished_at }}</time>{% when None %}{% endmatch %}:
+    {{ status.discovered }} Media Files discovered,
+    {{ status.added }} added,
+    {{ status.updated }} updated,
+    {{ status.unchanged }} unchanged,
+    {{ status.skipped }} skipped{% if status.removed > 0 %},
+    {{ status.removed }} removed{% endif %}.
+  </p>
+  {% endif %}
+  {% endif %}
+  {% if !scan_errors.is_empty() %}
+  <div class="scan-errors">
+    <h3>Skipped Media Files</h3>
+    <ul>
+      {% for error in scan_errors %}
+      <li><code>{{ error.path }}</code>: {{ error.message }}</li>
+      {% endfor %}
+    </ul>
+  </div>
+  {% endif %}
+  {% when None %}
+  <p class="scan-summary">The Library has not been scanned yet.</p>
+  {% endmatch %}
+</section>

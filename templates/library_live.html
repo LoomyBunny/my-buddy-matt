@@ -1,0 +1,26 @@
+<div id="library-live" class="library-live{% if scanning && artists.is_empty() %} scan-splash{% endif %}" data-scan-state="{{ scan_state }}"{% if scanning %} hx-get="/library/fragment" hx-trigger="every 1s" hx-target="#library-live" hx-swap="outerHTML"{% endif %}>
+      {% include "scan_status.html" %}
+      <section class="library" aria-labelledby="artists-title">
+        <h2 id="artists-title">Artists</h2>
+        {% if !artists.is_empty() %}
+        <ul class="artist-list">
+          {% for artist in artists %}
+          <li>
+            <a href="/artists/{{ artist.id }}" hx-get="/artists/{{ artist.id }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">{{ artist.name }}</a>
+            <span class="list-meta">{{ artist.album_count }} Albums &middot; {{ artist.track_count }} Tracks</span>
+          </li>
+          {% endfor %}
+        </ul>
+        {% else %}
+          {% if !scanning %}
+          <div class="empty-library">
+            <h2 id="empty-title">Your Library is empty</h2>
+            <p>
+              No playable Tracks are available yet. Add audio Media Files to
+              <code>{{ music_dir }}</code>, then restart the Instance.
+            </p>
+          </div>
+          {% endif %}
+        {% endif %}
+      </section>
+</div>

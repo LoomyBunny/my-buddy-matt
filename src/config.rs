@@ -1,17 +1,21 @@
 use std::env;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 
 pub const DEFAULT_MUSIC_DIR: &str = "/music";
 pub const DEFAULT_DATA_DIR: &str = "/data";
 pub const DEFAULT_PORT: u16 = 8080;
+pub const DEFAULT_SCAN_BATCH_SIZE: usize = 25;
 
 #[derive(Debug, Clone)]
 pub struct Config {
     pub music_dir: PathBuf,
     pub data_dir: PathBuf,
     pub port: u16,
+    pub scan_batch_size: usize,
+    pub scan_batch_delay: Duration,
 }
 
 impl Config {
@@ -23,11 +27,36 @@ impl Config {
             .parse::<u16>()
             .with_context(|| format!("PORT must be a valid port number, got {port_value:?}"))?;
 
+        let scan_batch_size = match optional_env("MY_BUDDY_MATT_TEST_SCAN_BATCH_SIZE")? {
+            Some(value) => value
+                .parse::<usize>()
+                .with_context(|| format!("invalid scan batch size {value:?}"))?,
+            None => DEFAULT_SCAN_BATCH_SIZE,
+        };
+        if scan_batch_size == 0 {
+            anyhow::bail!("MY_BUDDY_MATT_TEST_SCAN_BATCH_SIZE must be at least 1");
+        }
+        let scan_delay_ms = match optional_env("MY_BUDDY_MATT_TEST_SCAN_DELAY_MS")? {
+            Some(value) => value
+                .parse::<u64>()
+                .with_context(|| format!("invalid scan delay {value:?}"))?,
+            None => 0,
+        };
+
         Ok(Self {
             music_dir,
             data_dir,
             port,
+            scan_batch_size,
+            scan_batch_delay: Duration::from_millis(scan_delay_ms),
         })
+    }
+}
+
+fn optional_env(name: &str) -> Result<Option<String>> {
+    match env::var(name) {
+        Ok(value) if !value.trim().is_empty() => Ok(Some(value)),
+        _ => Ok(None),
     }
 }
 

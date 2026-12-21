@@ -108,3 +108,166 @@ code {
 #player-track {
   color: var(--muted);
 }
+
+.brand {
+  color: var(--text);
+  font-size: 1.25rem;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.scan-status {
+  max-width: 60rem;
+  margin: 0 auto 1.5rem;
+  padding: 1rem 1.25rem;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 0.5rem;
+  color: var(--muted);
+}
+
+.scan-summary {
+  margin: 0;
+}
+
+.scan-status.state-scanning {
+  border-color: var(--accent);
+  color: var(--text);
+}
+
+.scan-status.state-failed {
+  border-color: #e06c75;
+  color: #f2b8bc;
+}
+
+.scan-state {
+  margin: 0 0 0.5rem;
+  font-weight: 600;
+}
+
+.scan-splash .scan-status {
+  margin-top: 4rem;
+  padding: 2rem;
+  text-align: center;
+}
+
+.scan-splash .scan-state {
+  font-size: 1.25rem;
+}
+
+.scan-errors {
+  margin-top: 0.75rem;
+}
+
+.scan-errors h3 {
+  margin: 0 0 0.5rem;
+  color: var(--text);
+  font-size: 1rem;
+}
+
+.scan-errors ul {
+  margin: 0;
+  padding-left: 1.25rem;
+}
+
+.library,
+.artist,
+.album,
+.track-detail {
+  max-width: 60rem;
+  margin: 0 auto;
+}
+
+.artist-list,
+.album-list,
+.track-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 0.5rem;
+  overflow: hidden;
+}
+
+.artist-list li,
+.album-list li,
+.track-list li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.5rem 1rem;
+  padding: 0.75rem 1rem;
+  background: var(--panel);
+  border-bottom: 1px solid var(--border);
+}
+
+.artist-list li:last-child,
+.album-list li:last-child,
+.track-list li:last-child {
+  border-bottom: 0;
+}
+
+.track-list {
+  padding-left: 0;
+}
+
+.track-play {
+  padding: 0.35rem 0.75rem;
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 0.375rem;
+  cursor: pointer;
+}
+
+.track-play:hover {
+  border-color: var(--accent);
+}
+
+.track-actions {
+  margin: 0 0 1rem;
+}
+
+.breadcrumbs {
+  max-width: 60rem;
+  margin: 0 auto 1rem;
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+
+a {
+  color: var(--accent);
+}
+
+.list-meta,
+.track-meta {
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+
+.album-artist {
+  color: var(--muted);
+}
+
+.empty-note {
+  color: var(--muted);
+}
+
+.track-detail dl {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 0.5rem 1rem;
+  padding: 1rem;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 0.5rem;
+}
+
+.track-detail dt {
+  color: var(--muted);
+}
+
+.track-detail dd {
+  margin: 0;
+}

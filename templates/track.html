@@ -1,0 +1,44 @@
+{% extends "base.html" %}
+{% block content %}
+      <nav class="breadcrumbs" aria-label="Breadcrumb">
+        <a href="/" hx-get="/" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">Artists</a>
+        <span aria-hidden="true">/</span>
+        <a href="/artists/{{ track.album_artist_id }}" hx-get="/artists/{{ track.album_artist_id }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">{{ track.album_artist_name }}</a>
+        <span aria-hidden="true">/</span>
+        <a href="/albums/{{ track.album_id }}" hx-get="/albums/{{ track.album_id }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">{{ track.album_title }}</a>
+        <span aria-hidden="true">/</span>
+        <span>{{ track.title }}</span>
+      </nav>
+      <article class="track-detail">
+        <h2>{{ track.title }}</h2>
+        <p class="track-actions">
+          <button type="button" class="track-play" data-play-track data-track-url="/tracks/{{ track.id }}/audio" data-track-title="{{ track.title }}">Play Track</button>
+        </p>
+        <dl>
+          <dt>Title</dt>
+          <dd>{{ track.title }}</dd>
+          <dt>Artists</dt>
+          <dd>
+            {% for artist in artists %}
+            <a href="/artists/{{ artist.id }}" hx-get="/artists/{{ artist.id }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">{{ artist.name }}</a>{% if !loop.last %}, {% endif %}
+            {% endfor %}
+          </dd>
+          <dt>Album</dt>
+          <dd><a href="/albums/{{ track.album_id }}" hx-get="/albums/{{ track.album_id }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">{{ track.album_title }}</a></dd>
+          <dt>Album Artist</dt>
+          <dd><a href="/artists/{{ track.album_artist_id }}" hx-get="/artists/{{ track.album_artist_id }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">{{ track.album_artist_name }}</a></dd>
+          <dt>Track number</dt>
+          <dd>{% match track.track_number %}{% when Some with (number) %}{{ number }}{% when None %}—{% endmatch %}</dd>
+          <dt>Disc number</dt>
+          <dd>{% match track.disc_number %}{% when Some with (disc) %}{{ disc }}{% when None %}—{% endmatch %}</dd>
+          <dt>Year</dt>
+          <dd>{% match track.year %}{% when Some with (year) %}{{ year }}{% when None %}—{% endmatch %}</dd>
+          <dt>Genre</dt>
+          <dd>{% match track.genre %}{% when Some with (genre) %}{{ genre }}{% when None %}—{% endmatch %}</dd>
+          <dt>Duration</dt>
+          <dd><span data-duration-ms="{{ track.duration_ms }}">{{ duration_display }}</span></dd>
+          <dt>Media File</dt>
+          <dd><code>{{ track.path }}</code></dd>
+        </dl>
+      </article>
+{% endblock %}

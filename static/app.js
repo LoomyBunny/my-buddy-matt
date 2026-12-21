@@ -22,6 +22,39 @@
     }
   }
 
+  function playTrack(url, title) {
+    audio.src = url;
+    if (trackLabel) {
+      trackLabel.textContent = title || "Track";
+    }
+    syncControls();
+    var playback = audio.play();
+    if (playback && typeof playback.catch === "function") {
+      playback.catch(function () {
+        syncControls();
+        if (trackLabel) {
+          trackLabel.textContent =
+            (title || "Track") + " — press Play to start playback";
+        }
+      });
+    }
+  }
+
+  document.addEventListener("click", function (event) {
+    var trigger = event.target.closest
+      ? event.target.closest("[data-play-track]")
+      : null;
+    if (!trigger) {
+      return;
+    }
+    event.preventDefault();
+    var url = trigger.getAttribute("data-track-url");
+    if (!url) {
+      return;
+    }
+    playTrack(url, trigger.getAttribute("data-track-title"));
+  });
+
   toggle.addEventListener("click", function () {
     if (audio.paused) {
       audio.play().catch(function () {

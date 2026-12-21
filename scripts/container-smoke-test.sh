@@ -55,6 +55,19 @@ wait_for_ready() {
   return 1
 }
 
+wait_for_scan_completed() {
+  local port="$1"
+  for _ in $(seq 1 60); do
+    if curl -fsS "http://127.0.0.1:$port/" | grep -q 'data-scan-state="completed"'; then
+      return 0
+    fi
+    sleep 0.25
+  done
+  curl -fsS "http://127.0.0.1:$port/" >&2 || true
+  echo "Library scan did not complete" >&2
+  return 1
+}
+
 snapshot_music() {
   find "$MUSIC_DIR" -mindepth 1 -printf '%P %s %T@\n' | sort
 }
@@ -64,11 +77,17 @@ MUSIC_BEFORE="$(snapshot_music)"
 CONTAINER_1="matt-smoke-$$-1"
 start_container "$CONTAINER_1"
 PORT_1="$(wait_for_ready "$CONTAINER_1")"
+wait_for_scan_completed "$PORT_1"
 
 PAGE="$(curl -fsS "http://127.0.0.1:$PORT_1/")"
+grep -q "Library scan completed" <<< "$PAGE"
 grep -q "Your Library is empty" <<< "$PAGE"
 grep -q "No playable Tracks" <<< "$PAGE"
 grep -q 'id="player"' <<< "$PAGE"
+if grep -q 'hx-trigger="every' <<< "$PAGE"; then
+  echo "completed page should stop polling" >&2
+  exit 1
+fi
 curl -fsS "http://127.0.0.1:$PORT_1/static/htmx.min.js" >/dev/null
 curl -fsS "http://127.0.0.1:$PORT_1/static/app.js" >/dev/null
 
@@ -89,6 +108,7 @@ CONTAINER_1=""
 CONTAINER_2="matt-smoke-$$-2"
 start_container "$CONTAINER_2"
 PORT_2="$(wait_for_ready "$CONTAINER_2")"
+wait_for_scan_completed "$PORT_2"
 
 STATUS_2="$(curl -fsS "http://127.0.0.1:$PORT_2/api/status")"
 if [[ "$STATUS_1" != "$STATUS_2" ]]; then

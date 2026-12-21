@@ -1,0 +1,34 @@
+{% extends "base.html" %}
+{% block content %}
+      <nav class="breadcrumbs" aria-label="Breadcrumb">
+        <a href="/" hx-get="/" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">Artists</a>
+        <span aria-hidden="true">/</span>
+        <a href="/artists/{{ album.album_artist_id }}" hx-get="/artists/{{ album.album_artist_id }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">{{ album.album_artist_name }}</a>
+        <span aria-hidden="true">/</span>
+        <span>{{ album.title }}</span>
+      </nav>
+      <section class="album">
+        <h2>{{ album.title }}</h2>
+        <p class="album-artist">
+          Album Artist:
+          <a href="/artists/{{ album.album_artist_id }}" hx-get="/artists/{{ album.album_artist_id }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">{{ album.album_artist_name }}</a>
+        </p>
+        <ol class="track-list">
+          {% for track in tracks %}
+          <li>
+            <button type="button" class="track-play" data-play-track data-track-url="/tracks/{{ track.id }}/audio" data-track-title="{{ track.title }}">Play</button>
+            <a href="/tracks/{{ track.id }}" hx-get="/tracks/{{ track.id }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">{{ track.title }}</a>
+            <span class="track-meta">
+              {% match track.disc_number %}{% when Some with (disc) %}Disc {{ disc }}{% when None %}Disc —{% endmatch %}
+              &middot;
+              {% match track.track_number %}{% when Some with (number) %}Track {{ number }}{% when None %}Track —{% endmatch %}
+              &middot;
+              {{ track.artist_names }}
+              &middot;
+              <span data-duration-ms="{{ track.duration_ms }}">{{ track.duration_display }}</span>
+            </span>
+          </li>
+          {% endfor %}
+        </ol>
+      </section>
+{% endblock %}
