@@ -1279,6 +1279,17 @@ fn manual_rescan_reconciles_library_and_retains_play_events() {
         fixture.music_dir.join("renamed.flac"),
     )
     .unwrap();
+    write_tagged_flac(
+        &fixture.music_dir.join("d.flac"),
+        "New Title",
+        &["New Artist"],
+        Some("New Album"),
+        None,
+        Some(1),
+        Some(1),
+        Some(2024),
+        Some("Test"),
+    );
     let snapshot_before = music_snapshot(&fixture.music_dir);
 
     let response = http_request(app.port, "POST", "/rescan", &[], None).unwrap();
@@ -1287,14 +1298,15 @@ fn manual_rescan_reconciles_library_and_retains_play_events() {
     app.wait_until_scan_completed();
 
     let final_index = app.get("/");
-    assert!(final_index.body.contains("3 Media Files discovered"));
-    assert!(final_index.body.contains("1 added"));
+    assert!(final_index.body.contains("4 Media Files discovered"));
+    assert!(final_index.body.contains("2 added"));
     assert!(final_index.body.contains("1 updated"));
     assert!(final_index.body.contains("1 unchanged"));
     assert!(final_index.body.contains("1 removed"));
     assert!(final_index.body.contains(">Keep Artist</a>"));
     assert!(final_index.body.contains(">Stable Artist</a>"));
     assert!(final_index.body.contains(">Old Artist</a>"));
+    assert!(final_index.body.contains(">New Artist</a>"));
     assert!(
         track_audio_url_for(&app, "Keep Artist", "Keep Album", "Keep Updated").ends_with("/audio")
     );
@@ -1303,6 +1315,7 @@ fn manual_rescan_reconciles_library_and_retains_play_events() {
             .ends_with("/audio")
     );
     assert!(track_audio_url_for(&app, "Old Artist", "Old Album", "Old Title").ends_with("/audio"));
+    assert!(track_audio_url_for(&app, "New Artist", "New Album", "New Title").ends_with("/audio"));
     assert_eq!(
         app.get(&format!("/tracks/{old_track_id}")).status,
         404,
