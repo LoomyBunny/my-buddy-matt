@@ -7,8 +7,8 @@ use askama::Template;
 use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
-use axum::response::{Html, IntoResponse, Response};
-use axum::routing::get;
+use axum::response::{Html, IntoResponse, Redirect, Response};
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
@@ -16,6 +16,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
 
 use crate::db::HOST_ROLE;
+use crate::library::{ScanCoordinator, ScanOptions};
 
 const HTMX_JS: &[u8] = include_bytes!("../static/htmx.min.js");
 const APP_JS: &[u8] = include_bytes!("../static/app.js");
@@ -24,6 +25,8 @@ const STYLES_CSS: &[u8] = include_bytes!("../static/styles.css");
 pub struct AppState {
     pub pool: SqlitePool,
     pub music_dir: PathBuf,
+    pub scan_options: ScanOptions,
+    pub scan_coordinator: Arc<ScanCoordinator>,
 }
 
 pub fn router(state: Arc<AppState>) -> Router {
@@ -32,6 +35,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/artists", get(library_page))
         .route("/library/fragment", get(library_fragment))
         .route("/scan/status", get(library_fragment))
+        .route("/rescan", post(rescan))
         .route("/artists/:id", get(artist_page))
         .route("/albums/:id", get(album_page))
         .route("/tracks/:id", get(track_page))
@@ -256,6 +260,52 @@ async fn library_fragment(State(state): State<Arc<AppState>>) -> Result<Html<Str
         scan_errors,
     };
     render_template(&template)
+}
+
+async fn rescan(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Response, Response> {
+    if state.scan_coordinator.try_start() {
+        if let Err(error) = crate::library::begin_scan(&state.pool).await {
+            state.scan_coordinator.finish();
+            return Err(internal_error(error, "failed to start manual Library scan"));
+        }
+
+        let pool = state.pool.clone();
+        let music_dir = state.music_dir.clone();
+        let options = state.scan_options.clone();
+        let coordinator = state.scan_coordinator.clone();
+        tokio::spawn(async move {
+            crate::library::run_scan(pool, music_dir, options).await;
+            coordinator.finish();
+        });
+    }
+
+    if is_htmx(&headers) {
+        let data = load_library_data(&state.pool).await?;
+        let LibraryData {
+            artists,
+            scan,
+            scan_errors,
+            scanning,
+            scan_state,
+        } = data;
+        let music_dir = state.music_dir.display().to_string();
+        let template = LibraryLiveTemplate {
+            music_dir: &music_dir,
+            scan_state: &scan_state,
+            scanning,
+            artists,
+            scan,
+            scan_errors,
+        };
+        let mut response = render_template(&template)?.into_response();
+        *response.status_mut() = StatusCode::ACCEPTED;
+        Ok(response)
+    } else {
+        Ok(Redirect::to("/").into_response())
+    }
 }
 
 async fn load_library_data(pool: &SqlitePool) -> Result<LibraryData, Response> {

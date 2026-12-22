@@ -296,6 +296,24 @@ code {
   padding-left: 1.25rem;
 }
 
+.rescan-form {
+  max-width: 60rem;
+  margin: 0 auto 1rem;
+}
+
+.rescan-button {
+  padding: 0.45rem 0.8rem;
+  color: var(--text);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 0.375rem;
+  cursor: pointer;
+}
+
+.rescan-button:hover {
+  border-color: var(--accent);
+}
+
 .library,
 .artist,
 .album,

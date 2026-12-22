@@ -366,6 +366,25 @@ fn track_audio_url(body: &str) -> String {
     body[audio_start..audio_start + audio_end].to_string()
 }
 
+fn track_audio_url_for(app: &TestApp, artist: &str, album: &str, title: &str) -> String {
+    let index = app.get("/");
+    let artist_href = link_to(&index.body, artist);
+    let artist_page = app.get(&artist_href);
+    let album_href = link_to(&artist_page.body, album);
+    let album_page = app.get(&album_href);
+    let track_href = link_to(&album_page.body, title);
+    let track_page = app.get(&track_href);
+    track_audio_url(&track_page.body)
+}
+
+fn track_id_from_audio_url(url: &str) -> i64 {
+    url.strip_prefix("/tracks/")
+        .and_then(|rest| rest.split('/').next())
+        .expect("audio URL should contain a Track ID")
+        .parse()
+        .unwrap()
+}
+
 fn count_occurrences(body: &str, needle: &str) -> usize {
     body.match_indices(needle).count()
 }
@@ -1207,4 +1226,115 @@ fn records_play_events_and_marks_full_listen_at_threshold() {
             .count(),
         1
     );
+}
+
+#[test]
+fn manual_rescan_reconciles_library_and_retains_play_events() {
+    let fixture = TestFixture::new();
+    for (file, title, artist, album) in [
+        ("a.flac", "Keep Title", "Keep Artist", "Keep Album"),
+        ("b.flac", "Old Title", "Old Artist", "Old Album"),
+        ("c.flac", "Stable Title", "Stable Artist", "Stable Album"),
+    ] {
+        write_tagged_flac(
+            &fixture.music_dir.join(file),
+            title,
+            &[artist],
+            Some(album),
+            None,
+            Some(1),
+            Some(1),
+            Some(2024),
+            Some("Test"),
+        );
+    }
+
+    let app = TestApp::start(&fixture.data_dir, &fixture.music_dir);
+    app.wait_until_scan_completed();
+    let initial_index = app.get("/");
+    assert!(initial_index.body.contains("Rescan Library"));
+    assert!(initial_index.body.contains("action=\"/rescan\""));
+
+    let old_audio_url = track_audio_url_for(&app, "Old Artist", "Old Album", "Old Title");
+    let old_track_id = track_id_from_audio_url(&old_audio_url);
+    let event_body = format!(
+        r#"{{"track_id":{old_track_id},"event_type":"started","position_ms":0,"duration_ms":500}}"#
+    );
+    let event_response = http_post_json(app.port, "/api/play-events", &event_body).unwrap();
+    assert_eq!(event_response.status, 201);
+
+    write_tagged_flac(
+        &fixture.music_dir.join("a.flac"),
+        "Keep Updated",
+        &["Keep Artist"],
+        Some("Keep Album"),
+        None,
+        Some(1),
+        Some(1),
+        Some(2024),
+        Some("Test"),
+    );
+    fs::rename(
+        fixture.music_dir.join("b.flac"),
+        fixture.music_dir.join("renamed.flac"),
+    )
+    .unwrap();
+    let snapshot_before = music_snapshot(&fixture.music_dir);
+
+    let response = http_request(app.port, "POST", "/rescan", &[], None).unwrap();
+    assert_eq!(response.status, 303);
+    assert_eq!(response.header("location"), Some("/"));
+    app.wait_until_scan_completed();
+
+    let final_index = app.get("/");
+    assert!(final_index.body.contains("3 Media Files discovered"));
+    assert!(final_index.body.contains("1 added"));
+    assert!(final_index.body.contains("1 updated"));
+    assert!(final_index.body.contains("1 unchanged"));
+    assert!(final_index.body.contains("1 removed"));
+    assert!(final_index.body.contains(">Keep Artist</a>"));
+    assert!(final_index.body.contains(">Stable Artist</a>"));
+    assert!(final_index.body.contains(">Old Artist</a>"));
+    assert!(
+        track_audio_url_for(&app, "Keep Artist", "Keep Album", "Keep Updated").ends_with("/audio")
+    );
+    assert!(
+        track_audio_url_for(&app, "Stable Artist", "Stable Album", "Stable Title")
+            .ends_with("/audio")
+    );
+    assert!(track_audio_url_for(&app, "Old Artist", "Old Album", "Old Title").ends_with("/audio"));
+    assert_eq!(
+        app.get(&format!("/tracks/{old_track_id}")).status,
+        404,
+        "the removed Track should no longer be browsable"
+    );
+
+    let events_response = app.get("/api/play-events");
+    let events: Vec<serde_json::Value> = serde_json::from_str(&events_response.body).unwrap();
+    assert!(events.iter().any(|event| {
+        event["track_id"].as_i64() == Some(old_track_id)
+            && event["track"]["path"].as_str() == Some("b.flac")
+    }));
+    assert_eq!(music_snapshot(&fixture.music_dir), snapshot_before);
+}
+
+#[test]
+fn manual_rescan_htmx_returns_updated_library_fragment() {
+    let fixture = TestFixture::new();
+    copy_fixture(&fixture.music_dir, "track.flac", "song.flac");
+    let envs = [
+        ("MY_BUDDY_MATT_TEST_SCAN_BATCH_SIZE", "1"),
+        ("MY_BUDDY_MATT_TEST_SCAN_DELAY_MS", "1000"),
+    ];
+    let app = TestApp::start_with_env(&fixture.data_dir, &fixture.music_dir, &envs);
+    app.wait_until_scan_completed();
+
+    let response =
+        http_request(app.port, "POST", "/rescan", &[("HX-Request", "true")], None).unwrap();
+    assert_eq!(response.status, 202);
+    assert!(response.body.contains("id=\"library-live\""));
+    assert!(response.body.contains("data-scan-state=\"scanning\""));
+    assert!(response.body.contains("hx-trigger=\"every 1s\""));
+    assert!(response.body.contains("Rescan Library"));
+    app.wait_until_scan_completed();
 }

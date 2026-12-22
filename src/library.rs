@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
@@ -20,6 +21,28 @@ const SUPPORTED_EXTENSIONS: &[&str] = &[
 pub struct ScanOptions {
     pub batch_size: usize,
     pub batch_delay: Duration,
+}
+
+pub struct ScanCoordinator {
+    running: AtomicBool,
+}
+
+impl ScanCoordinator {
+    pub fn new(running: bool) -> Self {
+        Self {
+            running: AtomicBool::new(running),
+        }
+    }
+
+    pub fn try_start(&self) -> bool {
+        self.running
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+
+    pub fn finish(&self) {
+        self.running.store(false, Ordering::SeqCst);
+    }
 }
 
 #[derive(Debug, Clone, Default)]

@@ -1,5 +1,8 @@
 <div id="library-live" class="library-live{% if scanning && artists.is_empty() %} scan-splash{% endif %}" data-scan-state="{{ scan_state }}"{% if scanning %} hx-get="/library/fragment" hx-trigger="every 1s" hx-target="#library-live" hx-swap="outerHTML"{% endif %}>
       {% include "scan_status.html" %}
+      <form class="rescan-form" method="post" action="/rescan" hx-post="/rescan" hx-target="#library-live" hx-swap="outerHTML">
+        <button type="submit" class="rescan-button">Rescan Library</button>
+      </form>
       <section class="library" aria-labelledby="artists-title">
         <h2 id="artists-title">Artists</h2>
         {% if !artists.is_empty() %}

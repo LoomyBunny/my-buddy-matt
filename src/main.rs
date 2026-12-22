@@ -21,9 +21,16 @@ async fn main() -> Result<()> {
     let config = Config::from_env()?;
     let pool = db::open(&config.data_dir).await?;
     library::begin_scan(&pool).await?;
+    let scan_options = library::ScanOptions {
+        batch_size: config.scan_batch_size,
+        batch_delay: config.scan_batch_delay,
+    };
+    let scan_coordinator = Arc::new(library::ScanCoordinator::new(true));
     let state = Arc::new(routes::AppState {
         pool: pool.clone(),
         music_dir: config.music_dir.clone(),
+        scan_options: scan_options.clone(),
+        scan_coordinator: scan_coordinator.clone(),
     });
 
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", config.port))
@@ -32,12 +39,9 @@ async fn main() -> Result<()> {
 
     let scan_pool = pool;
     let scan_music_dir = config.music_dir.clone();
-    let scan_options = library::ScanOptions {
-        batch_size: config.scan_batch_size,
-        batch_delay: config.scan_batch_delay,
-    };
     tokio::spawn(async move {
         library::run_scan(scan_pool, scan_music_dir, scan_options).await;
+        scan_coordinator.finish();
     });
 
     tracing::info!(
