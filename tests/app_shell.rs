@@ -750,6 +750,10 @@ fn serves_http_and_live_scan_progress_while_scanning() {
     assert!(first_page.body.contains("data-scan-state=\"scanning\""));
     assert!(first_page.body.contains("Library scan in progress"));
     assert!(first_page.body.contains("hx-trigger=\"every 1s\""));
+    assert!(first_page.body.contains("data-scan-toggle"));
+    assert!(first_page.body.contains("data-scan-dismiss"));
+    assert!(first_page.body.contains("aria-expanded=\"false\""));
+    assert!(first_page.body.contains("data-scan-details hidden"));
 
     let fragment_href = hx_get_library_fragment(&first_page.body);
     let first_fragment = app.get(&fragment_href);

@@ -8,6 +8,49 @@
   var seek = document.getElementById("player-seek");
   var errorLabel = document.getElementById("player-error");
 
+  var scanDetailsOpen = false;
+  var scanDismissed = false;
+
+  function syncScanPanel(panel) {
+    if (!panel) {
+      return;
+    }
+    panel.hidden = scanDismissed;
+    var details = panel.querySelector("[data-scan-details]");
+    var toggleButton = panel.querySelector("[data-scan-toggle]");
+    if (details) {
+      details.hidden = !scanDetailsOpen;
+    }
+    if (toggleButton) {
+      toggleButton.setAttribute("aria-expanded", scanDetailsOpen ? "true" : "false");
+    }
+  }
+
+  document.addEventListener("click", function (event) {
+    var target = event.target;
+    var dismiss = target.closest ? target.closest("[data-scan-dismiss]") : null;
+    if (dismiss) {
+      scanDismissed = true;
+      var dismissedPanel = dismiss.closest("[data-scan-panel]");
+      if (dismissedPanel) {
+        dismissedPanel.hidden = true;
+      }
+      return;
+    }
+
+    var toggleButton = target.closest ? target.closest("[data-scan-toggle]") : null;
+    if (toggleButton) {
+      scanDetailsOpen = !scanDetailsOpen;
+      syncScanPanel(toggleButton.closest("[data-scan-panel]"));
+    }
+  });
+
+  document.addEventListener("htmx:afterSwap", function () {
+    syncScanPanel(document.getElementById("scan-status"));
+  });
+
+  syncScanPanel(document.getElementById("scan-status"));
+
   if (!audio || !toggle) {
     return;
   }
