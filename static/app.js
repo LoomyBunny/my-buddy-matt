@@ -56,8 +56,13 @@
   }
 
   var currentTitle = "No Track selected";
+  var currentTrack = null;
   var seeking = false;
   var playbackGeneration = 0;
+  var startedEmitted = false;
+  var completedEmitted = false;
+  var lastProgressPositionMs = 0;
+  var thresholdProgressSent = false;
 
   function hasTrack() {
     return Boolean(audio.getAttribute("src"));
@@ -67,6 +72,98 @@
     return Number.isFinite(audio.duration) && audio.duration >= 0
       ? audio.duration
       : null;
+  }
+
+  function currentPositionMs() {
+    return Number.isFinite(audio.currentTime)
+      ? Math.max(0, Math.round(audio.currentTime * 1000))
+      : 0;
+  }
+
+  function currentDurationMs() {
+    var total = duration();
+    if (total !== null) {
+      return Math.max(0, Math.round(total * 1000));
+    }
+    return currentTrack && Number.isFinite(currentTrack.durationMs)
+      ? currentTrack.durationMs
+      : 0;
+  }
+
+  function trackIdFromUrl(url) {
+    var match = /\/tracks\/(\d+)\/audio/.exec(url);
+    return match ? Number(match[1]) : null;
+  }
+
+  function emitPlayEvent(eventType, track, positionMs, durationMs) {
+    if (!track || !Number.isFinite(track.id) || track.id <= 0) {
+      return;
+    }
+    var total = Number.isFinite(durationMs) ? durationMs : track.durationMs;
+    var payload = {
+      track_id: track.id,
+      event_type: eventType,
+      position_ms: Math.max(0, Math.round(Number.isFinite(positionMs) ? positionMs : 0)),
+      duration_ms: Math.max(0, Math.round(Number.isFinite(total) ? total : 0)),
+    };
+    fetch("/api/play-events", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      keepalive: true,
+    }).catch(function () {
+      // Playback must continue if event reporting is unavailable.
+    });
+  }
+
+  function resetPlaybackFlags() {
+    startedEmitted = false;
+    completedEmitted = false;
+    lastProgressPositionMs = 0;
+    thresholdProgressSent = false;
+  }
+
+  function markStarted() {
+    if (!currentTrack || startedEmitted || completedEmitted) {
+      return;
+    }
+    startedEmitted = true;
+    var position = currentPositionMs();
+    lastProgressPositionMs = position;
+    emitPlayEvent("started", currentTrack, position, currentDurationMs());
+  }
+
+  function emitProgress(force) {
+    if (!currentTrack || !startedEmitted || completedEmitted) {
+      return;
+    }
+    var position = currentPositionMs();
+    var total = currentDurationMs();
+    if (total <= 0) {
+      return;
+    }
+    var crossesThreshold = position * 2 >= total;
+    var shouldSend =
+      force ||
+      Math.abs(position - lastProgressPositionMs) >= 5000 ||
+      (crossesThreshold && !thresholdProgressSent);
+    if (!shouldSend) {
+      return;
+    }
+    emitPlayEvent("progress", currentTrack, position, total);
+    lastProgressPositionMs = position;
+    if (crossesThreshold) {
+      thresholdProgressSent = true;
+    }
+  }
+
+  function completePlayback() {
+    if (!currentTrack || completedEmitted) {
+      return;
+    }
+    markStarted();
+    completedEmitted = true;
+    emitPlayEvent("completed", currentTrack, currentPositionMs(), currentDurationMs());
   }
 
   function formatTime(value) {
@@ -205,8 +302,40 @@
     }
   }
 
-  function playTrack(url, title) {
-    currentTitle = title || "Track";
+  function playTrack(url, title, trackId, durationMs) {
+    var previousTrack = currentTrack;
+    if (previousTrack && startedEmitted && !completedEmitted) {
+      if (audio.ended) {
+        completedEmitted = true;
+        emitPlayEvent(
+          "completed",
+          previousTrack,
+          currentPositionMs(),
+          currentDurationMs()
+        );
+      } else {
+        emitPlayEvent(
+          "skipped",
+          previousTrack,
+          currentPositionMs(),
+          currentDurationMs()
+        );
+      }
+    }
+
+    var id = Number(trackId);
+    if (!Number.isFinite(id) || id <= 0) {
+      id = trackIdFromUrl(url);
+    }
+    var total = Number(durationMs);
+    currentTrack = {
+      id: id,
+      url: url,
+      title: title || "Track",
+      durationMs: Number.isFinite(total) && total >= 0 ? total : 0,
+    };
+    currentTitle = currentTrack.title;
+    resetPlaybackFlags();
     seeking = false;
     clearError();
     audio.src = url;
@@ -237,7 +366,12 @@
       return;
     }
     event.preventDefault();
-    playTrack(url, trigger.getAttribute("data-track-title"));
+    playTrack(
+      url,
+      trigger.getAttribute("data-track-title"),
+      trigger.getAttribute("data-track-id"),
+      trigger.getAttribute("data-track-duration-ms")
+    );
   });
 
   toggle.addEventListener("click", function () {
@@ -245,6 +379,10 @@
       return;
     }
     if (audio.paused) {
+      if (audio.ended && currentTrack) {
+        resetPlaybackFlags();
+        audio.currentTime = 0;
+      }
       startPlayback();
     } else {
       audio.pause();
@@ -266,6 +404,7 @@
     seek.addEventListener("change", function () {
       seeking = false;
       updateProgress();
+      emitProgress(true);
     });
     seek.addEventListener("blur", function () {
       seeking = false;
@@ -274,24 +413,41 @@
   }
 
   audio.addEventListener("play", function () {
+    markStarted();
     if (trackLabel) {
       trackLabel.textContent = currentTitle;
     }
     syncControls();
   });
   audio.addEventListener("pause", syncControls);
-  audio.addEventListener("ended", syncControls);
+  audio.addEventListener("ended", function () {
+    if (!audio.ended) {
+      return;
+    }
+    completePlayback();
+    syncControls();
+  });
   audio.addEventListener("timeupdate", function () {
     if (!seeking) {
       updateProgress();
     }
+    emitProgress(false);
   });
-  audio.addEventListener("loadedmetadata", syncControls);
+  audio.addEventListener("loadedmetadata", function () {
+    var total = currentDurationMs();
+    if (currentTrack && total > 0) {
+      currentTrack.durationMs = total;
+    }
+    syncControls();
+  });
   audio.addEventListener("durationchange", syncControls);
   audio.addEventListener("seeking", function () {
     updateProgress();
   });
-  audio.addEventListener("seeked", syncControls);
+  audio.addEventListener("seeked", function () {
+    syncControls();
+    emitProgress(true);
+  });
   audio.addEventListener("error", function () {
     if (!hasTrack()) {
       return;

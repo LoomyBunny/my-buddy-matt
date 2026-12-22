@@ -10,7 +10,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
@@ -37,6 +37,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/tracks/:id", get(track_page))
         .route("/tracks/:id/audio", get(track_audio))
         .route("/api/status", get(status))
+        .route("/api/play-events", get(play_events).post(record_play_event))
         .route("/healthz", get(healthz))
         .route("/static/htmx.min.js", get(htmx_js))
         .route("/static/app.js", get(app_js))
@@ -643,6 +644,199 @@ fn format_duration(duration_ms: i64) -> String {
 
 fn not_found() -> Response {
     (StatusCode::NOT_FOUND, "not found").into_response()
+}
+
+#[derive(Deserialize)]
+struct PlayEventRequest {
+    track_id: i64,
+    event_type: String,
+    position_ms: i64,
+    duration_ms: i64,
+}
+
+#[derive(sqlx::FromRow)]
+struct PlayEventTrackIdentity {
+    id: i64,
+    title: String,
+    path: String,
+    duration_ms: i64,
+}
+
+#[derive(sqlx::FromRow)]
+struct PlayEventRow {
+    id: i64,
+    user_id: i64,
+    track_id: i64,
+    track_title: String,
+    track_path: String,
+    event_type: String,
+    recorded_at: String,
+    position_ms: i64,
+    duration_ms: i64,
+    full_listen: i64,
+    display_name: String,
+    role: String,
+}
+
+#[derive(Serialize)]
+struct PlayEventUserSummary {
+    id: i64,
+    display_name: String,
+    role: String,
+}
+
+#[derive(Serialize)]
+struct PlayEventTrackSummary {
+    id: i64,
+    title: String,
+    path: String,
+}
+
+#[derive(Serialize)]
+struct PlayEventResponse {
+    id: i64,
+    event_type: String,
+    user_id: i64,
+    track_id: i64,
+    user: PlayEventUserSummary,
+    track: PlayEventTrackSummary,
+    timestamp: String,
+    position_ms: i64,
+    duration_ms: i64,
+    full_listen: bool,
+}
+
+impl From<PlayEventRow> for PlayEventResponse {
+    fn from(row: PlayEventRow) -> Self {
+        Self {
+            id: row.id,
+            event_type: row.event_type,
+            user_id: row.user_id,
+            track_id: row.track_id,
+            user: PlayEventUserSummary {
+                id: row.user_id,
+                display_name: row.display_name,
+                role: row.role,
+            },
+            track: PlayEventTrackSummary {
+                id: row.track_id,
+                title: row.track_title,
+                path: row.track_path,
+            },
+            timestamp: row.recorded_at,
+            position_ms: row.position_ms,
+            duration_ms: row.duration_ms,
+            full_listen: row.full_listen == 1,
+        }
+    }
+}
+
+async fn play_events(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<Vec<PlayEventResponse>>, Response> {
+    let rows = sqlx::query_as::<_, PlayEventRow>(
+        "SELECT pe.id, pe.user_id, pe.track_id, pe.track_title, pe.track_path, \
+                pe.event_type, pe.recorded_at, pe.position_ms, pe.duration_ms, \
+                pe.full_listen, u.display_name, u.role \
+         FROM play_events pe JOIN users u ON u.id = pe.user_id \
+         ORDER BY pe.id",
+    )
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|error| internal_error(error, "failed to list Play Events"))?;
+
+    Ok(Json(rows.into_iter().map(Into::into).collect()))
+}
+
+async fn record_play_event(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<PlayEventRequest>,
+) -> Result<(StatusCode, Json<PlayEventResponse>), Response> {
+    if request.position_ms < 0 || request.duration_ms < 0 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "position_ms and duration_ms must be non-negative",
+        )
+            .into_response());
+    }
+    if !matches!(
+        request.event_type.as_str(),
+        "started" | "progress" | "completed" | "skipped"
+    ) {
+        return Err((StatusCode::BAD_REQUEST, "invalid Play Event type").into_response());
+    }
+
+    let host = load_host(&state.pool).await?;
+    let track = sqlx::query_as::<_, PlayEventTrackIdentity>(
+        "SELECT id, title, path, duration_ms FROM tracks WHERE id = ?",
+    )
+    .bind(request.track_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|error| internal_error(error, "failed to load Track for Play Event"))?
+    .ok_or_else(not_found)?;
+    let duration_ms = if track.duration_ms > 0 {
+        track.duration_ms
+    } else {
+        request.duration_ms
+    };
+    let reaches_full_listen =
+        duration_ms > 0 && request.position_ms.saturating_mul(2) >= duration_ms;
+
+    let mut tx = state
+        .pool
+        .begin()
+        .await
+        .map_err(|error| internal_error(error, "failed to start Play Event transaction"))?;
+    let event_id = sqlx::query(
+        "INSERT INTO play_events \
+         (user_id, track_id, track_title, track_path, event_type, position_ms, duration_ms, full_listen) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, 0)",
+    )
+    .bind(host.id)
+    .bind(track.id)
+    .bind(&track.title)
+    .bind(&track.path)
+    .bind(&request.event_type)
+    .bind(request.position_ms)
+    .bind(duration_ms)
+    .execute(&mut *tx)
+    .await
+    .map_err(|error| internal_error(error, "failed to record Play Event"))?
+    .last_insert_rowid();
+
+    if reaches_full_listen {
+        sqlx::query(
+            "UPDATE play_events SET full_listen = 1 \
+             WHERE id = ? AND NOT EXISTS ( \
+                 SELECT 1 FROM play_events AS other \
+                 WHERE other.user_id = ? AND other.track_id = ? AND other.full_listen = 1 \
+             )",
+        )
+        .bind(event_id)
+        .bind(host.id)
+        .bind(track.id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| internal_error(error, "failed to mark Full Listen"))?;
+    }
+
+    let row = sqlx::query_as::<_, PlayEventRow>(
+        "SELECT pe.id, pe.user_id, pe.track_id, pe.track_title, pe.track_path, \
+                pe.event_type, pe.recorded_at, pe.position_ms, pe.duration_ms, \
+                pe.full_listen, u.display_name, u.role \
+         FROM play_events pe JOIN users u ON u.id = pe.user_id \
+         WHERE pe.id = ?",
+    )
+    .bind(event_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|error| internal_error(error, "failed to load recorded Play Event"))?;
+    tx.commit()
+        .await
+        .map_err(|error| internal_error(error, "failed to commit Play Event"))?;
+
+    Ok((StatusCode::CREATED, Json(row.into())))
 }
 
 #[derive(Serialize)]

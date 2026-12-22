@@ -145,6 +145,26 @@ fn http_get_with_headers(
     path: &str,
     headers: &[(&str, &str)],
 ) -> std::io::Result<HttpResponse> {
+    http_request(port, "GET", path, headers, None)
+}
+
+fn http_post_json(port: u16, path: &str, body: &str) -> std::io::Result<HttpResponse> {
+    http_request(
+        port,
+        "POST",
+        path,
+        &[("Content-Type", "application/json")],
+        Some(body),
+    )
+}
+
+fn http_request(
+    port: u16,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Option<&str>,
+) -> std::io::Result<HttpResponse> {
     let mut stream = TcpStream::connect_timeout(
         &format!("127.0.0.1:{port}").parse().unwrap(),
         Duration::from_secs(2),
@@ -153,12 +173,18 @@ fn http_get_with_headers(
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     write!(
         stream,
-        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n"
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n"
     )?;
     for (name, value) in headers {
         write!(stream, "{name}: {value}\r\n")?;
     }
+    if let Some(body) = body {
+        write!(stream, "Content-Length: {}\r\n", body.len())?;
+    }
     write!(stream, "\r\n")?;
+    if let Some(body) = body {
+        stream.write_all(body.as_bytes())?;
+    }
     stream.flush()?;
 
     let mut raw = Vec::new();
@@ -1021,6 +1047,8 @@ fn streams_track_audio_and_exposes_play_controls() {
     assert_eq!(track_page.status, 200);
     assert!(track_page.body.contains("data-play-track"));
     assert!(track_page.body.contains("Play Track"));
+    assert!(track_page.body.contains("data-track-id"));
+    assert!(track_page.body.contains("data-track-duration-ms"));
 
     let audio_url = track_audio_url(&track_page.body);
     assert!(audio_url.ends_with("/audio"));
@@ -1092,4 +1120,91 @@ fn rejects_track_symlink_outside_music_folder() {
     let response = app.get(&audio_url);
     assert_eq!(response.status, 404);
     assert_ne!(response.raw_body, fs::read(&outside_file).unwrap());
+}
+
+#[test]
+fn records_play_events_and_marks_full_listen_at_threshold() {
+    let fixture = TestFixture::new();
+    copy_fixture(&fixture.music_dir, "track.flac", "song.flac");
+
+    let app = TestApp::start(&fixture.data_dir, &fixture.music_dir);
+    app.wait_until_scan_completed();
+
+    let index = app.get("/");
+    let artist_href = link_to(&index.body, "Artist flac");
+    let artist_page = app.get(&artist_href);
+    let album_href = link_to(&artist_page.body, "Album flac");
+    let album_page = app.get(&album_href);
+    let track_href = link_to(&album_page.body, "Title flac");
+    let track_page = app.get(&track_href);
+    let audio_url = track_audio_url(&track_page.body);
+    let track_id = audio_url
+        .strip_prefix("/tracks/")
+        .and_then(|rest| rest.split('/').next())
+        .expect("audio URL should contain a Track ID")
+        .parse::<i64>()
+        .unwrap();
+
+    let empty = app.get("/api/play-events");
+    assert_eq!(empty.status, 200);
+    assert_eq!(empty.body, "[]");
+
+    let post_event = |event_type: &str, position_ms: i64| {
+        let body = format!(
+            r#"{{"track_id":{track_id},"event_type":"{event_type}","position_ms":{position_ms},"duration_ms":500}}"#
+        );
+        http_post_json(app.port, "/api/play-events", &body).unwrap()
+    };
+
+    let mut responses = Vec::new();
+    for (event_type, position_ms) in [
+        ("started", 0),
+        ("progress", 100),
+        ("skipped", 100),
+        ("started", 0),
+        ("progress", 250),
+        ("progress", 300),
+        ("completed", 500),
+    ] {
+        let response = post_event(event_type, position_ms);
+        assert_eq!(
+            response.status, 201,
+            "event {event_type} should be accepted"
+        );
+        let event: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        assert!(!event["timestamp"].as_str().unwrap().is_empty());
+        assert!(event["duration_ms"].as_i64().unwrap() > 0);
+        responses.push(event);
+    }
+
+    assert_eq!(responses[0]["full_listen"].as_bool(), Some(false));
+    assert_eq!(responses[1]["full_listen"].as_bool(), Some(false));
+    assert_eq!(responses[4]["full_listen"].as_bool(), Some(true));
+    assert_eq!(responses[5]["full_listen"].as_bool(), Some(false));
+
+    let response = app.get("/api/play-events");
+    assert_eq!(response.status, 200);
+    let events: Vec<serde_json::Value> = serde_json::from_str(&response.body).unwrap();
+    assert_eq!(events.len(), 7);
+    assert!(events.iter().all(|event| {
+        event["user"]["display_name"].as_str() == Some("Host")
+            && event["track"]["id"].as_i64() == Some(track_id)
+            && !event["timestamp"].as_str().unwrap().is_empty()
+    }));
+    assert!(events.iter().any(|event| {
+        event["event_type"].as_str() == Some("skipped")
+            && event["position_ms"].as_i64() == Some(100)
+    }));
+    assert!(events.iter().any(|event| {
+        event["event_type"].as_str() == Some("progress")
+            && event["position_ms"].as_i64() == Some(100)
+            && event["full_listen"].as_bool() == Some(false)
+    }));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event["full_listen"].as_bool() == Some(true))
+            .count(),
+        1
+    );
 }
