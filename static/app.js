@@ -4,40 +4,182 @@
   var audio = document.getElementById("player-audio");
   var toggle = document.getElementById("player-toggle");
   var trackLabel = document.getElementById("player-track");
+  var timeLabel = document.getElementById("player-time");
+  var seek = document.getElementById("player-seek");
+  var errorLabel = document.getElementById("player-error");
 
   if (!audio || !toggle) {
     return;
   }
 
-  function syncControls() {
-    if (audio.src) {
-      toggle.disabled = false;
-      toggle.textContent = audio.paused ? "Play" : "Pause";
-    } else {
-      toggle.disabled = true;
-      toggle.textContent = "Play";
-      if (trackLabel) {
-        trackLabel.textContent = "No Track selected";
+  var currentTitle = "No Track selected";
+  var seeking = false;
+  var playbackGeneration = 0;
+
+  function hasTrack() {
+    return Boolean(audio.getAttribute("src"));
+  }
+
+  function duration() {
+    return Number.isFinite(audio.duration) && audio.duration >= 0
+      ? audio.duration
+      : null;
+  }
+
+  function formatTime(value) {
+    if (!Number.isFinite(value) || value < 0) {
+      return "--:--";
+    }
+
+    var totalSeconds = Math.floor(value);
+    var hours = Math.floor(totalSeconds / 3600);
+    var minutes = Math.floor((totalSeconds % 3600) / 60);
+    var seconds = String(totalSeconds % 60);
+    if (seconds.length < 2) {
+      seconds = "0" + seconds;
+    }
+
+    if (hours > 0) {
+      return hours + ":" + String(minutes).padStart(2, "0") + ":" + seconds;
+    }
+    return minutes + ":" + seconds;
+  }
+
+  function clearError() {
+    if (errorLabel) {
+      errorLabel.textContent = "";
+      errorLabel.hidden = true;
+    }
+  }
+
+  function showError(message) {
+    if (errorLabel) {
+      errorLabel.textContent = message;
+      errorLabel.hidden = false;
+    }
+  }
+
+  function updateProgress(position) {
+    if (timeLabel) {
+      var current =
+        typeof position === "number" && Number.isFinite(position)
+          ? position
+          : Number.isFinite(audio.currentTime)
+            ? audio.currentTime
+            : 0;
+      var total = duration();
+      timeLabel.textContent =
+        formatTime(current) + " / " + (total === null ? "--:--" : formatTime(total));
+    }
+
+    if (!seek) {
+      return;
+    }
+
+    var total = duration();
+    if (total !== null) {
+      seek.max = String(total);
+      if (!seeking) {
+        var current = Number.isFinite(audio.currentTime) ? audio.currentTime : 0;
+        seek.value = String(Math.min(current, total));
       }
+      seek.setAttribute(
+        "aria-valuetext",
+        formatTime(Number(seek.value)) + " of " + formatTime(total)
+      );
+    } else {
+      seek.value = "0";
+      seek.removeAttribute("aria-valuetext");
+    }
+
+    seek.disabled =
+      !hasTrack() ||
+      Boolean(audio.error) ||
+      Boolean(errorLabel && !errorLabel.hidden) ||
+      total === null ||
+      total <= 0;
+  }
+
+  function syncControls() {
+    var selected = hasTrack();
+    toggle.disabled = !selected;
+    toggle.textContent = selected && !audio.paused ? "Pause" : "Play";
+
+    if (!selected) {
+      currentTitle = "No Track selected";
+      if (trackLabel) {
+        trackLabel.textContent = currentTitle;
+      }
+      clearError();
+    }
+
+    updateProgress();
+  }
+
+  function playbackFailed(error) {
+    if (error && error.name === "AbortError") {
+      syncControls();
+      return;
+    }
+    if (error && error.name === "NotAllowedError") {
+      if (trackLabel) {
+        trackLabel.textContent = currentTitle + " — press Play to start playback";
+      }
+    } else {
+      showError(
+        "This Track cannot be played. The file may be unavailable or the browser may not support its codec."
+      );
+    }
+    syncControls();
+  }
+
+  function startPlayback() {
+    playbackGeneration += 1;
+    var generation = playbackGeneration;
+    if (audio.error) {
+      audio.load();
+    }
+    clearError();
+    if (trackLabel) {
+      trackLabel.textContent = currentTitle;
+    }
+
+    var playback;
+    try {
+      playback = audio.play();
+    } catch (error) {
+      if (generation === playbackGeneration) {
+        playbackFailed(error);
+      }
+      return;
+    }
+    if (playback && typeof playback.catch === "function") {
+      playback.catch(function (error) {
+        if (generation === playbackGeneration) {
+          playbackFailed(error);
+        }
+      });
     }
   }
 
   function playTrack(url, title) {
+    currentTitle = title || "Track";
+    seeking = false;
+    clearError();
     audio.src = url;
+    audio.load();
     if (trackLabel) {
-      trackLabel.textContent = title || "Track";
+      trackLabel.textContent = currentTitle;
+    }
+    if (timeLabel) {
+      timeLabel.textContent = "0:00 / --:--";
+    }
+    if (seek) {
+      seek.value = "0";
+      seek.disabled = true;
     }
     syncControls();
-    var playback = audio.play();
-    if (playback && typeof playback.catch === "function") {
-      playback.catch(function () {
-        syncControls();
-        if (trackLabel) {
-          trackLabel.textContent =
-            (title || "Track") + " — press Play to start playback";
-        }
-      });
-    }
+    startPlayback();
   }
 
   document.addEventListener("click", function (event) {
@@ -47,29 +189,75 @@
     if (!trigger) {
       return;
     }
-    event.preventDefault();
     var url = trigger.getAttribute("data-track-url");
     if (!url) {
       return;
     }
+    event.preventDefault();
     playTrack(url, trigger.getAttribute("data-track-title"));
   });
 
   toggle.addEventListener("click", function () {
+    if (!hasTrack()) {
+      return;
+    }
     if (audio.paused) {
-      audio.play().catch(function () {
-        if (trackLabel) {
-          trackLabel.textContent = "This Track cannot be played in this browser";
-        }
-      });
+      startPlayback();
     } else {
       audio.pause();
     }
   });
 
-  audio.addEventListener("play", syncControls);
+  if (seek) {
+    seek.addEventListener("input", function () {
+      if (seek.disabled) {
+        return;
+      }
+      seeking = true;
+      var position = Number(seek.value);
+      if (Number.isFinite(position)) {
+        audio.currentTime = position;
+        updateProgress(position);
+      }
+    });
+    seek.addEventListener("change", function () {
+      seeking = false;
+      updateProgress();
+    });
+    seek.addEventListener("blur", function () {
+      seeking = false;
+      updateProgress();
+    });
+  }
+
+  audio.addEventListener("play", function () {
+    if (trackLabel) {
+      trackLabel.textContent = currentTitle;
+    }
+    syncControls();
+  });
   audio.addEventListener("pause", syncControls);
   audio.addEventListener("ended", syncControls);
+  audio.addEventListener("timeupdate", function () {
+    if (!seeking) {
+      updateProgress();
+    }
+  });
+  audio.addEventListener("loadedmetadata", syncControls);
+  audio.addEventListener("durationchange", syncControls);
+  audio.addEventListener("seeking", function () {
+    updateProgress();
+  });
+  audio.addEventListener("seeked", syncControls);
+  audio.addEventListener("error", function () {
+    if (!hasTrack()) {
+      return;
+    }
+    showError(
+      "This Track cannot be played. The file may be unavailable or the browser may not support its codec."
+    );
+    syncControls();
+  });
 
   syncControls();
 })();

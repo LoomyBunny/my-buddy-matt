@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fmt::Display;
-use std::path::{Path as FilePath, PathBuf};
+use std::path::{Component, Path as FilePath, PathBuf};
 use std::sync::Arc;
 
 use askama::Template;
@@ -480,11 +480,31 @@ async fn track_audio(
         .map_err(|error| internal_error(error, "failed to load Track path"))?
         .ok_or_else(not_found)?;
 
-    if relative_path.starts_with('/') || relative_path.split('/').any(|part| part == "..") {
+    let relative = FilePath::new(&relative_path);
+    if relative.is_absolute()
+        || relative
+            .components()
+            .any(|component| !matches!(component, Component::Normal(_)))
+    {
         return Err(not_found());
     }
 
-    let audio_path = state.music_dir.join(&relative_path);
+    let music_dir = tokio::fs::canonicalize(&state.music_dir)
+        .await
+        .map_err(|error| internal_error(error, "failed to resolve Music folder"))?;
+    let audio_path = match tokio::fs::canonicalize(music_dir.join(relative)).await {
+        Ok(path) => path,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(not_found());
+        }
+        Err(error) => {
+            return Err(internal_error(error, "failed to resolve Track Media File"));
+        }
+    };
+    if !audio_path.starts_with(&music_dir) {
+        return Err(not_found());
+    }
+
     let metadata = match tokio::fs::metadata(&audio_path).await {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Err(not_found()),

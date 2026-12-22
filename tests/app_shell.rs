@@ -207,6 +207,11 @@ fn serves_empty_library_shell_and_creates_database() {
     assert!(page.body.contains("Library scan completed"));
     assert!(!page.body.contains("hx-trigger=\"every"));
     assert!(page.body.contains("id=\"player\""));
+    assert!(page.body.contains("id=\"player-seek\""));
+    assert!(page.body.contains("type=\"range\""));
+    assert!(page.body.contains("id=\"player-time\""));
+    assert!(page.body.contains("id=\"player-error\""));
+    assert!(page.body.contains("role=\"alert\""));
     assert!(page.body.contains("/static/htmx.min.js"));
     assert!(page.body.contains("/static/app.js"));
     assert!(
@@ -323,6 +328,16 @@ fn link_to(body: &str, text: &str) -> String {
     let href_start = before.rfind("href=\"").expect("link should have href") + 6;
     let href_end = body[href_start..].find('"').unwrap();
     body[href_start..href_start + href_end].to_string()
+}
+
+fn track_audio_url(body: &str) -> String {
+    let audio_marker = "data-track-url=\"";
+    let audio_start = body
+        .find(audio_marker)
+        .expect("Track view should expose an audio URL")
+        + audio_marker.len();
+    let audio_end = body[audio_start..].find('"').unwrap();
+    body[audio_start..audio_start + audio_end].to_string()
 }
 
 fn count_occurrences(body: &str, needle: &str) -> usize {
@@ -1003,16 +1018,7 @@ fn streams_track_audio_and_exposes_play_controls() {
     assert!(track_page.body.contains("data-play-track"));
     assert!(track_page.body.contains("Play Track"));
 
-    let audio_marker = "data-track-url=\"";
-    let audio_start = track_page
-        .body
-        .find(audio_marker)
-        .expect("Track view should expose an audio URL")
-        + audio_marker.len();
-    let audio_end = track_page.body[audio_start..]
-        .find('"')
-        .expect("audio URL should end with a quote");
-    let audio_url = track_page.body[audio_start..audio_start + audio_end].to_string();
+    let audio_url = track_audio_url(&track_page.body);
     assert!(audio_url.ends_with("/audio"));
 
     let expected_file = fixture.music_dir.join("song.flac");
@@ -1051,4 +1057,35 @@ fn streams_track_audio_and_exposes_play_controls() {
     let snapshot_before = music_snapshot(&fixture.music_dir);
     let _ = app.get(&audio_url);
     assert_eq!(music_snapshot(&fixture.music_dir), snapshot_before);
+}
+
+#[cfg(unix)]
+#[test]
+fn rejects_track_symlink_outside_music_folder() {
+    use std::os::unix::fs::symlink;
+
+    let fixture = TestFixture::new();
+    copy_fixture(&fixture.music_dir, "track.flac", "song.flac");
+
+    let app = TestApp::start(&fixture.data_dir, &fixture.music_dir);
+    app.wait_until_scan_completed();
+
+    let index = app.get("/");
+    let artist_href = link_to(&index.body, "Artist flac");
+    let artist_page = app.get(&artist_href);
+    let album_href = link_to(&artist_page.body, "Album flac");
+    let album_page = app.get(&album_href);
+    let track_href = link_to(&album_page.body, "Title flac");
+    let track_page = app.get(&track_href);
+    let audio_url = track_audio_url(&track_page.body);
+
+    let outside_file = fixture._temp.path().join("outside.flac");
+    fs::copy(fixture_path("track.flac"), &outside_file).unwrap();
+    let music_track = fixture.music_dir.join("song.flac");
+    fs::remove_file(&music_track).unwrap();
+    symlink(&outside_file, &music_track).unwrap();
+
+    let response = app.get(&audio_url);
+    assert_eq!(response.status, 404);
+    assert_ne!(response.raw_body, fs::read(&outside_file).unwrap());
 }
