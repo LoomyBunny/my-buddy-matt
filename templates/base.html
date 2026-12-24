@@ -11,6 +11,10 @@
   <body>
     <header class="app-header">
       <a class="brand" href="/" hx-get="/" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">my-buddy-matt</a>
+      <nav class="main-nav" aria-label="Main navigation">
+        <a href="/mixes" hx-get="/mixes" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">Daily Mixes</a>
+        <a href="/recent" hx-get="/recent" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">Recent Plays</a>
+      </nav>
       <span class="host-user">Host: {{ host_name }}</span>
     </header>
 {% endif %}

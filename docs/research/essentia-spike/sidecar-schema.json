@@ -1,0 +1,164 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "my-buddy-matt local Essentia sidecar v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "created_utc",
+    "source",
+    "analyzer",
+    "models",
+    "status",
+    "genres",
+    "low_level",
+    "runtime",
+    "warnings",
+    "errors"
+  ],
+  "properties": {
+    "schema_version": { "const": "my-buddy-matt/essentia-sidecar-v1" },
+    "created_utc": { "type": "string", "format": "date-time" },
+    "usage": { "type": "string" },
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sha256", "duration_seconds"],
+      "properties": {
+        "filename": { "type": "string" },
+        "format": { "type": "string" },
+        "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "duration_seconds": { "type": "number", "exclusiveMinimum": 0 }
+      }
+    },
+    "analyzer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "version", "runtime"],
+      "properties": {
+        "name": { "const": "essentia" },
+        "version": { "type": "string" },
+        "runtime": { "type": "string" },
+        "numpy_version": { "type": "string" },
+        "ffmpeg_version": { "type": "string" }
+      }
+    },
+    "models": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["embedding", "classifier"],
+      "properties": {
+        "embedding": { "$ref": "#/$defs/model" },
+        "classifier": { "$ref": "#/$defs/model" }
+      }
+    },
+    "status": { "enum": ["ok", "partial", "failed"] },
+    "genres": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "aggregation", "frame_count", "threshold", "score_semantics", "scores", "labels_at_or_above_threshold"],
+      "properties": {
+        "type": { "const": "multi-label" },
+        "aggregation": { "type": "string" },
+        "frame_count": { "type": "integer", "minimum": 1 },
+        "threshold": { "type": "number", "minimum": 0, "maximum": 1 },
+        "score_semantics": { "type": "string" },
+        "scores": {
+          "type": "array",
+          "minItems": 87,
+          "maxItems": 87,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["index", "label", "score"],
+            "properties": {
+              "index": { "type": "integer", "minimum": 0, "maximum": 86 },
+              "label": { "type": "string", "minLength": 1 },
+              "score": { "type": "number", "minimum": 0, "maximum": 1 }
+            }
+          },
+          "description": "One entry per classifier metadata class, in class-index order; labels must be unique."
+        },
+        "labels_at_or_above_threshold": {
+          "type": "array",
+          "items": { "type": "string" },
+          "uniqueItems": true
+        }
+      }
+    },
+    "low_level": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["bpm", "bpm_confidence", "key", "scale", "key_strength", "energy", "loudness"],
+      "properties": {
+        "bpm": { "type": ["number", "null"] },
+        "bpm_confidence": { "type": ["number", "null"] },
+        "key": { "type": ["string", "null"] },
+        "scale": { "type": ["string", "null"] },
+        "key_strength": { "type": ["number", "null"] },
+        "energy": {
+          "type": ["object", "null"],
+          "required": ["sum_squared_samples", "rms", "rms_dbfs", "definition"],
+          "properties": {
+            "sum_squared_samples": { "type": "number" },
+            "rms": { "type": "number" },
+            "rms_dbfs": { "type": ["number", "null"] },
+            "definition": { "type": "string" }
+          }
+        },
+        "loudness": {
+          "type": ["object", "null"],
+          "required": ["algorithm", "integrated_lufs", "loudness_range_lu", "true_peak_dbfs"],
+          "properties": {
+            "algorithm": { "type": "string" },
+            "integrated_lufs": { "type": ["number", "null"] },
+            "loudness_range_lu": { "type": ["number", "null"] },
+            "true_peak_dbfs": { "type": ["number", "null"] }
+          }
+        }
+      }
+    },
+    "runtime": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["genre_wall_seconds", "genre_peak_rss_bytes"],
+      "properties": {
+        "genre_wall_seconds": { "type": "number", "minimum": 0 },
+        "genre_peak_rss_bytes": { "type": "integer", "minimum": 0 },
+        "genre_internal_seconds": { "type": "number", "minimum": 0 },
+        "low_level_wall_seconds": { "type": "number", "minimum": 0 },
+        "low_level_peak_rss_bytes": { "type": "integer", "minimum": 0 },
+        "loudness_wall_seconds": { "type": "number", "minimum": 0 },
+        "loudness_peak_rss_bytes": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "warnings": { "type": "array", "items": { "type": "string" } },
+    "errors": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["stage", "type", "message"],
+        "properties": {
+          "stage": { "type": "string" },
+          "type": { "type": "string" },
+          "message": { "type": "string" }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "model": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "version", "sha256", "url"],
+      "properties": {
+        "name": { "type": "string" },
+        "version": { "type": "string" },
+        "release_date": { "type": "string" },
+        "framework_version": { "type": "string" },
+        "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "url": { "type": "string", "format": "uri" }
+      }
+    }
+  }
+}

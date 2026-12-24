@@ -11,9 +11,13 @@
       </nav>
       <article class="track-detail">
         <h2>{{ track.title }}</h2>
+        {% if available %}
         <p class="track-actions">
           <button type="button" class="track-play" data-play-track data-track-id="{{ track.id }}" data-track-url="/tracks/{{ track.id }}/audio" data-track-title="{{ track.title }}" data-track-duration-ms="{{ track.duration_ms }}">Play Track</button>
         </p>
+        {% else %}
+        <p class="empty-note">No Media Files are currently available for this retained Track.</p>
+        {% endif %}
         <dl>
           <dt>Title</dt>
           <dd>{{ track.title }}</dd>
@@ -37,8 +41,24 @@
           <dd>{% match track.genre %}{% when Some with (genre) %}{{ genre }}{% when None %}—{% endmatch %}</dd>
           <dt>Duration</dt>
           <dd><span data-duration-ms="{{ track.duration_ms }}">{{ duration_display }}</span></dd>
-          <dt>Media File</dt>
-          <dd><code>{{ track.path }}</code></dd>
+          <dt>Media Files</dt>
+          <dd>
+            {% if media_files.is_empty() %}
+            None available
+            {% else %}
+            <ul class="media-file-list">
+              {% for media_file in media_files %}
+              <li>
+                <code>{{ media_file.path }}</code>
+                {% if media_file.preferred %}<span>(preferred)</span>{% endif %}
+                <span>{{ media_file.file_size }} bytes</span>
+                {% match media_file.identity_diagnostic %}
+                {% when Some with (diagnostic) %}<span class="identity-diagnostic">{{ diagnostic }}</span>{% when None %}{% endmatch %}
+              </li>
+              {% endfor %}
+            </ul>
+            {% endif %}
+          </dd>
         </dl>
       </article>
 {% endblock %}

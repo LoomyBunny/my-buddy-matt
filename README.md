@@ -45,6 +45,19 @@ docker compose up -d
 | `MUSIC_DIR`          | `/music` | Read-only folder containing the Library's files |
 | `DATA_DIR`           | `/data`  | Writable folder for the SQLite database         |
 | `PORT`               | `8080`   | HTTP listen port (publish the same port on the host) |
+| `MIX_SIZE`           | `25`     | Target Tracks per Mix candidate (filled with any available tracks if eligible tracks are fewer) |
+| `MIX_GENRE_WEIGHT`   | `0.45`   | Genre affinity weight in Mix ranking            |
+| `MIX_HISTORY_WEIGHT` | `0.35`   | Local listening history weight                  |
+| `MIX_SONIC_WEIGHT`   | `0.15`   | Sonic transition weight                         |
+| `MIX_DIVERSITY_WEIGHT` | `0.05` | Adjacent Artist/Album penalty weight          |
+| `ENRICHMENT_ALLOWED_EMBEDDING_SHA256` | pinned spike model | Override the accepted Essentia embedding extractor hash |
+| `ENRICHMENT_ALLOWED_CLASSIFIER_SHA256` | pinned spike model | Override the accepted Essentia genre classifier hash |
+
+### Daily Mixes and Enrichment
+
+The app generates four daily Mix candidates from local listening history and embedded genres: Popular 30, Popular 90, Deep Cuts, and Discovery. Candidates are ephemeral — nothing is saved until you play a Track, which saves an immutable Mix snapshot.
+
+Optional sonic Enrichment (BPM, key, energy, loudness, genre scores) can be imported from an external Essentia sidecar via `POST /api/enrichment/import`. The sidecar runs outside the container; only pinned model hashes are accepted. See `docs/adr/0006-mix-candidates-optional-essentia-sidecar.md` for the design.
 
 ## Development
 

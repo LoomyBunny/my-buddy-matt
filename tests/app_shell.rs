@@ -46,6 +46,17 @@ impl TestFixture {
     }
 }
 
+async fn app_database(data_dir: &Path) -> sqlx::SqlitePool {
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(data_dir.join("app.db"))
+        .foreign_keys(true);
+    sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .unwrap()
+}
+
 struct TestApp {
     child: Option<Child>,
     port: u16,
@@ -81,10 +92,10 @@ impl TestApp {
     fn wait_until_ready(&self) {
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
-            if let Ok(response) = http_get(self.port, "/healthz") {
-                if response.status == 200 {
-                    return;
-                }
+            if let Ok(response) = http_get(self.port, "/healthz")
+                && response.status == 200
+            {
+                return;
             }
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -95,10 +106,11 @@ impl TestApp {
         let deadline = Instant::now() + Duration::from_secs(15);
         let marker = format!("data-scan-state=\"{state}\"");
         while Instant::now() < deadline {
-            if let Ok(response) = http_get(self.port, "/library/fragment") {
-                if response.status == 200 && response.body.contains(&marker) {
-                    return;
-                }
+            if let Ok(response) = http_get(self.port, "/library/fragment")
+                && response.status == 200
+                && response.body.contains(&marker)
+            {
+                return;
             }
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -389,6 +401,17 @@ fn count_occurrences(body: &str, needle: &str) -> usize {
     body.match_indices(needle).count()
 }
 
+fn track_ids(body: &str) -> Vec<i64> {
+    const MARKER: &str = "data-play-track data-track-id=\"";
+    body.match_indices(MARKER)
+        .map(|(index, _)| {
+            let value = &body[index + MARKER.len()..];
+            let end = value.find('"').expect("Track ID attribute should end");
+            value[..end].parse().expect("Track ID should be numeric")
+        })
+        .collect()
+}
+
 fn music_snapshot(dir: &Path) -> Vec<(String, Vec<u8>, std::time::SystemTime)> {
     fn visit(
         root: &Path,
@@ -419,6 +442,7 @@ fn music_snapshot(dir: &Path) -> Vec<(String, Vec<u8>, std::time::SystemTime)> {
     snapshot
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_tagged_flac(
     destination: &Path,
     title: &str,
@@ -465,6 +489,36 @@ fn write_tagged_flac(
         tag.insert_text(ItemKey::Genre, genre.to_string());
     }
 
+    tagged.insert_tag(tag);
+    tagged
+        .save_to_path(destination, WriteOptions::default())
+        .unwrap();
+}
+
+fn write_tagged_flac_with_genres(
+    destination: &Path,
+    title: &str,
+    artist: &str,
+    album: &str,
+    genres: &[&str],
+) {
+    use lofty::config::WriteOptions;
+    use lofty::file::{AudioFile, TaggedFileExt};
+    use lofty::tag::{ItemKey, ItemValue, Tag, TagItem, TagType};
+
+    fs::copy(fixture_path("track.flac"), destination).unwrap();
+    let mut tagged = lofty::read_from_path(destination).unwrap();
+    tagged.clear();
+    let mut tag = Tag::new(TagType::VorbisComments);
+    tag.insert_text(ItemKey::TrackTitle, title.to_string());
+    tag.insert_text(ItemKey::TrackArtist, artist.to_string());
+    tag.insert_text(ItemKey::AlbumTitle, album.to_string());
+    for genre in genres {
+        tag.push(TagItem::new(
+            ItemKey::Genre,
+            ItemValue::Text((*genre).to_string()),
+        ));
+    }
     tagged.insert_tag(tag);
     tagged
         .save_to_path(destination, WriteOptions::default())
@@ -590,10 +644,12 @@ fn scans_supported_formats_and_browses_library_via_htmx() {
     assert_eq!(music_snapshot(&fixture.music_dir), snapshot_before);
 
     let nested_album_page = app.get(&album_href);
-    assert!(
-        count_occurrences(&nested_album_page.body, ">Title flac</a>") >= 2,
-        "nested Media Files should be indexed as well"
+    assert_eq!(
+        count_occurrences(&nested_album_page.body, ">Title flac</a>"),
+        1,
+        "identical normalized Metadata should form one logical Track"
     );
+    assert!(nested_album_page.body.contains("2 Media Files"));
 }
 
 #[test]
@@ -1318,8 +1374,8 @@ fn manual_rescan_reconciles_library_and_retains_play_events() {
     assert!(track_audio_url_for(&app, "New Artist", "New Album", "New Title").ends_with("/audio"));
     assert_eq!(
         app.get(&format!("/tracks/{old_track_id}")).status,
-        404,
-        "the removed Track should no longer be browsable"
+        200,
+        "a rename with unchanged normalized identity retains the logical Track"
     );
 
     let events_response = app.get("/api/play-events");
@@ -1350,4 +1406,1310 @@ fn manual_rescan_htmx_returns_updated_library_fragment() {
     assert!(response.body.contains("hx-trigger=\"every 1s\""));
     assert!(response.body.contains("Rescan Library"));
     app.wait_until_scan_completed();
+}
+
+#[test]
+fn normalized_metadata_deduplicates_media_files() {
+    let fixture = TestFixture::new();
+    fs::create_dir_all(fixture.music_dir.join("nested")).unwrap();
+    write_tagged_flac(
+        &fixture.music_dir.join("a.flac"),
+        "Same Title",
+        &["Artist Name"],
+        Some("Same Album"),
+        Some("Album Artist"),
+        Some(1),
+        Some(1),
+        Some(2024),
+        Some("Rock"),
+    );
+    write_tagged_flac(
+        &fixture.music_dir.join("nested/b.flac"),
+        "same title",
+        &["artist name"],
+        Some("same album"),
+        Some("album artist"),
+        Some(1),
+        Some(1),
+        Some(2024),
+        Some("Rock"),
+    );
+    let snapshot_before = music_snapshot(&fixture.music_dir);
+
+    let app = TestApp::start(&fixture.data_dir, &fixture.music_dir);
+    app.wait_until_scan_completed();
+
+    let index = app.get("/");
+    let artist_href = link_to(&index.body, "Artist Name");
+    let artist_page = app.get(&artist_href);
+    let album_href = link_to(&artist_page.body, "Same Album");
+    let album_page = app.get(&album_href);
+    assert_eq!(
+        count_occurrences(&album_page.body, "data-play-track"),
+        1,
+        "normalized duplicates should have one logical album play control"
+    );
+
+    let track_href = link_to(&album_page.body, "Same Title");
+    let track_page = app.get(&track_href);
+    assert_eq!(track_page.status, 200);
+    assert!(track_page.body.contains("a.flac"));
+    assert!(track_page.body.contains("nested/b.flac"));
+    assert_eq!(music_snapshot(&fixture.music_dir), snapshot_before);
+}
+
+#[test]
+fn missing_identity_metadata_remains_separate_with_visible_diagnostics() {
+    let fixture = TestFixture::new();
+    fs::create_dir_all(fixture.music_dir.join("nested")).unwrap();
+    for path in ["a.flac", "nested/b.flac"] {
+        write_tagged_flac(
+            &fixture.music_dir.join(path),
+            "Same Title",
+            &["Same Artist"],
+            None,
+            None,
+            Some(1),
+            Some(1),
+            Some(2024),
+            Some("Rock"),
+        );
+    }
+    let snapshot_before = music_snapshot(&fixture.music_dir);
+
+    let app = TestApp::start(&fixture.data_dir, &fixture.music_dir);
+    app.wait_until_scan_completed();
+
+    let index = app.get("/");
+    let artist_href = link_to(&index.body, "Same Artist");
+    let artist_page = app.get(&artist_href);
+    let album_href = link_to(&artist_page.body, "Unknown Album");
+    let album_page = app.get(&album_href);
+    let ids = track_ids(&album_page.body);
+    assert_eq!(ids.len(), 2, "missing Album must not merge Media Files");
+    assert_ne!(ids[0], ids[1]);
+    assert_eq!(count_occurrences(&album_page.body, ">Same Title</a>"), 2);
+
+    let pages: Vec<_> = ids
+        .iter()
+        .map(|id| app.get(&format!("/tracks/{id}")))
+        .collect();
+    for page in &pages {
+        assert_eq!(page.status, 200);
+        assert!(
+            page.body
+                .contains("missing normalized Track identity component(s): album")
+        );
+        assert_eq!(count_occurrences(&page.body, "<li>"), 1);
+    }
+    assert!(pages.iter().any(|page| page.body.contains("a.flac")));
+    assert!(pages.iter().any(|page| page.body.contains("nested/b.flac")));
+    assert_eq!(music_snapshot(&fixture.music_dir), snapshot_before);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preferred_media_file_falls_back_and_zero_file_track_is_hidden() {
+    let fixture = TestFixture::new();
+    for path in ["a.flac", "b.flac"] {
+        write_tagged_flac(
+            &fixture.music_dir.join(path),
+            "Same Title",
+            &["Same Artist"],
+            Some("Same Album"),
+            None,
+            Some(1),
+            Some(1),
+            Some(2024),
+            Some("Rock"),
+        );
+    }
+
+    let app = TestApp::start(&fixture.data_dir, &fixture.music_dir);
+    app.wait_until_scan_completed();
+    let audio_url = track_audio_url_for(&app, "Same Artist", "Same Album", "Same Title");
+    let track_id = track_id_from_audio_url(&audio_url);
+    let pool = app_database(&fixture.data_dir).await;
+    let preferred_path = sqlx::query_scalar::<_, String>(
+        "SELECT mf.path FROM tracks t \
+         JOIN media_files mf ON mf.id = t.preferred_media_file_id AND mf.track_id = t.id \
+         WHERE t.id = ?",
+    )
+    .bind(track_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(preferred_path, "a.flac");
+
+    fs::remove_file(fixture.music_dir.join("a.flac")).unwrap();
+    let snapshot_before = music_snapshot(&fixture.music_dir);
+    let response = http_request(app.port, "POST", "/rescan", &[], None).unwrap();
+    assert_eq!(response.status, 303);
+    app.wait_until_scan_completed();
+
+    let fallback_path = sqlx::query_scalar::<_, String>(
+        "SELECT mf.path FROM tracks t \
+         JOIN media_files mf ON mf.id = t.preferred_media_file_id AND mf.track_id = t.id \
+         WHERE t.id = ?",
+    )
+    .bind(track_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(fallback_path, "b.flac");
+    let fallback_audio = app.get(&audio_url);
+    assert_eq!(fallback_audio.status, 200);
+    assert_eq!(
+        fallback_audio.raw_body,
+        fs::read(fixture.music_dir.join("b.flac")).unwrap()
+    );
+    assert_eq!(music_snapshot(&fixture.music_dir), snapshot_before);
+
+    fs::remove_file(fixture.music_dir.join("b.flac")).unwrap();
+    let snapshot_before = music_snapshot(&fixture.music_dir);
+    let response = http_request(app.port, "POST", "/rescan", &[], None).unwrap();
+    assert_eq!(response.status, 303);
+    app.wait_until_scan_completed();
+
+    let retained = sqlx::query_as::<_, (i64, i64, Option<i64>)>(
+        "SELECT (SELECT COUNT(*) FROM tracks WHERE id = ?), \
+                (SELECT COUNT(*) FROM media_files WHERE track_id = ?), \
+                (SELECT preferred_media_file_id FROM tracks WHERE id = ?)",
+    )
+    .bind(track_id)
+    .bind(track_id)
+    .bind(track_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(retained, (1, 0, None));
+    pool.close().await;
+
+    assert_eq!(app.get(&format!("/tracks/{track_id}")).status, 404);
+    assert_eq!(app.get(&audio_url).status, 404);
+    let index = app.get("/");
+    assert!(index.body.contains("Your Library is empty"));
+    assert!(!index.body.contains(">Same Artist</a>"));
+    assert_eq!(music_snapshot(&fixture.music_dir), snapshot_before);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upgrades_0004_with_legacy_history_isolated_from_reused_track_ids() {
+    let fixture = TestFixture::new();
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(fixture.data_dir.join("app.db"))
+        .create_if_missing(true)
+        .foreign_keys(true);
+    let legacy_pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .unwrap();
+
+    let migration_dir = fixture._temp.path().join("migrations-0004");
+    fs::create_dir_all(&migration_dir).unwrap();
+    for (filename, sql) in [
+        ("0001_init.sql", include_str!("../migrations/0001_init.sql")),
+        (
+            "0002_library.sql",
+            include_str!("../migrations/0002_library.sql"),
+        ),
+        (
+            "0003_scan_lifecycle.sql",
+            include_str!("../migrations/0003_scan_lifecycle.sql"),
+        ),
+        (
+            "0004_play_events.sql",
+            include_str!("../migrations/0004_play_events.sql"),
+        ),
+    ] {
+        fs::write(migration_dir.join(filename), sql).unwrap();
+    }
+    sqlx::migrate::Migrator::new(migration_dir.as_path())
+        .await
+        .unwrap()
+        .run(&legacy_pool)
+        .await
+        .unwrap();
+
+    sqlx::raw_sql(
+        r#"
+        INSERT INTO users (id, display_name, role, created_at)
+          VALUES (7, 'Legacy Host', 'host', '2024-01-01T00:00:00Z');
+        INSERT INTO artists (id, name) VALUES (10, 'Legacy Artist');
+        INSERT INTO albums (id, title, album_artist_id)
+          VALUES (20, 'Legacy Album', 10);
+        INSERT INTO tracks (
+          id, path, file_size, modified_ns, title, album_id, duration_ms
+        ) VALUES (1, 'old.flac', 1, 1, 'Legacy Title', 20, 1000);
+        INSERT INTO track_artists (track_id, artist_id, position) VALUES (1, 10, 0);
+        INSERT INTO scan_status (id, state, started_at, finished_at)
+          VALUES (1, 'completed', '2024-01-01T00:00:00Z', '2024-01-01T00:00:00Z');
+        INSERT INTO play_events (
+          id, user_id, track_id, track_title, track_path, event_type,
+          recorded_at, position_ms, duration_ms, full_listen
+        ) VALUES
+          (101, 7, 1, 'Legacy Title', 'old.flac', 'progress',
+           '2024-01-02T00:00:00Z', 600, 1000, 1),
+          (102, 7, 1, 'Legacy Title', 'old.flac', 'started',
+           '2024-01-03T00:00:00Z', 0, 1000, 0);
+        "#,
+    )
+    .execute(&legacy_pool)
+    .await
+    .unwrap();
+    legacy_pool.close().await;
+
+    // The upgraded Library starts empty and is rebuilt only by the normal scan.
+    let app = TestApp::start(&fixture.data_dir, &fixture.music_dir);
+    app.wait_until_scan_completed();
+    let empty_index = app.get("/");
+    assert!(empty_index.body.contains("Your Library is empty"));
+    assert!(empty_index.body.contains("0 Tracks indexed"));
+    assert!(empty_index.body.contains("0 Media Files indexed"));
+
+    let pool = app_database(&fixture.data_dir).await;
+    let legacy_rows = sqlx::query_as::<_, (i64, i64, i64, i64)>(
+        "SELECT id, track_id, legacy_track_id, is_legacy FROM play_events ORDER BY id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(legacy_rows, vec![(101, 1, 1, 1), (102, 1, 1, 1)]);
+
+    let api_events: Vec<serde_json::Value> =
+        serde_json::from_str(&app.get("/api/play-events").body).unwrap();
+    assert_eq!(api_events.len(), 2);
+    assert!(api_events.iter().all(|event| {
+        event["track_id"].is_null()
+            && event["track"]["id"].is_null()
+            && event["legacy_track_id"].as_i64() == Some(1)
+            && event["track"]["title"].as_str() == Some("Legacy Title")
+            && event["track"]["path"].as_str() == Some("old.flac")
+    }));
+    assert_eq!(api_events[0]["full_listen"].as_bool(), Some(true));
+    assert_eq!(api_events[1]["full_listen"].as_bool(), Some(false));
+
+    write_tagged_flac(
+        &fixture.music_dir.join("new.flac"),
+        "New Title",
+        &["New Artist"],
+        Some("New Album"),
+        None,
+        Some(1),
+        Some(1),
+        Some(2024),
+        Some("Rock"),
+    );
+    let snapshot_before = music_snapshot(&fixture.music_dir);
+    let response = http_request(app.port, "POST", "/rescan", &[], None).unwrap();
+    assert_eq!(response.status, 303);
+    app.wait_until_scan_completed();
+
+    let audio_url = track_audio_url_for(&app, "New Artist", "New Album", "New Title");
+    let current_track_id = track_id_from_audio_url(&audio_url);
+    assert_eq!(
+        current_track_id, 1,
+        "the fixture must exercise reuse of the legacy numeric Track ID"
+    );
+
+    // A legacy Full Listen for numeric ID 1 must not suppress this new Track's
+    // first Full Listen, nor may the old API rows become attached to it.
+    let new_event_body = format!(
+        r#"{{"track_id":{current_track_id},"event_type":"progress","position_ms":1000000,"duration_ms":500}}"#
+    );
+    let new_event_response = http_post_json(app.port, "/api/play-events", &new_event_body).unwrap();
+    assert_eq!(new_event_response.status, 201);
+    let new_event: serde_json::Value = serde_json::from_str(&new_event_response.body).unwrap();
+    assert_eq!(new_event["track_id"].as_i64(), Some(current_track_id));
+    assert!(new_event["legacy_track_id"].is_null());
+    assert_eq!(new_event["full_listen"].as_bool(), Some(true));
+
+    let api_events: Vec<serde_json::Value> =
+        serde_json::from_str(&app.get("/api/play-events").body).unwrap();
+    assert_eq!(api_events.len(), 3);
+    assert!(
+        api_events
+            .iter()
+            .filter(|event| event["id"].as_i64() <= Some(102))
+            .all(|event| event["track_id"].is_null()
+                && event["track"]["id"].is_null()
+                && event["legacy_track_id"].as_i64() == Some(1))
+    );
+    assert_eq!(
+        api_events
+            .iter()
+            .filter(|event| event["full_listen"].as_bool() == Some(true))
+            .count(),
+        2
+    );
+    let current_rows = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM play_events WHERE is_legacy = 0 AND track_id = ?",
+    )
+    .bind(current_track_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(current_rows, 1);
+    pool.close().await;
+
+    assert_eq!(music_snapshot(&fixture.music_dir), snapshot_before);
+}
+
+// ---------------------------------------------------------------------------
+// Mix / Enrichment integration tests
+// ---------------------------------------------------------------------------
+
+fn mix_card_section<'a>(body: &'a str, kind: &str) -> &'a str {
+    let marker = format!("data-mix-kind=\"{kind}\"");
+    let start = body
+        .find(&marker)
+        .unwrap_or_else(|| panic!("mix card {kind:?} not found in page"));
+    let end = body[start..]
+        .find("</section>")
+        .expect("mix card should have a closing tag")
+        + start;
+    &body[start..end]
+}
+
+fn mix_track_ids(body: &str, kind: &str) -> Vec<i64> {
+    let section = mix_card_section(body, kind);
+    const MARKER: &str = "data-track-id=\"";
+    section
+        .match_indices(MARKER)
+        .map(|(index, _)| {
+            let value = &section[index + MARKER.len()..];
+            let end = value.find('"').expect("Track ID attribute should end");
+            value[..end].parse().expect("Track ID should be numeric")
+        })
+        .collect()
+}
+
+fn mix_generation_key(body: &str, kind: &str) -> String {
+    let section = mix_card_section(body, kind);
+    const MARKER: &str = "data-mix-generation-key=\"";
+    let start = section
+        .find(MARKER)
+        .unwrap_or_else(|| panic!("mix card {kind:?} should expose a generation key"))
+        + MARKER.len();
+    let end = section[start..]
+        .find('"')
+        .expect("generation key attribute should end");
+    section[start..start + end].to_string()
+}
+
+fn sha256_hex(path: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    let bytes = fs::read(path).unwrap();
+    let mut hasher = Sha256::new();
+    hasher.update(&bytes);
+    format!("{:x}", hasher.finalize())
+}
+
+fn build_valid_sidecar(source_sha256: &str) -> serde_json::Value {
+    let scores = (0..87)
+        .map(|index| {
+            serde_json::json!({
+                "index": index,
+                "label": format!("genre_{index:02}"),
+                "score": 0.5,
+            })
+        })
+        .collect::<Vec<_>>();
+    serde_json::json!({
+        "schema_version": "my-buddy-matt/essentia-sidecar-v1",
+        "status": "ok",
+        "source": { "sha256": source_sha256 },
+        "analyzer": { "name": "essentia", "version": "2.1-beta6-test" },
+        "models": {
+            "embedding": {
+                "name": "discogs-effnet-bs64-1",
+                "version": "1",
+                "sha256": "3ed9af50d5367c0b9c795b294b00e7599e4943244f4cbd376869f3bfc87721b1"
+            },
+            "classifier": {
+                "name": "mtg_jamendo_genre-discogs-effnet-1",
+                "version": "1",
+                "sha256": "a46f94fd85b03b403d6498a820e3ee652e05a24fc2a344d84545ac36224e698e"
+            },
+        },
+        "genres": { "scores": scores },
+        "low_level": {
+            "bpm": 120.0,
+            "key": "C",
+            "scale": "major",
+            "energy": { "rms": 0.25 },
+            "loudness": {
+                "integrated_lufs": -14.0,
+                "loudness_range_lu": 4.0,
+                "true_peak_dbfs": -1.0
+            },
+        },
+        "runtime": {},
+        "warnings": [],
+        "errors": [],
+    })
+}
+
+async fn host_user_id(pool: &sqlx::SqlitePool) -> i64 {
+    sqlx::query_scalar::<_, i64>("SELECT id FROM users WHERE role = 'host' LIMIT 1")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+async fn track_id_by_title(pool: &sqlx::SqlitePool, title: &str) -> i64 {
+    sqlx::query_scalar::<_, i64>("SELECT id FROM tracks WHERE title = ?")
+        .bind(title)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// Insert a Play Event with a controlled `recorded_at` timestamp directly into
+/// the database. The Mix eligibility SQL recomputes Full Listens from
+/// `position_ms * 2 >= duration_ms`; the `full_listen` column is left at 0 so
+/// the single-Full-Listen unique index does not constrain fixture setup.
+#[allow(clippy::too_many_arguments)]
+async fn insert_play_event_at(
+    pool: &sqlx::SqlitePool,
+    user_id: i64,
+    track_id: i64,
+    track_title: &str,
+    track_path: &str,
+    event_type: &str,
+    recorded_at: &str,
+    position_ms: i64,
+    duration_ms: i64,
+) {
+    sqlx::query(
+        "INSERT INTO play_events \
+         (user_id, track_id, legacy_track_id, track_title, track_path, event_type, \
+          recorded_at, position_ms, duration_ms, full_listen, is_legacy, mix_id) \
+         VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, 0, 0, NULL)",
+    )
+    .bind(user_id)
+    .bind(track_id)
+    .bind(track_title)
+    .bind(track_path)
+    .bind(event_type)
+    .bind(recorded_at)
+    .bind(position_ms)
+    .bind(duration_ms)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+fn rfc3339_days_ago(days: i64) -> String {
+    (chrono::Utc::now() - chrono::Duration::days(days))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mixes_page_renders_four_candidates_and_saves_nothing_before_play() {
+    let fixture = TestFixture::new();
+    write_tagged_flac_with_genres(
+        &fixture.music_dir.join("alpha.flac"),
+        "Alpha Song",
+        "Alpha Artist",
+        "Alpha Album",
+        &["Rock", "Indie"],
+    );
+    write_tagged_flac_with_genres(
+        &fixture.music_dir.join("beta.flac"),
+        "Beta Song",
+        "Beta Artist",
+        "Beta Album",
+        &["Jazz"],
+    );
+
+    let app = TestApp::start(&fixture.data_dir, &fixture.music_dir);
+    app.wait_until_scan_completed();
+
+    let page = app.get("/mixes");
+    assert_eq!(page.status, 200);
+    for kind in ["popular_30", "popular_90", "deep_cuts", "discovery"] {
+        assert!(
+            page.body.contains(&format!("data-mix-kind=\"{kind}\"")),
+            "page should render the {kind} Mix card"
+        );
+    }
+
+    // No listening history yet: Popular/Deep Cuts have zero eligible tracks
+    // but are filled with available tracks to reach MIX_SIZE. Discovery has
+    // both tracks as eligible. All four mixes show both tracks.
+    for kind in ["popular_30", "popular_90", "deep_cuts", "discovery"] {
+        let ids = mix_track_ids(&page.body, kind);
+        assert_eq!(
+            ids.len(),
+            2,
+            "{kind} should show both tracks (eligible + fill)"
+        );
+    }
+    let discovery_ids = mix_track_ids(&page.body, "discovery");
+    assert_eq!(
+        discovery_ids.len(),
+        2,
+        "both Tracks should be Discovery-eligible"
+    );
+
+    // Every playable candidate button carries a generation key.
+    let generation_key = mix_generation_key(&page.body, "discovery");
+    assert!(!generation_key.is_empty());
+    assert!(page.body.contains("Candidate only · not saved"));
+
+    // Viewing candidates must not persist anything.
+    let pool = app_database(&fixture.data_dir).await;
+    for table in ["mixes", "mix_tracks", "play_events", "track_enrichment"] {
+        let count = sqlx::query_scalar::<_, i64>(&format!("SELECT COUNT(*) FROM {table}"))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 0, "{table} must stay empty before first playback");
+    }
+
+    // Embedded genres were normalized during the scan.
+    let genre_count = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM media_file_genres")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(genre_count, 3, "Rock, Indie, and Jazz should be stored");
+    pool.close().await;
+
+    let recent = app.get("/recent");
+    assert_eq!(recent.status, 200);
+    assert!(recent.body.contains("No Recent Plays yet"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mix_save_on_started_play_is_idempotent_and_recent_plays_link_the_mix() {
+    let fixture = TestFixture::new();
+    write_tagged_flac_with_genres(
+        &fixture.music_dir.join("alpha.flac"),
+        "Alpha Song",
+        "Alpha Artist",
+        "Alpha Album",
+        &["Rock"],
+    );
+    write_tagged_flac_with_genres(
+        &fixture.music_dir.join("beta.flac"),
+        "Beta Song",
+        "Beta Artist",
+        "Beta Album",
+        &["Jazz"],
+    );
+
+    let app = TestApp::start(&fixture.data_dir, &fixture.music_dir);
+    app.wait_until_scan_completed();
+
+    let page = app.get("/mixes");
+    assert_eq!(page.status, 200);
+    let generation_key = mix_generation_key(&page.body, "discovery");
+    let discovery_ids = mix_track_ids(&page.body, "discovery");
+    assert_eq!(discovery_ids.len(), 2);
+    let track_id = discovery_ids[0];
+
+    let pool = app_database(&fixture.data_dir).await;
+
+    // A `progress` event with an unsaved candidate generation key must neither
+    // save the Mix nor associate the event.
+    let early_progress_body = format!(
+        r#"{{"track_id":{track_id},"event_type":"progress","position_ms":100,"duration_ms":1000,"mix_generation_key":"{generation_key}"}}"#
+    );
+    let early_progress =
+        http_post_json(app.port, "/api/play-events", &early_progress_body).unwrap();
+    assert_eq!(early_progress.status, 201);
+    let early_event: serde_json::Value = serde_json::from_str(&early_progress.body).unwrap();
+    assert!(
+        early_event["mix_id"].is_null(),
+        "progress on an unsaved candidate must not associate"
+    );
+    let mix_count = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM mixes")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(mix_count, 0, "progress must not save the candidate");
+
+    // First `started` with the candidate generation key saves the Mix.
+    let first_body = format!(
+        r#"{{"track_id":{track_id},"event_type":"started","position_ms":0,"duration_ms":1000,"mix_generation_key":"{generation_key}"}}"#
+    );
+    let first = http_post_json(app.port, "/api/play-events", &first_body).unwrap();
+    assert_eq!(
+        first.status, 201,
+        "first started should be accepted: {}",
+        first.body
+    );
+    let first_event: serde_json::Value = serde_json::from_str(&first.body).unwrap();
+    let mix_id = first_event["mix_id"]
+        .as_i64()
+        .expect("response should carry mix_id");
+
+    let mix_count = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM mixes")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(mix_count, 1);
+    let mix_track_count =
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM mix_tracks WHERE mix_id = ?")
+            .bind(mix_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        mix_track_count, 2,
+        "the saved snapshot should contain both candidate Tracks"
+    );
+    let event_mix_id = sqlx::query_scalar::<_, Option<i64>>(
+        "SELECT mix_id FROM play_events WHERE track_id = ? AND event_type = 'started' ORDER BY id LIMIT 1",
+    )
+    .bind(track_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(event_mix_id, Some(mix_id));
+
+    // Replaying `started` with the same generation key reuses the saved Mix.
+    let second = http_post_json(app.port, "/api/play-events", &first_body).unwrap();
+    assert_eq!(second.status, 201);
+    let second_event: serde_json::Value = serde_json::from_str(&second.body).unwrap();
+    assert_eq!(second_event["mix_id"].as_i64(), Some(mix_id));
+    let mix_count = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM mixes")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(mix_count, 1, "replay must not duplicate the saved Mix");
+    let play_event_count = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM play_events")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        play_event_count, 3,
+        "early progress + two started replays are three distinct Play Events"
+    );
+
+    // Once the Mix is saved, the generation key is a durable reference:
+    // a `progress` event carrying it associates with the saved Mix.
+    let progress_body = format!(
+        r#"{{"track_id":{track_id},"event_type":"progress","position_ms":100,"duration_ms":1000,"mix_generation_key":"{generation_key}"}}"#
+    );
+    let progress = http_post_json(app.port, "/api/play-events", &progress_body).unwrap();
+    assert_eq!(progress.status, 201);
+    let progress_event: serde_json::Value = serde_json::from_str(&progress.body).unwrap();
+    assert_eq!(
+        progress_event["mix_id"].as_i64(),
+        Some(mix_id),
+        "a saved generation key should associate subsequent events"
+    );
+
+    // A `progress` event carrying the saved mix_id does associate.
+    let linked_body = format!(
+        r#"{{"track_id":{track_id},"event_type":"progress","position_ms":600,"duration_ms":1000,"mix_id":{mix_id}}}"#
+    );
+    let linked = http_post_json(app.port, "/api/play-events", &linked_body).unwrap();
+    assert_eq!(linked.status, 201);
+    let linked_event: serde_json::Value = serde_json::from_str(&linked.body).unwrap();
+    assert_eq!(linked_event["mix_id"].as_i64(), Some(mix_id));
+
+    // A mix_id for a Track not in the Mix is rejected.
+    let other_track_id = discovery_ids[1];
+    let bad_body = format!(
+        r#"{{"track_id":{other_track_id},"event_type":"progress","position_ms":0,"duration_ms":1000,"mix_id":999999}}"#
+    );
+    let bad = http_post_json(app.port, "/api/play-events", &bad_body).unwrap();
+    assert_eq!(bad.status, 400);
+
+    pool.close().await;
+
+    // Saved Mix detail renders the immutable snapshot.
+    let detail = app.get(&format!("/mixes/{mix_id}"));
+    assert_eq!(detail.status, 200);
+    assert!(detail.body.contains(&format!("Saved Mix #{mix_id}")));
+    assert!(detail.body.contains("immutable snapshot"));
+    assert!(detail.body.contains(&generation_key));
+    assert!(detail.body.contains("Alpha Song"));
+    assert!(detail.body.contains("Beta Song"));
+    assert!(detail.body.contains(&format!("data-mix-id=\"{mix_id}\"")));
+
+    // Recent Plays shows the events with the Mix link.
+    let recent = app.get("/recent");
+    assert_eq!(recent.status, 200);
+    assert!(recent.body.contains("Alpha Song") || recent.body.contains("Beta Song"));
+    assert!(recent.body.contains(&format!("/mixes/{mix_id}")));
+
+    // The Mixes page now marks the candidate as saved.
+    let page_after = app.get("/mixes");
+    assert!(page_after.body.contains(&format!("Saved Mix #{mix_id}")));
+
+    assert_eq!(app.get("/mixes/999999").status, 404);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mix_eligibility_windows_respect_full_listen_timestamps() {
+    let fixture = TestFixture::new();
+    for (file, title, artist, album, genres) in [
+        (
+            "recent.flac",
+            "Recent Hit",
+            "Artist A",
+            "Album A",
+            &["Rock"][..],
+        ),
+        ("mid.flac", "Mid Hit", "Artist B", "Album B", &["Jazz"][..]),
+        (
+            "old.flac",
+            "Old Favorite",
+            "Artist C",
+            "Album C",
+            &["Classical"][..],
+        ),
+        (
+            "fresh.flac",
+            "Fresh Track",
+            "Artist D",
+            "Album D",
+            &["Electronic"][..],
+        ),
+    ] {
+        write_tagged_flac_with_genres(&fixture.music_dir.join(file), title, artist, album, genres);
+    }
+
+    let app = TestApp::start(&fixture.data_dir, &fixture.music_dir);
+    app.wait_until_scan_completed();
+
+    let pool = app_database(&fixture.data_dir).await;
+    let user_id = host_user_id(&pool).await;
+
+    let recent_id = track_id_by_title(&pool, "Recent Hit").await;
+    let mid_id = track_id_by_title(&pool, "Mid Hit").await;
+    let old_id = track_id_by_title(&pool, "Old Favorite").await;
+    let fresh_id = track_id_by_title(&pool, "Fresh Track").await;
+
+    // Full Listen 10 days ago: inside both the 30-day and 90-day windows.
+    insert_play_event_at(
+        &pool,
+        user_id,
+        recent_id,
+        "Recent Hit",
+        "recent.flac",
+        "completed",
+        &rfc3339_days_ago(10),
+        600,
+        1000,
+    )
+    .await;
+    // Full Listen 60 days ago: inside 90 days but outside 30 days.
+    insert_play_event_at(
+        &pool,
+        user_id,
+        mid_id,
+        "Mid Hit",
+        "mid.flac",
+        "completed",
+        &rfc3339_days_ago(60),
+        600,
+        1000,
+    )
+    .await;
+    // Full Listen 120 days ago: outside 90 days, so Deep Cuts only.
+    insert_play_event_at(
+        &pool,
+        user_id,
+        old_id,
+        "Old Favorite",
+        "old.flac",
+        "completed",
+        &rfc3339_days_ago(120),
+        600,
+        1000,
+    )
+    .await;
+    // Fresh Track: only a short start (below 50%), so still Discovery-eligible.
+    insert_play_event_at(
+        &pool,
+        user_id,
+        fresh_id,
+        "Fresh Track",
+        "fresh.flac",
+        "started",
+        &rfc3339_days_ago(1),
+        100,
+        1000,
+    )
+    .await;
+    pool.close().await;
+
+    // First /mixes call after fixture setup; the candidate cache is cold.
+    let page = app.get("/mixes");
+    assert_eq!(page.status, 200);
+
+    // With fill behaviour, every mix contains all 4 library tracks:
+    // eligible tracks ranked first, then fill tracks appended.
+    // Verify eligible tracks appear in the correct leading positions.
+
+    let popular_30 = mix_track_ids(&page.body, "popular_30");
+    assert_eq!(popular_30.len(), 4, "filled to all available tracks");
+    assert_eq!(
+        popular_30[0], recent_id,
+        "10-day-old Full Listen ranks first in Popular 30"
+    );
+
+    let popular_90 = mix_track_ids(&page.body, "popular_90");
+    assert_eq!(popular_90.len(), 4, "filled to all available tracks");
+    assert!(
+        popular_90[..2].contains(&recent_id) && popular_90[..2].contains(&mid_id),
+        "both 10-day and 60-day Full Listens rank in the top 2 for Popular 90"
+    );
+
+    let deep_cuts = mix_track_ids(&page.body, "deep_cuts");
+    assert_eq!(deep_cuts.len(), 4, "filled to all available tracks");
+    assert_eq!(
+        deep_cuts[0], old_id,
+        "120-day-old Full Listen ranks first in Deep Cuts"
+    );
+
+    let discovery = mix_track_ids(&page.body, "discovery");
+    assert_eq!(discovery.len(), 4, "filled to all available tracks");
+    assert_eq!(
+        discovery[0], fresh_id,
+        "short start below 50% keeps the Track Discovery-eligible and ranked first"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mix_fill_behavior_pads_short_eligible_pools_with_available_tracks() {
+    let fixture = TestFixture::new();
+    // Create 5 tracks but only give 1 of them a Full Listen.
+    for i in 0..5 {
+        write_tagged_flac_with_genres(
+            &fixture.music_dir.join(format!("track{}.flac", i)),
+            &format!("Track {}", i),
+            &format!("Artist {}", i),
+            &format!("Album {}", i),
+            &["Rock"],
+        );
+    }
+
+    let app = TestApp::start_with_env(&fixture.data_dir, &fixture.music_dir, &[("MIX_SIZE", "4")]);
+    app.wait_until_scan_completed();
+
+    let pool = app_database(&fixture.data_dir).await;
+    let user_id = host_user_id(&pool).await;
+    let heard_id = track_id_by_title(&pool, "Track 0").await;
+
+    // Only Track 0 gets a Full Listen (10 days ago).
+    insert_play_event_at(
+        &pool,
+        user_id,
+        heard_id,
+        "Track 0",
+        "track0.flac",
+        "completed",
+        &rfc3339_days_ago(10),
+        600,
+        1000,
+    )
+    .await;
+    pool.close().await;
+
+    let page = app.get("/mixes");
+    assert_eq!(page.status, 200);
+
+    // Popular 30 has only 1 eligible track but MIX_SIZE=4, so it fills
+    // with 3 more available tracks.
+    let popular_30 = mix_track_ids(&page.body, "popular_30");
+    assert_eq!(
+        popular_30.len(),
+        4,
+        "Popular 30 should fill to MIX_SIZE=4 with 1 eligible + 3 fill"
+    );
+    assert_eq!(
+        popular_30[0], heard_id,
+        "the eligible track should rank first"
+    );
+
+    // Discovery has 4 eligible tracks (all except Track 0), which already
+    // meets MIX_SIZE=4, so no fill is needed.
+    let discovery = mix_track_ids(&page.body, "discovery");
+    assert_eq!(
+        discovery.len(),
+        4,
+        "Discovery should have 4 eligible tracks (no fill needed)"
+    );
+    assert!(
+        !discovery.contains(&heard_id),
+        "the heard track should not be Discovery-eligible"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mixes_genre_off_comparison_still_renders_all_four_candidates() {
+    let fixture = TestFixture::new();
+    write_tagged_flac_with_genres(
+        &fixture.music_dir.join("alpha.flac"),
+        "Alpha Song",
+        "Alpha Artist",
+        "Alpha Album",
+        &["Rock"],
+    );
+
+    let app = TestApp::start(&fixture.data_dir, &fixture.music_dir);
+    app.wait_until_scan_completed();
+
+    let with_genre = app.get("/mixes");
+    assert_eq!(with_genre.status, 200);
+    assert!(with_genre.body.contains("Compare without genre"));
+    assert!(!mix_track_ids(&with_genre.body, "discovery").is_empty());
+
+    let without_genre = app.get("/mixes?genre=off");
+    assert_eq!(without_genre.status, 200);
+    assert!(without_genre.body.contains("Include genre"));
+    for kind in ["popular_30", "popular_90", "deep_cuts", "discovery"] {
+        assert!(
+            without_genre
+                .body
+                .contains(&format!("data-mix-kind=\"{kind}\"")),
+            "genre-off page should still render {kind}"
+        );
+    }
+    assert!(
+        !mix_track_ids(&without_genre.body, "discovery").is_empty(),
+        "disabling genre must not exclude Tracks"
+    );
+
+    // Refresh redirects back to the correct genre mode.
+    let refresh = http_request(app.port, "POST", "/mixes/refresh?genre=off", &[], None).unwrap();
+    assert_eq!(refresh.status, 303);
+    assert_eq!(refresh.header("location"), Some("/mixes?genre=off"));
+    let refresh_default = http_request(app.port, "POST", "/mixes/refresh", &[], None).unwrap();
+    assert_eq!(refresh_default.status, 303);
+    assert_eq!(refresh_default.header("location"), Some("/mixes"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn enrichment_import_persists_valid_sidecar_and_rejects_invalid_sources() {
+    let fixture = TestFixture::new();
+    // Two encodings of the same logical Track so we can exercise the
+    // preferred-Media-File rule.
+    write_tagged_flac_with_genres(
+        &fixture.music_dir.join("a.flac"),
+        "Same Song",
+        "Same Artist",
+        "Same Album",
+        &["Rock"],
+    );
+    write_tagged_flac_with_genres(
+        &fixture.music_dir.join("b.flac"),
+        "Same Song",
+        "Same Artist",
+        "Same Album",
+        &["Rock"],
+    );
+
+    let app = TestApp::start(&fixture.data_dir, &fixture.music_dir);
+    app.wait_until_scan_completed();
+
+    let pool = app_database(&fixture.data_dir).await;
+    let track_id = track_id_by_title(&pool, "Same Song").await;
+    let preferred_id =
+        sqlx::query_scalar::<_, i64>("SELECT preferred_media_file_id FROM tracks WHERE id = ?")
+            .bind(track_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let other_id =
+        sqlx::query_scalar::<_, i64>("SELECT id FROM media_files WHERE track_id = ? AND id != ?")
+            .bind(track_id)
+            .bind(preferred_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let preferred_path =
+        sqlx::query_scalar::<_, String>("SELECT path FROM media_files WHERE id = ?")
+            .bind(preferred_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+    let actual_sha = sha256_hex(&fixture.music_dir.join(&preferred_path));
+    let sidecar = build_valid_sidecar(&actual_sha);
+
+    // Valid import against the preferred Media File succeeds.
+    let import_body = serde_json::json!({
+        "media_file_id": preferred_id,
+        "sidecar": sidecar,
+    });
+    let ok = http_post_json(app.port, "/api/enrichment/import", &import_body.to_string()).unwrap();
+    assert_eq!(ok.status, 201, "valid import should succeed: {}", ok.body);
+    let summary: serde_json::Value = serde_json::from_str(&ok.body).unwrap();
+    assert_eq!(summary["track_id"].as_i64(), Some(track_id));
+    assert_eq!(summary["genre_count"].as_i64(), Some(87));
+    assert_eq!(summary["source_sha256"].as_str(), Some(actual_sha.as_str()));
+    assert_eq!(summary["analyzer_version"].as_str(), Some("2.1-beta6-test"));
+
+    // The row is readable back with sonic descriptors and provenance.
+    let stored = sqlx::query_as::<_, (String, String, Option<f64>, Option<String>, String)>(
+        "SELECT analyzer_name, analyzer_version, bpm, musical_key, source_sha256 \
+         FROM track_enrichment WHERE track_id = ?",
+    )
+    .bind(track_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(stored.0, "essentia");
+    assert_eq!(stored.1, "2.1-beta6-test");
+    assert_eq!(stored.2, Some(120.0));
+    assert_eq!(stored.3.as_deref(), Some("C major"));
+    assert_eq!(stored.4, actual_sha);
+
+    // Wrong SHA-256 is rejected.
+    let wrong_sha_sidecar = build_valid_sidecar(&"0".repeat(64));
+    let wrong_sha_body = serde_json::json!({
+        "media_file_id": preferred_id,
+        "sidecar": wrong_sha_sidecar,
+    });
+    let wrong_sha = http_post_json(
+        app.port,
+        "/api/enrichment/import",
+        &wrong_sha_body.to_string(),
+    )
+    .unwrap();
+    assert_eq!(wrong_sha.status, 400);
+    assert!(wrong_sha.body.contains("SHA256 mismatch") || wrong_sha.body.contains("sha256"));
+
+    // Non-preferred Media File is rejected.
+    let other_path = sqlx::query_scalar::<_, String>("SELECT path FROM media_files WHERE id = ?")
+        .bind(other_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let other_sha = sha256_hex(&fixture.music_dir.join(&other_path));
+    let non_preferred_body = serde_json::json!({
+        "media_file_id": other_id,
+        "sidecar": build_valid_sidecar(&other_sha),
+    });
+    let non_preferred = http_post_json(
+        app.port,
+        "/api/enrichment/import",
+        &non_preferred_body.to_string(),
+    )
+    .unwrap();
+    assert_eq!(non_preferred.status, 400);
+    assert!(non_preferred.body.contains("preferred"));
+
+    // Malformed genre payload (wrong count) is rejected.
+    let mut malformed = build_valid_sidecar(&actual_sha);
+    malformed["genres"]["scores"] = serde_json::json!([
+        {"index": 0, "label": "only_one", "score": 0.5}
+    ]);
+    let malformed_body = serde_json::json!({
+        "media_file_id": preferred_id,
+        "sidecar": malformed,
+    });
+    let bad = http_post_json(
+        app.port,
+        "/api/enrichment/import",
+        &malformed_body.to_string(),
+    )
+    .unwrap();
+    assert_eq!(bad.status, 400);
+    assert!(bad.body.contains("87"));
+
+    // Unknown Media File ID is rejected.
+    let missing_body = serde_json::json!({
+        "media_file_id": 999999,
+        "sidecar": build_valid_sidecar(&actual_sha),
+    });
+    let missing = http_post_json(
+        app.port,
+        "/api/enrichment/import",
+        &missing_body.to_string(),
+    )
+    .unwrap();
+    assert_eq!(missing.status, 400);
+
+    // Non-allowlisted model hash is rejected (pinning enforcement).
+    let mut unpinned = build_valid_sidecar(&actual_sha);
+    unpinned["models"]["classifier"]["sha256"] = serde_json::json!("f".repeat(64));
+    let unpinned_body = serde_json::json!({
+        "media_file_id": preferred_id,
+        "sidecar": unpinned,
+    });
+    let unpinned_response = http_post_json(
+        app.port,
+        "/api/enrichment/import",
+        &unpinned_body.to_string(),
+    )
+    .unwrap();
+    assert_eq!(unpinned_response.status, 400);
+    assert!(
+        unpinned_response
+            .body
+            .contains("does not match the pinned classifier model hash"),
+        "unpinned model hash should be rejected: {}",
+        unpinned_response.body
+    );
+
+    // Failed imports did not create additional rows.
+    let enrichment_count = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM track_enrichment")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(enrichment_count, 1, "only the valid import should persist");
+    pool.close().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn enrichment_import_rejects_source_resolving_outside_music_folder() {
+    use std::os::unix::fs::symlink;
+
+    let fixture = TestFixture::new();
+    write_tagged_flac_with_genres(
+        &fixture.music_dir.join("song.flac"),
+        "Boundary Song",
+        "Boundary Artist",
+        "Boundary Album",
+        &["Rock"],
+    );
+
+    let app = TestApp::start(&fixture.data_dir, &fixture.music_dir);
+    app.wait_until_scan_completed();
+
+    let pool = app_database(&fixture.data_dir).await;
+    let track_id = track_id_by_title(&pool, "Boundary Song").await;
+    let media_file_id =
+        sqlx::query_scalar::<_, i64>("SELECT preferred_media_file_id FROM tracks WHERE id = ?")
+            .bind(track_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+    // Replace the in-library file with a symlink pointing outside the Music folder.
+    let outside = fixture._temp.path().join("outside.flac");
+    fs::copy(fixture_path("track.flac"), &outside).unwrap();
+    fs::remove_file(fixture.music_dir.join("song.flac")).unwrap();
+    symlink(&outside, fixture.music_dir.join("song.flac")).unwrap();
+
+    let outside_sha = sha256_hex(&outside);
+    let body = serde_json::json!({
+        "media_file_id": media_file_id,
+        "sidecar": build_valid_sidecar(&outside_sha),
+    });
+    let response = http_post_json(app.port, "/api/enrichment/import", &body.to_string()).unwrap();
+    assert_eq!(
+        response.status, 400,
+        "a source resolving outside the Music folder must be rejected: {}",
+        response.body
+    );
+
+    let count = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM track_enrichment")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+    pool.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mix_selector_ignores_enrichment_from_non_preferred_source() {
+    let fixture = TestFixture::new();
+    // Two encodings of the same logical Track.
+    write_tagged_flac_with_genres(
+        &fixture.music_dir.join("a.flac"),
+        "Sonic Song",
+        "Sonic Artist",
+        "Sonic Album",
+        &["Rock"],
+    );
+    write_tagged_flac_with_genres(
+        &fixture.music_dir.join("b.flac"),
+        "Sonic Song",
+        "Sonic Artist",
+        "Sonic Album",
+        &["Rock"],
+    );
+
+    let app = TestApp::start(&fixture.data_dir, &fixture.music_dir);
+    app.wait_until_scan_completed();
+
+    let pool = app_database(&fixture.data_dir).await;
+    let track_id = track_id_by_title(&pool, "Sonic Song").await;
+    let preferred_id =
+        sqlx::query_scalar::<_, i64>("SELECT preferred_media_file_id FROM tracks WHERE id = ?")
+            .bind(track_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let other_id =
+        sqlx::query_scalar::<_, i64>("SELECT id FROM media_files WHERE track_id = ? AND id != ?")
+            .bind(track_id)
+            .bind(preferred_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let preferred_path =
+        sqlx::query_scalar::<_, String>("SELECT path FROM media_files WHERE id = ?")
+            .bind(preferred_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+    // Import enrichment sourced from the current preferred Media File.
+    let actual_sha = sha256_hex(&fixture.music_dir.join(&preferred_path));
+    let import_body = serde_json::json!({
+        "media_file_id": preferred_id,
+        "sidecar": build_valid_sidecar(&actual_sha),
+    });
+    let ok = http_post_json(app.port, "/api/enrichment/import", &import_body.to_string()).unwrap();
+    assert_eq!(ok.status, 201);
+
+    // The Mix candidate shows sonic descriptors from the enrichment.
+    let page = app.get("/mixes");
+    assert_eq!(page.status, 200);
+    let discovery_section = mix_card_section(&page.body, "discovery");
+    assert!(
+        discovery_section.contains("120.0 BPM"),
+        "candidate should show enriched BPM when source matches preferred"
+    );
+
+    // Switch the preferred Media File to the other encoding.
+    // The enrichment row still references the old source.
+    sqlx::query("UPDATE tracks SET preferred_media_file_id = ? WHERE id = ?")
+        .bind(other_id)
+        .bind(track_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // Refresh candidates so the cache regenerates with the new preferred source.
+    let refresh = http_request(app.port, "POST", "/mixes/refresh", &[], None).unwrap();
+    assert_eq!(refresh.status, 303);
+
+    // The Mix candidate must NOT show sonic descriptors from the stale source.
+    let page_after = app.get("/mixes");
+    assert_eq!(page_after.status, 200);
+    let discovery_after = mix_card_section(&page_after.body, "discovery");
+    assert!(
+        !discovery_after.contains("120.0 BPM"),
+        "candidate must not show enrichment from a non-preferred source"
+    );
+    assert!(
+        discovery_after.contains("BPM: Unknown")
+            || discovery_after.contains("BPM: Unknown".to_string().as_str()),
+        "sonic descriptors should be neutral (Unknown) when source is stale"
+    );
+
+    // The enrichment row is retained for provenance (not deleted).
+    let enrichment_count =
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM track_enrichment WHERE track_id = ?")
+            .bind(track_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        enrichment_count, 1,
+        "stale enrichment is retained for provenance, just not selected"
+    );
+    pool.close().await;
 }

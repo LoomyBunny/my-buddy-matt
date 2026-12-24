@@ -9,9 +9,12 @@ use anyhow::{Context, Result};
 use lofty::prelude::*;
 use lofty::tag::{ItemKey, Tag};
 use sqlx::{Sqlite, SqlitePool, Transaction};
+use unicode_casefold::UnicodeCaseFold;
+use unicode_normalization::UnicodeNormalization;
 
 pub const UNKNOWN_ARTIST: &str = "Unknown Artist";
 pub const UNKNOWN_ALBUM: &str = "Unknown Album";
+pub const UNKNOWN_TRACK: &str = "Unknown Track";
 
 const SUPPORTED_EXTENSIONS: &[&str] = &[
     "mp3", "flac", "aac", "m4a", "ogg", "oga", "opus", "wav", "aiff", "aif",
@@ -55,7 +58,11 @@ struct ExtractedMetadata {
     disc_number: Option<i64>,
     year: Option<i64>,
     genre: Option<String>,
+    genres: Vec<String>,
     duration_ms: i64,
+    identity_key: Option<String>,
+    identity_diagnostic: Option<String>,
+    fidelity_rank: i64,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -68,17 +75,19 @@ pub struct ScanSummary {
     pub removed: usize,
 }
 
-struct PendingTrack {
+struct PendingMediaFile {
     relative_path: String,
     file_size: i64,
     modified_ns: i64,
     extracted: ExtractedMetadata,
+    existing_media_file_id: Option<i64>,
     existing_track_id: Option<i64>,
+    existing_identity_key: Option<String>,
 }
 
 #[derive(Default)]
 struct PendingBatch {
-    tracks: Vec<PendingTrack>,
+    media_files: Vec<PendingMediaFile>,
     errors: Vec<(String, String)>,
 }
 
@@ -154,10 +163,7 @@ pub async fn run_scan(pool: SqlitePool, music_dir: PathBuf, options: ScanOptions
         Err(error) => {
             tracing::error!(%error, "Library scan failed");
             if let Err(status_error) = mark_failed(&pool, &format!("{error:#}")).await {
-                tracing::error!(
-                    error = %status_error,
-                    "failed to record failed Library scan status"
-                );
+                tracing::error!(%status_error, "failed to record failed Library scan status");
             }
         }
     }
@@ -188,7 +194,6 @@ async fn scan_library(
     let mut seen_paths = HashSet::new();
     let mut batch = PendingBatch::default();
     let mut processed_since_flush = 0usize;
-
     let mut pending_dirs = vec![music_dir.to_path_buf()];
 
     while let Some(dir) = pending_dirs.pop() {
@@ -216,9 +221,7 @@ async fn scan_library(
         let mut subdirectories = Vec::new();
         for item in items {
             match item {
-                DirectoryItem::Directory(path) => {
-                    subdirectories.push(path);
-                }
+                DirectoryItem::Directory(path) => subdirectories.push(path),
                 DirectoryItem::Error(path, message) => {
                     batch
                         .errors
@@ -252,13 +255,12 @@ async fn scan_library(
         }
     }
 
-    if processed_since_flush > 0 || !batch.tracks.is_empty() || !batch.errors.is_empty() {
+    if processed_since_flush > 0 || !batch.media_files.is_empty() || !batch.errors.is_empty() {
         flush_batch(pool, &mut summary, &mut batch).await?;
         pause_for_tests(options.batch_delay).await;
     }
 
     finish_scan(pool, &mut summary, &seen_paths).await?;
-
     Ok(summary)
 }
 
@@ -277,7 +279,6 @@ async fn process_audio_file(
     batch: &mut PendingBatch,
 ) -> Result<()> {
     let relative = relative_path(music_dir, path);
-
     let path_for_metadata = path.to_path_buf();
     let metadata = match tokio::task::spawn_blocking(move || fs::metadata(&path_for_metadata))
         .await
@@ -293,21 +294,25 @@ async fn process_audio_file(
 
     let file_size = metadata.len() as i64;
     let modified_ns = modified_ns(&metadata);
-
-    let existing = sqlx::query_as::<_, (i64, i64, i64)>(
-        "SELECT id, file_size, modified_ns FROM tracks WHERE path = ?",
+    let existing = sqlx::query_as::<_, (i64, i64, i64, i64, Option<String>, i64)>(
+        "SELECT mf.id, mf.track_id, mf.file_size, mf.modified_ns, t.normalized_identity_key, \
+         mf.genres_version \
+         FROM media_files mf JOIN tracks t ON t.id = mf.track_id \
+         WHERE mf.path = ?",
     )
     .bind(&relative)
     .fetch_optional(pool)
     .await
-    .with_context(|| format!("failed to look up Track {relative}"))?;
+    .with_context(|| format!("failed to look up Media File {relative}"))?;
 
-    if let Some((_, existing_size, existing_modified)) = existing {
-        if existing_size == file_size && existing_modified == modified_ns {
-            summary.unchanged += 1;
-            seen_paths.insert(relative);
-            return Ok(());
-        }
+    if let Some((_, _, existing_size, existing_modified, _, genres_version)) = &existing
+        && *existing_size == file_size
+        && *existing_modified == modified_ns
+        && *genres_version > 0
+    {
+        summary.unchanged += 1;
+        seen_paths.insert(relative);
+        return Ok(());
     }
 
     let path_for_extraction = path.to_path_buf();
@@ -325,12 +330,14 @@ async fn process_audio_file(
         };
 
     seen_paths.insert(relative.clone());
-    batch.tracks.push(PendingTrack {
+    batch.media_files.push(PendingMediaFile {
         relative_path: relative,
         file_size,
         modified_ns,
         extracted,
-        existing_track_id: existing.map(|(id, _, _)| id),
+        existing_media_file_id: existing.as_ref().map(|row| row.0),
+        existing_track_id: existing.as_ref().map(|row| row.1),
+        existing_identity_key: existing.and_then(|row| row.4),
     });
 
     Ok(())
@@ -346,17 +353,8 @@ async fn flush_batch(
         .await
         .context("failed to start scan batch transaction")?;
 
-    for pending in batch.tracks.drain(..) {
-        persist_track(
-            &mut tx,
-            &pending.relative_path,
-            pending.file_size,
-            pending.modified_ns,
-            &pending.extracted,
-            pending.existing_track_id,
-            summary,
-        )
-        .await?;
+    for pending in batch.media_files.drain(..) {
+        persist_media_file(&mut tx, pending, summary).await?;
     }
 
     for (path, message) in batch.errors.drain(..) {
@@ -368,25 +366,313 @@ async fn flush_batch(
             .context("failed to record scan error")?;
     }
 
-    sqlx::query(
-        "UPDATE scan_status SET \
-           discovered = ?, added = ?, updated = ?, unchanged = ?, skipped = ?, removed = ? \
-         WHERE id = 1",
-    )
-    .bind(summary.discovered as i64)
-    .bind(summary.added as i64)
-    .bind(summary.updated as i64)
-    .bind(summary.unchanged as i64)
-    .bind(summary.skipped as i64)
-    .bind(summary.removed as i64)
-    .execute(&mut *tx)
-    .await
-    .context("failed to update scan progress")?;
-
+    update_scan_progress(&mut tx, summary).await?;
     tx.commit()
         .await
         .context("failed to commit scan batch transaction")?;
+    Ok(())
+}
 
+async fn persist_media_file(
+    tx: &mut Transaction<'_, Sqlite>,
+    pending: PendingMediaFile,
+    summary: &mut ScanSummary,
+) -> Result<()> {
+    if let (Some(media_file_id), Some(track_id)) =
+        (pending.existing_media_file_id, pending.existing_track_id)
+    {
+        if pending.existing_identity_key == pending.extracted.identity_key {
+            sqlx::query(
+                "UPDATE media_files SET \
+                   file_size = ?, modified_ns = ?, identity_diagnostic = ?, fidelity_rank = ?, \
+                   genres_version = 1, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
+                 WHERE id = ?",
+            )
+            .bind(pending.file_size)
+            .bind(pending.modified_ns)
+            .bind(&pending.extracted.identity_diagnostic)
+            .bind(pending.extracted.fidelity_rank)
+            .bind(media_file_id)
+            .execute(&mut **tx)
+            .await
+            .with_context(|| format!("failed to update Media File {}", pending.relative_path))?;
+            replace_media_file_genres(tx, media_file_id, &pending.extracted.genres).await?;
+            summary.updated += 1;
+            refresh_preferred(tx, track_id).await?;
+            refresh_track_genre(tx, track_id).await?;
+            refresh_track_genres(tx, track_id).await?;
+            return Ok(());
+        }
+
+        // A changed identity is a new insertion for deduplication purposes.
+        // Remove only the old Media File row; its Track and Play Events remain.
+        sqlx::query("DELETE FROM media_files WHERE id = ?")
+            .bind(media_file_id)
+            .execute(&mut **tx)
+            .await
+            .with_context(|| format!("failed to replace Media File {}", pending.relative_path))?;
+        refresh_preferred(tx, track_id).await?;
+        refresh_track_genre(tx, track_id).await?;
+        refresh_track_genres(tx, track_id).await?;
+
+        let new_track_id = find_or_create_track(tx, &pending.extracted).await?;
+        insert_media_file(tx, &pending, new_track_id).await?;
+        summary.updated += 1;
+        refresh_preferred(tx, new_track_id).await?;
+        refresh_track_genre(tx, new_track_id).await?;
+        refresh_track_genres(tx, new_track_id).await?;
+        return Ok(());
+    }
+
+    let track_id = find_or_create_track(tx, &pending.extracted).await?;
+    insert_media_file(tx, &pending, track_id).await?;
+    summary.added += 1;
+    refresh_preferred(tx, track_id).await?;
+    refresh_track_genre(tx, track_id).await?;
+    refresh_track_genres(tx, track_id).await?;
+    Ok(())
+}
+
+async fn insert_media_file(
+    tx: &mut Transaction<'_, Sqlite>,
+    pending: &PendingMediaFile,
+    track_id: i64,
+) -> Result<()> {
+    let media_file_id = sqlx::query(
+        "INSERT INTO media_files \
+         (track_id, path, identity_diagnostic, file_size, modified_ns, fidelity_rank, genres_version) \
+         VALUES (?, ?, ?, ?, ?, ?, 1)",
+    )
+    .bind(track_id)
+    .bind(&pending.relative_path)
+    .bind(&pending.extracted.identity_diagnostic)
+    .bind(pending.file_size)
+    .bind(pending.modified_ns)
+    .bind(pending.extracted.fidelity_rank)
+    .execute(&mut **tx)
+    .await
+    .with_context(|| format!("failed to insert Media File {}", pending.relative_path))?
+    .last_insert_rowid();
+    replace_media_file_genres(tx, media_file_id, &pending.extracted.genres).await?;
+    Ok(())
+}
+
+async fn replace_media_file_genres(
+    tx: &mut Transaction<'_, Sqlite>,
+    media_file_id: i64,
+    genres: &[String],
+) -> Result<()> {
+    sqlx::query("DELETE FROM media_file_genres WHERE media_file_id = ?")
+        .bind(media_file_id)
+        .execute(&mut **tx)
+        .await
+        .with_context(|| format!("failed to clear genres for Media File {media_file_id}"))?;
+
+    for (position, raw_value) in genres.iter().enumerate() {
+        let normalized_value = normalize_component(raw_value);
+        if normalized_value.is_empty() {
+            continue;
+        }
+        sqlx::query(
+            "INSERT INTO media_file_genres \
+             (media_file_id, position, raw_value, normalized_value, source) \
+             VALUES (?, ?, ?, ?, 'embedded-tag')",
+        )
+        .bind(media_file_id)
+        .bind(position as i64)
+        .bind(raw_value)
+        .bind(normalized_value)
+        .execute(&mut **tx)
+        .await
+        .with_context(|| format!("failed to store genre for Media File {media_file_id}"))?;
+    }
+    Ok(())
+}
+
+async fn refresh_track_genre(tx: &mut Transaction<'_, Sqlite>, track_id: i64) -> Result<()> {
+    let genre = sqlx::query_scalar::<_, String>(
+        "SELECT mg.raw_value FROM media_file_genres mg \
+         JOIN media_files mf ON mf.id = mg.media_file_id \
+         WHERE mf.track_id = ? \
+         ORDER BY CASE WHEN mf.id = (SELECT preferred_media_file_id FROM tracks WHERE id = ?) \
+                       THEN 0 ELSE 1 END, mg.position, mf.id \
+         LIMIT 1",
+    )
+    .bind(track_id)
+    .bind(track_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .with_context(|| format!("failed to load display genre for Track {track_id}"))?;
+
+    sqlx::query("UPDATE tracks SET genre = ? WHERE id = ?")
+        .bind(genre)
+        .bind(track_id)
+        .execute(&mut **tx)
+        .await
+        .with_context(|| format!("failed to update display genre for Track {track_id}"))?;
+    Ok(())
+}
+
+/// Rebuild the Track-level genre aggregation from all of the Track's Media
+/// Files. Called after any Media File genre change so `track_genres` always
+/// reflects the current normalized union across encodings. Tracks with no
+/// genre tags get an explicit 'unknown' row so the absence is retained as
+/// provenance rather than silently missing.
+async fn refresh_track_genres(tx: &mut Transaction<'_, Sqlite>, track_id: i64) -> Result<()> {
+    sqlx::query("DELETE FROM track_genres WHERE track_id = ?")
+        .bind(track_id)
+        .execute(&mut **tx)
+        .await
+        .with_context(|| format!("failed to clear track genres for Track {track_id}"))?;
+
+    let rows = sqlx::query_as::<_, (String,)>(
+        "SELECT DISTINCT mg.normalized_value FROM media_file_genres mg \
+         JOIN media_files mf ON mf.id = mg.media_file_id \
+         WHERE mf.track_id = ? AND mg.normalized_value <> '' \
+         ORDER BY mg.normalized_value",
+    )
+    .bind(track_id)
+    .fetch_all(&mut **tx)
+    .await
+    .with_context(|| format!("failed to load genres for Track {track_id}"))?;
+
+    if rows.is_empty() {
+        sqlx::query(
+            "INSERT INTO track_genres (track_id, normalized_value, source) \
+             VALUES (?, 'unknown', 'embedded-tag')",
+        )
+        .bind(track_id)
+        .execute(&mut **tx)
+        .await
+        .with_context(|| format!("failed to store unknown genre for Track {track_id}"))?;
+    } else {
+        for (normalized_value,) in rows {
+            sqlx::query(
+                "INSERT OR IGNORE INTO track_genres (track_id, normalized_value, source) \
+                 VALUES (?, ?, 'embedded-tag')",
+            )
+            .bind(track_id)
+            .bind(&normalized_value)
+            .execute(&mut **tx)
+            .await
+            .with_context(|| format!("failed to store genre for Track {track_id}"))?;
+        }
+    }
+    Ok(())
+}
+
+async fn find_or_create_track(
+    tx: &mut Transaction<'_, Sqlite>,
+    extracted: &ExtractedMetadata,
+) -> Result<i64> {
+    if let Some(identity_key) = &extracted.identity_key {
+        let existing =
+            sqlx::query_scalar::<_, i64>("SELECT id FROM tracks WHERE normalized_identity_key = ?")
+                .bind(identity_key)
+                .fetch_optional(&mut **tx)
+                .await
+                .context("failed to look up Track identity")?;
+        if let Some(track_id) = existing {
+            return Ok(track_id);
+        }
+    }
+
+    create_track(tx, extracted).await
+}
+
+async fn create_track(
+    tx: &mut Transaction<'_, Sqlite>,
+    extracted: &ExtractedMetadata,
+) -> Result<i64> {
+    let artists = if extracted.artists.is_empty() {
+        vec![UNKNOWN_ARTIST.to_string()]
+    } else {
+        extracted.artists.clone()
+    };
+    let album_artist_name = extracted
+        .album_artist
+        .clone()
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| artists[0].clone());
+    let album_title = if extracted.album.trim().is_empty() {
+        UNKNOWN_ALBUM.to_string()
+    } else {
+        extracted.album.trim().to_string()
+    };
+
+    let album_artist_id = get_or_create_artist(tx, &album_artist_name).await?;
+    let album_id = get_or_create_album(tx, &album_title, album_artist_id).await?;
+    let track_id = sqlx::query(
+        "INSERT INTO tracks \
+         (preferred_media_file_id, normalized_identity_key, title, album_id, disc_number, \
+          track_number, year, genre, duration_ms) \
+         VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&extracted.identity_key)
+    .bind(&extracted.title)
+    .bind(album_id)
+    .bind(extracted.disc_number)
+    .bind(extracted.track_number)
+    .bind(extracted.year)
+    .bind(&extracted.genre)
+    .bind(extracted.duration_ms)
+    .execute(&mut **tx)
+    .await
+    .context("failed to insert Track")?
+    .last_insert_rowid();
+
+    for (position, artist_name) in artists.iter().enumerate() {
+        let artist_id = get_or_create_artist(tx, artist_name).await?;
+        sqlx::query("INSERT INTO track_artists (track_id, artist_id, position) VALUES (?, ?, ?)")
+            .bind(track_id)
+            .bind(artist_id)
+            .bind(position as i64)
+            .execute(&mut **tx)
+            .await
+            .context("failed to store Track artist credit")?;
+    }
+
+    Ok(track_id)
+}
+
+async fn refresh_preferred(tx: &mut Transaction<'_, Sqlite>, track_id: i64) -> Result<()> {
+    let current = sqlx::query_as::<_, (i64, i64)>(
+        "SELECT mf.id, mf.fidelity_rank \
+         FROM tracks t JOIN media_files mf \
+           ON mf.id = t.preferred_media_file_id AND mf.track_id = t.id \
+         WHERE t.id = ?",
+    )
+    .bind(track_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .context("failed to load current preferred Media File")?;
+
+    let best = sqlx::query_as::<_, (i64, i64)>(
+        "SELECT id, fidelity_rank FROM media_files \
+         WHERE track_id = ? \
+         ORDER BY fidelity_rank DESC, path ASC, id ASC LIMIT 1",
+    )
+    .bind(track_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .context("failed to select preferred Media File")?;
+
+    let preferred_id = match (current, best) {
+        (_, None) => None,
+        (Some((current_id, current_rank)), Some((best_id, best_rank)))
+            if current_id == best_id || current_rank >= best_rank =>
+        {
+            Some(current_id)
+        }
+        (_, Some((best_id, _))) => Some(best_id),
+    };
+
+    sqlx::query("UPDATE tracks SET preferred_media_file_id = ? WHERE id = ?")
+        .bind(preferred_id)
+        .bind(track_id)
+        .execute(&mut **tx)
+        .await
+        .with_context(|| format!("failed to update preferred Media File for Track {track_id}"))?;
     Ok(())
 }
 
@@ -400,22 +686,34 @@ async fn finish_scan(
         .await
         .context("failed to start scan finalization transaction")?;
 
-    let stored_paths: Vec<(i64, String)> = sqlx::query_as("SELECT id, path FROM tracks")
-        .fetch_all(&mut *tx)
-        .await
-        .context("failed to list stored Tracks")?;
+    let stored_files = sqlx::query_as::<_, (i64, i64, String)>(
+        "SELECT id, track_id, path FROM media_files ORDER BY id",
+    )
+    .fetch_all(&mut *tx)
+    .await
+    .context("failed to list stored Media Files")?;
+    let mut affected_tracks = HashSet::new();
 
-    for (track_id, stored_path) in stored_paths {
+    for (media_file_id, track_id, stored_path) in stored_files {
         if !seen_paths.contains(&stored_path) {
-            sqlx::query("DELETE FROM tracks WHERE id = ?")
-                .bind(track_id)
+            sqlx::query("DELETE FROM media_files WHERE id = ?")
+                .bind(media_file_id)
                 .execute(&mut *tx)
                 .await
-                .with_context(|| format!("failed to remove Track {stored_path}"))?;
+                .with_context(|| format!("failed to remove Media File {stored_path}"))?;
+            affected_tracks.insert(track_id);
             summary.removed += 1;
         }
     }
 
+    for track_id in affected_tracks {
+        refresh_preferred(&mut tx, track_id).await?;
+        refresh_track_genre(&mut tx, track_id).await?;
+        refresh_track_genres(&mut tx, track_id).await?;
+    }
+
+    // Tracks are deliberately retained when their last Media File disappears.
+    // Routes hide tracks without a preferred (available) Media File.
     sqlx::query(
         "DELETE FROM albums WHERE NOT EXISTS \
          (SELECT 1 FROM tracks WHERE tracks.album_id = albums.id)",
@@ -423,7 +721,6 @@ async fn finish_scan(
     .execute(&mut *tx)
     .await
     .context("failed to clean up orphaned Albums")?;
-
     sqlx::query(
         "DELETE FROM artists WHERE NOT EXISTS \
          (SELECT 1 FROM albums WHERE albums.album_artist_id = artists.id) \
@@ -438,12 +735,7 @@ async fn finish_scan(
         "UPDATE scan_status SET \
            state = 'completed', \
            finished_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), \
-           discovered = ?, \
-           added = ?, \
-           updated = ?, \
-           unchanged = ?, \
-           skipped = ?, \
-           removed = ?, \
+           discovered = ?, added = ?, updated = ?, unchanged = ?, skipped = ?, removed = ?, \
            failure_message = NULL \
          WHERE id = 1",
     )
@@ -460,109 +752,27 @@ async fn finish_scan(
     tx.commit()
         .await
         .context("failed to commit scan finalization transaction")?;
-
     Ok(())
 }
 
-async fn persist_track(
+async fn update_scan_progress(
     tx: &mut Transaction<'_, Sqlite>,
-    relative_path: &str,
-    file_size: i64,
-    modified_ns: i64,
-    extracted: &ExtractedMetadata,
-    existing_track_id: Option<i64>,
-    summary: &mut ScanSummary,
+    summary: &ScanSummary,
 ) -> Result<()> {
-    let artists = if extracted.artists.is_empty() {
-        vec![UNKNOWN_ARTIST.to_string()]
-    } else {
-        extracted.artists.clone()
-    };
-
-    let album_artist_name = extracted
-        .album_artist
-        .clone()
-        .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| artists[0].clone());
-
-    let album_title = if extracted.album.trim().is_empty() {
-        UNKNOWN_ALBUM.to_string()
-    } else {
-        extracted.album.trim().to_string()
-    };
-
-    let album_artist_id = get_or_create_artist(tx, &album_artist_name).await?;
-    let album_id = get_or_create_album(tx, &album_title, album_artist_id).await?;
-
-    let track_id = if let Some(track_id) = existing_track_id {
-        sqlx::query(
-            "UPDATE tracks SET \
-               file_size = ?, modified_ns = ?, title = ?, album_id = ?, disc_number = ?, \
-               track_number = ?, year = ?, genre = ?, duration_ms = ?, \
-               updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
-             WHERE id = ?",
-        )
-        .bind(file_size)
-        .bind(modified_ns)
-        .bind(&extracted.title)
-        .bind(album_id)
-        .bind(extracted.disc_number)
-        .bind(extracted.track_number)
-        .bind(extracted.year)
-        .bind(&extracted.genre)
-        .bind(extracted.duration_ms)
-        .bind(track_id)
-        .execute(&mut **tx)
-        .await
-        .with_context(|| format!("failed to update Track {relative_path}"))?;
-
-        sqlx::query("DELETE FROM track_artists WHERE track_id = ?")
-            .bind(track_id)
-            .execute(&mut **tx)
-            .await
-            .context("failed to replace Track artist credits")?;
-
-        summary.updated += 1;
-        track_id
-    } else {
-        let result = sqlx::query(
-            "INSERT INTO tracks \
-             (path, file_size, modified_ns, title, album_id, disc_number, track_number, \
-              year, genre, duration_ms) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(relative_path)
-        .bind(file_size)
-        .bind(modified_ns)
-        .bind(&extracted.title)
-        .bind(album_id)
-        .bind(extracted.disc_number)
-        .bind(extracted.track_number)
-        .bind(extracted.year)
-        .bind(&extracted.genre)
-        .bind(extracted.duration_ms)
-        .execute(&mut **tx)
-        .await
-        .with_context(|| format!("failed to insert Track {relative_path}"))?;
-
-        summary.added += 1;
-        result.last_insert_rowid()
-    };
-
-    for (position, artist_name) in artists.iter().enumerate() {
-        let artist_id = get_or_create_artist(tx, artist_name).await?;
-        sqlx::query(
-            "INSERT OR IGNORE INTO track_artists (track_id, artist_id, position) \
-             VALUES (?, ?, ?)",
-        )
-        .bind(track_id)
-        .bind(artist_id)
-        .bind(position as i64)
-        .execute(&mut **tx)
-        .await
-        .context("failed to store Track artist credit")?;
-    }
-
+    sqlx::query(
+        "UPDATE scan_status SET \
+           discovered = ?, added = ?, updated = ?, unchanged = ?, skipped = ?, removed = ? \
+         WHERE id = 1",
+    )
+    .bind(summary.discovered as i64)
+    .bind(summary.added as i64)
+    .bind(summary.updated as i64)
+    .bind(summary.unchanged as i64)
+    .bind(summary.skipped as i64)
+    .bind(summary.removed as i64)
+    .execute(&mut **tx)
+    .await
+    .context("failed to update scan progress")?;
     Ok(())
 }
 
@@ -572,14 +782,11 @@ async fn get_or_create_artist(tx: &mut Transaction<'_, Sqlite>, name: &str) -> R
         .execute(&mut **tx)
         .await
         .with_context(|| format!("failed to store Artist {name}"))?;
-
-    let id = sqlx::query_scalar::<_, i64>("SELECT id FROM artists WHERE name = ?")
+    sqlx::query_scalar::<_, i64>("SELECT id FROM artists WHERE name = ?")
         .bind(name)
         .fetch_one(&mut **tx)
         .await
-        .with_context(|| format!("failed to load Artist {name}"))?;
-
-    Ok(id)
+        .with_context(|| format!("failed to load Artist {name}"))
 }
 
 async fn get_or_create_album(
@@ -593,17 +800,12 @@ async fn get_or_create_album(
         .execute(&mut **tx)
         .await
         .with_context(|| format!("failed to store Album {title}"))?;
-
-    let id = sqlx::query_scalar::<_, i64>(
-        "SELECT id FROM albums WHERE title = ? AND album_artist_id = ?",
-    )
-    .bind(title)
-    .bind(album_artist_id)
-    .fetch_one(&mut **tx)
-    .await
-    .with_context(|| format!("failed to load Album {title}"))?;
-
-    Ok(id)
+    sqlx::query_scalar::<_, i64>("SELECT id FROM albums WHERE title = ? AND album_artist_id = ?")
+        .bind(title)
+        .bind(album_artist_id)
+        .fetch_one(&mut **tx)
+        .await
+        .with_context(|| format!("failed to load Album {title}"))
 }
 
 fn read_directory(dir: &Path) -> std::io::Result<Vec<DirectoryItem>> {
@@ -622,7 +824,6 @@ fn read_directory(dir: &Path) -> std::io::Result<Vec<DirectoryItem>> {
             Err(error) => items.push(DirectoryItem::Error(path, error.to_string())),
         }
     }
-
     items.sort_by(|left, right| left.path().cmp(right.path()));
     Ok(items)
 }
@@ -660,25 +861,102 @@ fn modified_ns(metadata: &fs::Metadata) -> i64 {
         .unwrap_or(0)
 }
 
+pub(crate) fn normalize_component(value: &str) -> String {
+    let normalized = value.trim().nfc().collect::<String>();
+    let folded = normalized.as_str().case_fold().collect::<String>();
+    folded.as_str().nfc().collect()
+}
+
+fn push_identity_component(key: &mut String, tag: char, value: &str) {
+    let normalized = normalize_component(value);
+    key.push(tag);
+    key.push_str(&normalized.len().to_string());
+    key.push(':');
+    key.push_str(&normalized);
+    key.push(';');
+}
+
+fn make_identity_key(
+    title: Option<&str>,
+    album: Option<&str>,
+    artists: &[String],
+) -> (Option<String>, Option<String>) {
+    let mut missing = Vec::new();
+    if title
+        .map(normalize_component)
+        .unwrap_or_default()
+        .is_empty()
+    {
+        missing.push("title");
+    }
+    if album
+        .map(normalize_component)
+        .unwrap_or_default()
+        .is_empty()
+    {
+        missing.push("album");
+    }
+    if artists.is_empty()
+        || artists
+            .iter()
+            .any(|artist| normalize_component(artist).is_empty())
+    {
+        missing.push("artist");
+    }
+    if !missing.is_empty() {
+        return (
+            None,
+            Some(format!(
+                "missing normalized Track identity component(s): {}",
+                missing.join(", ")
+            )),
+        );
+    }
+
+    let mut key = String::from("v1|");
+    push_identity_component(&mut key, 't', title.unwrap_or_default());
+    push_identity_component(&mut key, 'a', album.unwrap_or_default());
+    key.push_str(&format!("n{}|", artists.len()));
+    for artist in artists {
+        push_identity_component(&mut key, 'r', artist);
+    }
+    (Some(key), None)
+}
+
+fn fidelity_rank(path: &Path, properties: &lofty::properties::FileProperties) -> i64 {
+    let extension = path
+        .extension()
+        .and_then(OsStr::to_str)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let lossless = matches!(extension.as_str(), "flac" | "wav" | "aiff" | "aif");
+    let bitrate = i64::from(properties.audio_bitrate().unwrap_or(0));
+    let sample_rate = i64::from(properties.sample_rate().unwrap_or(0));
+    let bit_depth = i64::from(properties.bit_depth().unwrap_or(0));
+    let quality = (bit_depth * 1_000_000 + sample_rate * 100 + bitrate).min(999_999_999);
+    (if lossless { 1_000_000_000 } else { 0 }) + quality
+}
+
 fn extract_metadata(path: &Path) -> Result<ExtractedMetadata> {
     let tagged_file = lofty::read_from_path(path)
         .with_context(|| format!("could not read audio tags from {}", path.display()))?;
-
+    let properties = tagged_file.properties();
+    let duration_ms = properties.duration().as_millis() as i64;
+    let fidelity_rank = fidelity_rank(path, properties);
     let tag = tagged_file
         .primary_tag()
         .or_else(|| tagged_file.first_tag());
-
-    let duration_ms = tagged_file.properties().duration().as_millis() as i64;
 
     let fallback_title = path
         .file_stem()
         .and_then(OsStr::to_str)
         .map(str::trim)
         .filter(|stem| !stem.is_empty())
-        .unwrap_or("Unknown Track")
+        .unwrap_or(UNKNOWN_TRACK)
         .to_string();
 
     let Some(tag) = tag else {
+        let (identity_key, identity_diagnostic) = make_identity_key(None, None, &[]);
         return Ok(ExtractedMetadata {
             title: fallback_title,
             artists: vec![UNKNOWN_ARTIST.to_string()],
@@ -688,21 +966,35 @@ fn extract_metadata(path: &Path) -> Result<ExtractedMetadata> {
             disc_number: None,
             year: None,
             genre: None,
+            genres: Vec::new(),
             duration_ms,
+            identity_key,
+            identity_diagnostic,
+            fidelity_rank,
         });
     };
 
-    let title = tag
+    // Capture raw identity components before applying display fallbacks. A
+    // filename or Unknown bucket must never become proof of Track identity.
+    let raw_title = tag
         .title()
         .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-        .unwrap_or(fallback_title);
-
-    let mut artists = collect_tag_values(tag, &[ItemKey::TrackArtists]);
-    if artists.is_empty() {
-        artists = collect_tag_values(tag, &[ItemKey::TrackArtist]);
+        .filter(|value| !value.is_empty());
+    let raw_album = tag
+        .album()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let mut raw_artists = collect_tag_values(tag, &[ItemKey::TrackArtists]);
+    if raw_artists.is_empty() {
+        raw_artists = collect_tag_values(tag, &[ItemKey::TrackArtist]);
     }
+    let (identity_key, identity_diagnostic) =
+        make_identity_key(raw_title.as_deref(), raw_album.as_deref(), &raw_artists);
 
+    let title = raw_title.clone().unwrap_or(fallback_title);
+    let album = raw_album
+        .clone()
+        .unwrap_or_else(|| UNKNOWN_ALBUM.to_string());
     let album_artist = collect_tag_values(tag, &[ItemKey::AlbumArtist])
         .into_iter()
         .next()
@@ -711,17 +1003,8 @@ fn extract_metadata(path: &Path) -> Result<ExtractedMetadata> {
                 .into_iter()
                 .next()
         });
-
-    let album = tag
-        .album()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| UNKNOWN_ALBUM.to_string());
-
-    let genre = collect_tag_values(tag, &[ItemKey::Genre])
-        .into_iter()
-        .next();
-
+    let genres = collect_tag_values(tag, &[ItemKey::Genre]);
+    let genre = genres.first().cloned();
     let year = tag.date().map(|date| date.year as i64).or_else(|| {
         tag.get_string(ItemKey::Year)
             .or_else(|| tag.get_string(ItemKey::RecordingDate))
@@ -731,14 +1014,18 @@ fn extract_metadata(path: &Path) -> Result<ExtractedMetadata> {
 
     Ok(ExtractedMetadata {
         title,
-        artists,
+        artists: raw_artists,
         album,
         album_artist,
         track_number: tag.track().map(i64::from),
         disc_number: tag.disk().map(i64::from),
         year,
         genre,
+        genres,
         duration_ms,
+        identity_key,
+        identity_diagnostic,
+        fidelity_rank,
     })
 }
 
@@ -755,4 +1042,40 @@ fn collect_tag_values(tag: &Tag, keys: &[ItemKey]) -> Vec<String> {
         }
     }
     values
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{make_identity_key, normalize_component};
+
+    #[test]
+    fn identity_normalization_is_conservative_and_ordered() {
+        assert_eq!(normalize_component("  Björk  "), "björk");
+        let artists = vec!["Artist One".to_string(), "Artist Two".to_string()];
+        let (left, left_diagnostic) = make_identity_key(Some("Title"), Some("Album"), &artists);
+        let (right, right_diagnostic) = make_identity_key(
+            Some("  title  "),
+            Some("album"),
+            &["artist one".to_string(), "ARTIST TWO".to_string()],
+        );
+        assert_eq!(left, right);
+        assert_eq!(left_diagnostic, None);
+        assert_eq!(right_diagnostic, None);
+
+        let (reordered, _) = make_identity_key(
+            Some("Title"),
+            Some("Album"),
+            &["Artist Two".to_string(), "Artist One".to_string()],
+        );
+        assert_ne!(left, reordered);
+    }
+
+    #[test]
+    fn missing_identity_components_are_not_inferred() {
+        let (key, diagnostic) = make_identity_key(None, Some("Album"), &[]);
+        assert_eq!(key, None);
+        let diagnostic = diagnostic.unwrap();
+        assert!(diagnostic.contains("title"));
+        assert!(diagnostic.contains("artist"));
+    }
 }
