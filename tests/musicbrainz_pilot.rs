@@ -5,7 +5,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
-use my_buddy_matt::mixes::{MixCache, MixWeights};
+use my_buddy_matt::mixes::{
+    MixCache, MixCandidate, MixTrack, MixWeights, SavedMix, daily_candidates, load_saved_mix,
+    save_candidate_for_playback,
+};
 use my_buddy_matt::musicbrainz::{
     Clock, MIN_REQUEST_INTERVAL, MusicBrainzError, MusicBrainzService, MusicBrainzTransport,
     SupplementaryEntity, TransportRequest, TransportResponse, USER_AGENT,
@@ -632,6 +635,107 @@ fn post_form_inner(app: &RunningApp, path: &str, body: &str, htmx: bool) -> Test
 }
 fn post_json(app: &RunningApp, path: &str, body: &str) -> TestResponse {
     http_request(app, "POST", path, Some("application/json"), Some(body), &[])
+}
+
+fn track_snapshot(tracks: &[MixTrack]) -> Value {
+    Value::Array(
+        tracks
+            .iter()
+            .map(|track| {
+                json!({
+                    "id": track.id,
+                    "title": track.title,
+                    "artist_names": track.artist_names,
+                    "album_id": track.album_id,
+                    "album_title": track.album_title,
+                    "duration_ms": track.duration_ms,
+                    "duration_display": track.duration_display,
+                    "genres_display": track.genres_display,
+                    "bpm_display": track.bpm_display,
+                    "key_display": track.key_display,
+                    "energy_display": track.energy_display,
+                    "lufs_display": track.lufs_display,
+                    "score": track.score,
+                    "score_display": track.score_display,
+                    "track_url": track.track_url,
+                })
+            })
+            .collect(),
+    )
+}
+
+fn candidate_snapshot(candidates: &[MixCandidate]) -> Value {
+    Value::Array(
+        candidates
+            .iter()
+            .map(|candidate| {
+                let mut inputs: Value =
+                    serde_json::from_str(&candidate.selection_inputs_json).unwrap();
+                inputs.as_object_mut().unwrap().remove("generated_at");
+                json!({
+                    "kind": candidate.kind.as_str(),
+                    "kind_label": candidate.kind_label,
+                    "description": candidate.description,
+                    "theme": candidate.theme,
+                    "day": candidate.day,
+                    "tracks": track_snapshot(&candidate.tracks),
+                    "selection_inputs": inputs,
+                    "weights": serde_json::from_str::<Value>(&candidate.weights_json).unwrap(),
+                })
+            })
+            .collect(),
+    )
+}
+
+fn saved_snapshot(mix: &SavedMix) -> Value {
+    json!({
+        "id": mix.id,
+        "generation_key": mix.generation_key,
+        "kind_label": mix.kind_label,
+        "theme": mix.theme,
+        "created_at": mix.created_at,
+        "selection_inputs": serde_json::from_str::<Value>(&mix.selection_inputs_json).unwrap(),
+        "weights": serde_json::from_str::<Value>(&mix.weights_json).unwrap(),
+        "mix_play_count": mix.mix_play_count,
+        "tracks": track_snapshot(&mix.tracks),
+    })
+}
+
+async fn stored_mix_snapshot(pool: &SqlitePool, mix_id: i64) -> Value {
+    let mix = sqlx::query_as::<_, (String, String, String)>(
+        "SELECT selection_inputs_json, weights_json, created_at FROM mixes WHERE id = ?",
+    )
+    .bind(mix_id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let tracks = sqlx::query_as::<
+        _,
+        (
+            i64,
+            i64,
+            f64,
+            String,
+            String,
+            String,
+            String,
+            Option<f64>,
+            Option<String>,
+            Option<f64>,
+            Option<f64>,
+            i64,
+        ),
+    >(
+        "SELECT position, track_id, score, snapshot_title, snapshot_artist_names, \
+                snapshot_album_title, snapshot_genres_display, snapshot_bpm, snapshot_musical_key, \
+                snapshot_energy, snapshot_lufs, snapshot_duration_ms \
+         FROM mix_tracks WHERE mix_id = ? ORDER BY position",
+    )
+    .bind(mix_id)
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    json!({"mix": mix, "tracks": tracks})
 }
 
 #[tokio::test]
@@ -2586,6 +2690,164 @@ async fn malformed_vorbis_fixture_preserves_non_utf8_and_conflicts() {
     let conflicts = baseline.conflicts.join("\n");
     assert!(conflicts.contains("release"));
     assert!(conflicts.contains("malformed"));
+}
+
+#[tokio::test]
+async fn supplementary_is_unused_in_mix_candidates_explanations_and_saved_contents() {
+    let fixture = PilotFixture::new(true).await;
+    fixture.add_second_album().await;
+    fixture.seed_full_listen().await;
+    let weights = MixWeights::default();
+    let cache = MixCache::new();
+    let before = daily_candidates(
+        &fixture.pool,
+        &cache,
+        fixture.host_id,
+        &weights,
+        true,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(before.len(), 4);
+    assert!(before.iter().all(|candidate| !candidate.tracks.is_empty()));
+    let first = &before[0];
+    let saved = save_candidate_for_playback(
+        &fixture.pool,
+        &cache,
+        fixture.host_id,
+        &first.generation_key,
+        first.tracks[0].id,
+    )
+    .await
+    .unwrap();
+    let saved_before = load_saved_mix(&fixture.pool, saved.mix_id, fixture.host_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let stored_before = stored_mix_snapshot(&fixture.pool, saved.mix_id).await;
+
+    let service = fixture.service(core_mock(), Arc::new(FakeClock::new()), Duration::ZERO);
+    service
+        .cache_supplementary(
+            fixture.album_id,
+            fixture.host_id,
+            SupplementaryEntity::Release,
+            RELEASE,
+            false,
+        )
+        .await
+        .unwrap();
+
+    // A fresh cache forces actual recalculation; this is not a cache-hit comparison.
+    let after = daily_candidates(
+        &fixture.pool,
+        &MixCache::new(),
+        fixture.host_id,
+        &weights,
+        true,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        candidate_snapshot(&after),
+        candidate_snapshot(&before),
+        "supplementary data changed Mix ranking, candidates, or explanations"
+    );
+    let saved_after = load_saved_mix(&fixture.pool, saved.mix_id, fixture.host_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved_snapshot(&saved_after), saved_snapshot(&saved_before));
+    assert_eq!(
+        stored_mix_snapshot(&fixture.pool, saved.mix_id).await,
+        stored_before,
+        "supplementary data changed immutable saved-Mix contents"
+    );
+    let rendered = candidate_snapshot(&after).to_string();
+    assert!(!rendered.contains("secret-supplementary-tag"));
+    assert!(!rendered.contains("Secret Supplementary Genre"));
+    assert!(!rendered.contains("secret supplementary annotation"));
+}
+
+#[tokio::test]
+async fn expired_transient_generation_also_fetches_instead_of_resurrecting_success() {
+    let fixture = PilotFixture::new(false).await;
+    let (second_album, _, _) = fixture.add_second_album().await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let transport = {
+        let calls = calls.clone();
+        Arc::new(MockTransport::new(move |request| {
+            let call = calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if matches!(call, 2 | 3) {
+                let mut response = response(request, 503, format!("transient-{call}"));
+                response.headers.push(("Retry-After".into(), "0".into()));
+                Ok(response)
+            } else {
+                Ok(response(request, 200, format!("raw-version-{call}")))
+            }
+        }))
+    };
+    let service = fixture.service(transport, Arc::new(FakeClock::new()), Duration::ZERO);
+    service
+        .cache_supplementary(
+            fixture.album_id,
+            fixture.host_id,
+            SupplementaryEntity::Release,
+            RELEASE,
+            false,
+        )
+        .await
+        .unwrap();
+    service
+        .cache_supplementary(
+            second_album,
+            fixture.host_id,
+            SupplementaryEntity::Release,
+            RELEASE,
+            false,
+        )
+        .await
+        .unwrap();
+    let failed = service
+        .cache_supplementary(
+            fixture.album_id,
+            fixture.host_id,
+            SupplementaryEntity::Release,
+            RELEASE,
+            true,
+        )
+        .await;
+    assert!(matches!(failed, Err(MusicBrainzError::Transient { .. })));
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    let refreshed = service
+        .cache_supplementary(
+            fixture.album_id,
+            fixture.host_id,
+            SupplementaryEntity::Release,
+            RELEASE,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        refreshed.version, 4,
+        "expired transient generation fetches a new version"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    let other = service
+        .cache_supplementary(
+            second_album,
+            fixture.host_id,
+            SupplementaryEntity::Release,
+            RELEASE,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(other.version, 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
 }
 
 fn fixture_path(name: &str) -> std::path::PathBuf {

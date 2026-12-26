@@ -1160,7 +1160,7 @@ fn collect_tag_values(tag: &Tag, keys: &[ItemKey]) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{make_identity_key, normalize_component};
+    use super::*;
 
     #[test]
     fn identity_normalization_is_conservative_and_ordered() {
@@ -1191,5 +1191,57 @@ mod tests {
         let diagnostic = diagnostic.unwrap();
         assert!(diagnostic.contains("title"));
         assert!(diagnostic.contains("artist"));
+    }
+
+    fn write_snapshot_identity(path: &Path, title: &str, recording: &str) {
+        use lofty::config::WriteOptions;
+        use lofty::file::{AudioFile, TaggedFileExt};
+        use lofty::tag::{ItemKey, Tag, TagType};
+
+        let mut tagged = lofty::read_from_path(path).unwrap();
+        tagged.clear();
+        let mut tag = Tag::new(TagType::VorbisComments);
+        tag.insert_text(ItemKey::TrackTitle, title.to_string());
+        tag.insert_text(ItemKey::TrackArtist, "Artist".to_string());
+        tag.insert_text(ItemKey::AlbumTitle, "Album".to_string());
+        tag.insert_text(ItemKey::MusicBrainzRecordingId, recording.to_string());
+        tagged.insert_tag(tag);
+        tagged.save_to_path(path, WriteOptions::default()).unwrap();
+    }
+
+    #[test]
+    fn hash_tags_and_size_come_from_one_snapshot_after_path_rewrite() {
+        const ORIGINAL_ID: &str = "22222222-2222-4222-8222-222222222222";
+        const CHANGED_ID: &str = "99999999-9999-4999-8999-999999999999";
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("song.flac");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/track.flac");
+        fs::copy(fixture, &path).unwrap();
+        write_snapshot_identity(&path, "Original", ORIGINAL_ID);
+        let snapshot = read_file_snapshot(&path).unwrap();
+        write_snapshot_identity(&path, "Changed", CHANGED_ID);
+
+        let extracted =
+            extract_metadata(&path, &snapshot.bytes, lofty::file::FileType::Flac).unwrap();
+        assert_eq!(extracted.title, "Original");
+        assert_eq!(
+            extracted.content_sha256,
+            format!("{:x}", Sha256::digest(&snapshot.bytes))
+        );
+        assert_eq!(snapshot.file_size, snapshot.bytes.len() as i64);
+        assert!(
+            extracted
+                .identifier_observations
+                .iter()
+                .any(|observation| observation.value == ORIGINAL_ID)
+        );
+        assert!(
+            !extracted
+                .identifier_observations
+                .iter()
+                .any(|observation| observation.value == CHANGED_ID)
+        );
+        let current_hash = format!("{:x}", Sha256::digest(fs::read(&path).unwrap()));
+        assert_ne!(current_hash, extracted.content_sha256);
     }
 }
