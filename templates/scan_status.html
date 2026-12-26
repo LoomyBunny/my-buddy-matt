@@ -9,7 +9,7 @@
       </span>
       <span class="scan-summary">
         {% match scan %}
-        {% when Some with (status) %}{{ status.indexed() }} Tracks indexed &middot; {{ status.discovered }} Media Files discovered
+        {% when Some with (status) %}{{ status.track_count }} Tracks indexed &middot; {{ status.media_file_count }} Media Files indexed &middot; {{ status.discovered }} Media Files discovered
         {% when None %}The Library has not been scanned yet.{% endmatch %}
       </span>
     </button>
@@ -22,7 +22,7 @@
     <p class="scan-summary">
       <strong>Library scan in progress:</strong>
       {{ status.discovered }} Media Files discovered,
-      {{ status.indexed() }} Tracks indexed,
+      {{ status.media_file_count }} Media Files indexed,
       {{ status.added }} added,
       {{ status.updated }} updated,
       {{ status.unchanged }} unchanged,

@@ -1,0 +1,75 @@
+{% extends "base.html" %}
+{% block content %}
+<nav class="breadcrumbs" aria-label="Breadcrumb">
+  <a href="/" hx-get="/" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">Library</a>
+  <span aria-hidden="true">/</span>
+  <span>Daily Mixes</span>
+</nav>
+<section class="mixes-header">
+  <div>
+    <h2>Daily Mixes</h2>
+    <p>Four personal candidates generated from local Play Events, embedded genres, and any available sonic Enrichment. Nothing is saved until you play a Track.</p>
+  </div>
+  <div class="mix-actions">
+    {% if genre_enabled %}
+    <a href="/mixes?genre=off">Compare without genre</a>
+    {% else %}
+    <a href="/mixes">Include genre</a>
+    {% endif %}
+    <form method="post" action="/mixes/refresh{% if !genre_enabled %}?genre=off{% endif %}">
+      <button type="submit">Refresh candidates</button>
+    </form>
+  </div>
+</section>
+{% if candidates.is_empty() %}
+<p class="empty-note">No Mix candidates are available yet.</p>
+{% endif %}
+<div class="mix-grid">
+  {% for candidate in candidates %}
+  <section class="mix-card" data-mix-kind="{{ candidate.kind.as_str() }}">
+    <header>
+      <h3>{{ candidate.kind_label }}</h3>
+    <span class="mix-day">{{ candidate.day }}</span>
+      <p class="mix-theme">Theme: <strong>{{ candidate.theme }}</strong></p>
+      <p>{{ candidate.description }}</p>
+      {% match candidate.saved_mix_id %}
+      {% when Some with (id) %}<a href="{{ candidate.saved_url }}">Saved Mix #{{ id }} · immutable snapshot</a>
+      {% when None %}<span class="mix-unsaved">Candidate only · not saved</span>
+      {% endmatch %}
+    </header>
+    {% if candidate.tracks.is_empty() %}
+    <p class="empty-note">No Tracks currently meet this Mix’s eligibility rule. Build local listening history or add available Media Files.</p>
+    {% else %}
+    <ol class="mix-track-list">
+      {% for track in candidate.tracks %}
+      <li>
+        <button type="button" class="track-play" data-play-track
+          data-track-id="{{ track.id }}"
+          data-track-url="{{ track.track_url }}"
+          data-track-title="{{ track.title }}"
+          data-track-artists="{{ track.artist_names }}"
+          data-track-album="{{ track.album_title }}"
+          data-track-duration-ms="{{ track.duration_ms }}"
+          data-mix-generation-key="{{ candidate.generation_key }}">Play</button>
+        <a href="/tracks/{{ track.id }}" hx-get="/tracks/{{ track.id }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">{{ track.title }}</a>
+        <span class="track-meta">{{ track.artist_names }} · {{ track.album_title }} · {{ track.duration_display }}</span>
+        <span class="track-meta">Genres: {{ track.genres_display }} · BPM: {{ track.bpm_display }} · Key: {{ track.key_display }} · Energy: {{ track.energy_display }} · Loudness: {{ track.lufs_display }}</span>
+        <span class="track-score">Flow score {{ track.score_display }}</span>
+      </li>
+      {% endfor %}
+    </ol>
+    {% endif %}
+    <details class="mix-inputs">
+      <summary>Selection inputs and weights</summary>
+      <pre>{{ candidate.selection_inputs_json }}</pre>
+      <pre>{{ candidate.weights_json }}</pre>
+    </details>
+  </section>
+  {% endfor %}
+</div>
+<section class="recent-plays">
+  <h3>Recent Plays</h3>
+  <p><a href="/recent" hx-get="/recent" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">View all Recent Plays</a></p>
+{% include "recent_list.html" %}
+</section>
+{% endblock %}

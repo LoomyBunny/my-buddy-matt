@@ -1,0 +1,39 @@
+{% extends "base.html" %}
+{% block content %}
+<nav class="breadcrumbs" aria-label="Breadcrumb">
+  <a href="/" hx-get="/" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">Library</a>
+  <span aria-hidden="true">/</span>
+  <a href="/mixes" hx-get="/mixes" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">Daily Mixes</a>
+  <span aria-hidden="true">/</span>
+  <span>Saved Mix #{{ mix.id }}</span>
+</nav>
+<section class="mix-detail">
+  <h2>Saved Mix #{{ mix.id }} · {{ mix.kind_label }}</h2>
+  <p class="mix-theme">Theme: <strong>{{ mix.theme }}</strong></p>
+  <p>Created {{ mix.created_at }}. This is an immutable snapshot of the candidate that was playing when the Mix was first used.</p>
+  <ol class="mix-track-list">
+    {% for track in mix.tracks %}
+    <li>
+      <button type="button" class="track-play" data-play-track
+        data-track-id="{{ track.id }}"
+        data-track-url="{{ track.track_url }}"
+        data-track-title="{{ track.title }}"
+        data-track-artists="{{ track.artist_names }}"
+        data-track-album="{{ track.album_title }}"
+        data-track-duration-ms="{{ track.duration_ms }}"
+        data-mix-id="{{ mix.id }}">Play</button>
+      <a href="/tracks/{{ track.id }}" hx-get="/tracks/{{ track.id }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">{{ track.title }}</a>
+      <span class="track-meta">{{ track.artist_names }} · {{ track.album_title }} · {{ track.duration_display }}</span>
+      <span class="track-meta">Genres: {{ track.genres_display }} · BPM: {{ track.bpm_display }} · Key: {{ track.key_display }} · Energy: {{ track.energy_display }} · Loudness: {{ track.lufs_display }}</span>
+      <span class="track-score">Saved score {{ track.score_display }}</span>
+    </li>
+    {% endfor %}
+  </ol>
+  <details class="mix-inputs" open>
+    <summary>Immutable selection inputs and weights</summary>
+    <p>Generation key: <code>{{ mix.generation_key }}</code></p>
+    <pre>{{ mix.selection_inputs_json }}</pre>
+    <pre>{{ mix.weights_json }}</pre>
+  </details>
+</section>
+{% endblock %}

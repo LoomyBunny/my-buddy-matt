@@ -1,0 +1,13 @@
+{% extends "base.html" %}
+{% block content %}
+<nav class="breadcrumbs" aria-label="Breadcrumb">
+  <a href="/" hx-get="/" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">Library</a>
+  <span aria-hidden="true">/</span>
+  <span>Recent Plays</span>
+</nav>
+<section class="recent-plays">
+  <h2>Recent Plays</h2>
+  <p>Local Play Events, including the saved Mix associated with playback when one was used.</p>
+  {% include "recent_list.html" %}
+</section>
+{% endblock %}

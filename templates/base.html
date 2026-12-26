@@ -11,6 +11,10 @@
   <body>
     <header class="app-header">
       <a class="brand" href="/" hx-get="/" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">my-buddy-matt</a>
+      <nav class="main-nav" aria-label="Main navigation">
+        <a href="/mixes" hx-get="/mixes" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">Daily Mixes</a>
+        <a href="/recent" hx-get="/recent" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">Recent Plays</a>
+      </nav>
       <span class="host-user">Host: {{ host_name }}</span>
     </header>
 {% endif %}
@@ -21,19 +25,19 @@
     <footer id="player" class="player" aria-label="Player" data-playback-state="idle">
       <audio id="player-audio" preload="metadata"></audio>
       <div class="player-controls">
-        <button id="player-toggle" type="button" disabled>Play</button>
-        <div class="player-track-info">
+        <button id="player-toggle" type="button" aria-label="Play" disabled>Play</button>
+        <div class="player-track-info" role="group" aria-label="Current Track">
           <span id="player-track">No Track selected</span>
-          <span id="player-artists" class="player-artists"></span>
-          <span id="player-album" class="player-album"></span>
-          <span id="player-time" class="player-time">0:00 / --:--</span>
+          <span id="player-artists" class="player-artists" hidden></span>
+          <span id="player-album" class="player-album" hidden></span>
+          <span id="player-time" class="player-time" role="timer" aria-live="off" aria-label="Playback time: 0:00 / --:--">0:00 / --:--</span>
         </div>
       </div>
       <div class="player-progress">
         <label for="player-seek">Seek</label>
-        <input id="player-seek" type="range" min="0" max="100" value="0" step="0.1" disabled>
+        <input id="player-seek" type="range" min="0" max="100" value="0" step="0.1" aria-label="Seek" aria-valuetext="No Track selected" disabled>
       </div>
-      <p id="player-status" class="player-status" role="status" aria-live="polite">Idle — no Track selected</p>
+      <p id="player-status" class="player-status" role="status" aria-live="polite" aria-atomic="true">Idle — no Track selected</p>
       <p id="player-error" class="player-error" role="alert" hidden></p>
     </footer>
   </body>

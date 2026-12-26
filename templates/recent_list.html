@@ -1,0 +1,20 @@
+{% if recent.is_empty() %}
+<p class="empty-note">No Recent Plays yet. Play a Track or a Mix candidate to begin local listening history.</p>
+{% else %}
+<ol class="recent-list">
+  {% for play in recent %}
+  <li data-play-id="{{ play.id }}" data-mix-id="{% match play.mix_id %}{% when Some with (id) %}{{ id }}{% when None %}{% endmatch %}">
+    <span class="recent-event">{{ play.event_type }}</span>
+    {% if play.has_track %}
+    <a href="{{ play.track_url }}" hx-get="{{ play.track_url }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">{{ play.track_title }}</a>
+    {% else %}
+    <span>{{ play.track_title }} (legacy Track)</span>
+    {% endif %}
+    {% if play.has_mix %}
+    · <a href="{{ play.mix_url }}" hx-get="{{ play.mix_url }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">{{ play.mix_label }}</a>
+    {% endif %}
+    <time datetime="{{ play.recorded_at }}">{{ play.recorded_at }}</time>
+  </li>
+  {% endfor %}
+</ol>
+{% endif %}

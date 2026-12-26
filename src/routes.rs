@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use askama::Template;
 use axum::body::Body;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
@@ -16,7 +16,9 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
 
 use crate::db::HOST_ROLE;
+use crate::enrichment;
 use crate::library::{ScanCoordinator, ScanOptions};
+use crate::mixes::{self, MixCache, MixWeights};
 
 const HTMX_JS: &[u8] = include_bytes!("../static/htmx.min.js");
 const APP_JS: &[u8] = include_bytes!("../static/app.js");
@@ -27,6 +29,8 @@ pub struct AppState {
     pub music_dir: PathBuf,
     pub scan_options: ScanOptions,
     pub scan_coordinator: Arc<ScanCoordinator>,
+    pub mix_cache: Arc<MixCache>,
+    pub mix_weights: MixWeights,
 }
 
 pub fn router(state: Arc<AppState>) -> Router {
@@ -42,6 +46,11 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/tracks/:id/audio", get(track_audio))
         .route("/api/status", get(status))
         .route("/api/play-events", get(play_events).post(record_play_event))
+        .route("/api/enrichment/import", post(import_enrichment))
+        .route("/mixes", get(mixes_page))
+        .route("/mixes/refresh", post(refresh_mixes))
+        .route("/mixes/:id", get(mix_detail_page))
+        .route("/recent", get(recent_page))
         .route("/healthz", get(healthz))
         .route("/static/htmx.min.js", get(htmx_js))
         .route("/static/app.js", get(app_js))
@@ -68,6 +77,8 @@ struct ScanStatus {
     skipped: i64,
     removed: i64,
     failure_message: Option<String>,
+    track_count: i64,
+    media_file_count: i64,
 }
 
 impl ScanStatus {
@@ -77,10 +88,6 @@ impl ScanStatus {
 
     fn is_failed(&self) -> bool {
         self.state == "failed"
-    }
-
-    fn indexed(&self) -> i64 {
-        self.added + self.updated + self.unchanged
     }
 }
 
@@ -167,6 +174,7 @@ struct AlbumTrackRow {
     disc_number: Option<i64>,
     track_number: Option<i64>,
     duration_ms: i64,
+    media_file_count: i64,
 }
 
 struct AlbumTrackView {
@@ -175,6 +183,7 @@ struct AlbumTrackView {
     disc_number: Option<i64>,
     track_number: Option<i64>,
     duration_ms: i64,
+    media_file_count: i64,
     duration_display: String,
     artist_names: String,
 }
@@ -192,7 +201,7 @@ struct AlbumTracksTemplate<'a> {
 struct TrackDetailRow {
     id: i64,
     title: String,
-    path: String,
+    preferred_media_file_id: Option<i64>,
     album_id: i64,
     album_title: String,
     album_artist_id: i64,
@@ -204,6 +213,21 @@ struct TrackDetailRow {
     duration_ms: i64,
 }
 
+#[derive(sqlx::FromRow)]
+struct MediaFileRow {
+    id: i64,
+    path: String,
+    file_size: i64,
+    identity_diagnostic: Option<String>,
+}
+
+struct MediaFileView {
+    path: String,
+    file_size: i64,
+    preferred: bool,
+    identity_diagnostic: Option<String>,
+}
+
 #[derive(Template)]
 #[template(path = "track.html")]
 struct TrackTemplate<'a> {
@@ -213,6 +237,8 @@ struct TrackTemplate<'a> {
     duration_display: String,
     artists: Vec<ArtistBasic>,
     artist_names: String,
+    media_files: Vec<MediaFileView>,
+    available: bool,
 }
 
 async fn library_page(
@@ -316,21 +342,30 @@ async fn load_library_data(pool: &SqlitePool) -> Result<LibraryData, Response> {
                 COALESCE(album_counts.album_count, 0) AS album_count \
          FROM artists ar \
          LEFT JOIN ( \
-           SELECT artist_id, COUNT(*) AS track_count \
-           FROM track_artists \
-           GROUP BY artist_id \
+           SELECT ta.artist_id, COUNT(*) AS track_count \
+           FROM track_artists ta \
+           JOIN tracks t ON t.id = ta.track_id \
+           WHERE t.preferred_media_file_id IS NOT NULL \
+           GROUP BY ta.artist_id \
          ) track_counts ON track_counts.artist_id = ar.id \
          LEFT JOIN ( \
            SELECT artist_id, COUNT(*) AS album_count \
            FROM ( \
-             SELECT album_artist_id AS artist_id, id AS album_id FROM albums \
+             SELECT a.album_artist_id AS artist_id, a.id AS album_id FROM albums a \
+             WHERE EXISTS ( \
+               SELECT 1 FROM tracks t \
+               WHERE t.album_id = a.id AND t.preferred_media_file_id IS NOT NULL \
+             ) \
              UNION \
              SELECT ta.artist_id, t.album_id AS album_id \
              FROM tracks t \
              JOIN track_artists ta ON ta.track_id = t.id \
+             WHERE t.preferred_media_file_id IS NOT NULL \
            ) \
            GROUP BY artist_id \
          ) album_counts ON album_counts.artist_id = ar.id \
+         WHERE COALESCE(track_counts.track_count, 0) > 0 \
+            OR COALESCE(album_counts.album_count, 0) > 0 \
          ORDER BY lower(ar.name), ar.name, ar.id",
     )
     .fetch_all(pool)
@@ -339,7 +374,9 @@ async fn load_library_data(pool: &SqlitePool) -> Result<LibraryData, Response> {
 
     let scan = sqlx::query_as::<_, ScanStatus>(
         "SELECT state, finished_at, discovered, added, updated, unchanged, skipped, \
-                removed, failure_message \
+                removed, failure_message, \
+                (SELECT COUNT(*) FROM tracks t WHERE t.preferred_media_file_id IS NOT NULL) AS track_count, \
+                (SELECT COUNT(*) FROM media_files) AS media_file_count \
          FROM scan_status WHERE id = 1",
     )
     .fetch_optional(pool)
@@ -373,24 +410,40 @@ async fn artist_page(
     headers: HeaderMap,
 ) -> Result<Html<String>, Response> {
     let host = load_host(&state.pool).await?;
-    let artist = sqlx::query_as::<_, ArtistBasic>("SELECT id, name FROM artists WHERE id = ?")
-        .bind(id)
-        .fetch_optional(&state.pool)
-        .await
-        .map_err(|error| internal_error(error, "failed to load Artist"))?
-        .ok_or_else(not_found)?;
+    let artist = sqlx::query_as::<_, ArtistBasic>(
+        "SELECT ar.id, ar.name FROM artists ar \
+         WHERE ar.id = ? AND ( \
+           EXISTS ( \
+             SELECT 1 FROM albums a JOIN tracks t ON t.album_id = a.id \
+             WHERE a.album_artist_id = ar.id AND t.preferred_media_file_id IS NOT NULL \
+           ) OR EXISTS ( \
+             SELECT 1 FROM track_artists ta JOIN tracks t ON t.id = ta.track_id \
+             WHERE ta.artist_id = ar.id AND t.preferred_media_file_id IS NOT NULL \
+           ) \
+         )",
+    )
+    .bind(id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|error| internal_error(error, "failed to load Artist"))?
+    .ok_or_else(not_found)?;
 
     let albums = sqlx::query_as::<_, AlbumSummary>(
         "SELECT a.id, a.title, ar.name AS album_artist_name, \
-           (SELECT COUNT(*) FROM tracks t WHERE t.album_id = a.id) AS track_count \
+           (SELECT COUNT(*) FROM tracks t \
+            WHERE t.album_id = a.id AND t.preferred_media_file_id IS NOT NULL) AS track_count \
          FROM albums a \
          JOIN artists ar ON ar.id = a.album_artist_id \
-         WHERE a.album_artist_id = ? \
+         WHERE (a.album_artist_id = ? \
             OR a.id IN ( \
               SELECT t.album_id FROM tracks t \
               JOIN track_artists ta ON ta.track_id = t.id \
-              WHERE ta.artist_id = ? \
-            ) \
+              WHERE ta.artist_id = ? AND t.preferred_media_file_id IS NOT NULL \
+            )) \
+           AND EXISTS ( \
+             SELECT 1 FROM tracks t \
+             WHERE t.album_id = a.id AND t.preferred_media_file_id IS NOT NULL \
+           ) \
          ORDER BY lower(a.title), a.title, a.id",
     )
     .bind(id)
@@ -416,7 +469,11 @@ async fn album_page(
     let host = load_host(&state.pool).await?;
     let album = sqlx::query_as::<_, AlbumHeader>(
         "SELECT a.title, ar.id AS album_artist_id, ar.name AS album_artist_name \
-         FROM albums a JOIN artists ar ON ar.id = a.album_artist_id WHERE a.id = ?",
+         FROM albums a JOIN artists ar ON ar.id = a.album_artist_id \
+         WHERE a.id = ? AND EXISTS ( \
+           SELECT 1 FROM tracks t \
+           WHERE t.album_id = a.id AND t.preferred_media_file_id IS NOT NULL \
+         )",
     )
     .bind(id)
     .fetch_optional(&state.pool)
@@ -425,10 +482,12 @@ async fn album_page(
     .ok_or_else(not_found)?;
 
     let track_rows = sqlx::query_as::<_, AlbumTrackRow>(
-        "SELECT id, title, disc_number, track_number, duration_ms \
-         FROM tracks WHERE album_id = ? \
-         ORDER BY COALESCE(disc_number, 1), track_number IS NULL, track_number, \
-                  lower(title), path, id",
+        "SELECT t.id, t.title, t.disc_number, t.track_number, t.duration_ms, \
+                (SELECT COUNT(*) FROM media_files mf WHERE mf.track_id = t.id) AS media_file_count \
+         FROM tracks t \
+         WHERE t.album_id = ? AND t.preferred_media_file_id IS NOT NULL \
+         ORDER BY COALESCE(t.disc_number, 1), t.track_number IS NULL, t.track_number, \
+                  lower(t.title), t.title, t.id",
     )
     .bind(id)
     .fetch_all(&state.pool)
@@ -440,7 +499,7 @@ async fn album_page(
          FROM track_artists ta \
          JOIN tracks t ON t.id = ta.track_id \
          JOIN artists ar ON ar.id = ta.artist_id \
-         WHERE t.album_id = ? \
+         WHERE t.album_id = ? AND t.preferred_media_file_id IS NOT NULL \
          ORDER BY ta.track_id, ta.position, ar.name",
     )
     .bind(id)
@@ -461,6 +520,7 @@ async fn album_page(
             disc_number: row.disc_number,
             track_number: row.track_number,
             duration_ms: row.duration_ms,
+            media_file_count: row.media_file_count,
             duration_display: format_duration(row.duration_ms),
             artist_names: artists_by_track
                 .get(&row.id)
@@ -485,7 +545,7 @@ async fn track_page(
 ) -> Result<Html<String>, Response> {
     let host = load_host(&state.pool).await?;
     let track = sqlx::query_as::<_, TrackDetailRow>(
-        "SELECT t.id, t.title, t.path, t.album_id, a.title AS album_title, \
+        "SELECT t.id, t.title, t.preferred_media_file_id, t.album_id, a.title AS album_title, \
                 ar.id AS album_artist_id, ar.name AS album_artist_name, \
                 t.disc_number, t.track_number, t.year, t.genre, t.duration_ms \
          FROM tracks t \
@@ -499,6 +559,10 @@ async fn track_page(
     .map_err(|error| internal_error(error, "failed to load Track"))?
     .ok_or_else(not_found)?;
 
+    if track.preferred_media_file_id.is_none() {
+        return Err(not_found());
+    }
+
     let artists = sqlx::query_as::<_, ArtistBasic>(
         "SELECT ar.id, ar.name FROM track_artists ta \
          JOIN artists ar ON ar.id = ta.artist_id \
@@ -509,6 +573,26 @@ async fn track_page(
     .await
     .map_err(|error| internal_error(error, "failed to load Track artist credits"))?;
 
+    let media_file_rows = sqlx::query_as::<_, MediaFileRow>(
+        "SELECT id, path, file_size, identity_diagnostic FROM media_files \
+         WHERE track_id = ? ORDER BY path, id",
+    )
+    .bind(id)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|error| internal_error(error, "failed to load Track Media Files"))?;
+
+    let available = track.preferred_media_file_id.is_some();
+    let preferred_media_file_id = track.preferred_media_file_id;
+    let media_files = media_file_rows
+        .into_iter()
+        .map(|row| MediaFileView {
+            path: row.path,
+            file_size: row.file_size,
+            preferred: Some(row.id) == preferred_media_file_id,
+            identity_diagnostic: row.identity_diagnostic,
+        })
+        .collect();
     let duration_display = format_duration(track.duration_ms);
     let artist_names = artists
         .iter()
@@ -522,6 +606,8 @@ async fn track_page(
         duration_display,
         artists,
         artist_names,
+        media_files,
+        available,
     };
     render_template(&template)
 }
@@ -531,12 +617,16 @@ async fn track_audio(
     Path(id): Path<i64>,
     headers: HeaderMap,
 ) -> Result<Response, Response> {
-    let relative_path = sqlx::query_scalar::<_, String>("SELECT path FROM tracks WHERE id = ?")
-        .bind(id)
-        .fetch_optional(&state.pool)
-        .await
-        .map_err(|error| internal_error(error, "failed to load Track path"))?
-        .ok_or_else(not_found)?;
+    let relative_path = sqlx::query_scalar::<_, String>(
+        "SELECT mf.path FROM tracks t \
+         JOIN media_files mf ON mf.id = t.preferred_media_file_id AND mf.track_id = t.id \
+         WHERE t.id = ?",
+    )
+    .bind(id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|error| internal_error(error, "failed to load preferred Media File"))?
+    .ok_or_else(not_found)?;
 
     let relative = FilePath::new(&relative_path);
     if relative.is_absolute()
@@ -590,11 +680,11 @@ async fn track_audio(
         Some(value) => match parse_byte_range(value, total_len) {
             Some((start, end)) => (StatusCode::PARTIAL_CONTENT, start, end),
             None => {
-                return Ok(Response::builder()
+                return Response::builder()
                     .status(StatusCode::RANGE_NOT_SATISFIABLE)
                     .header(header::CONTENT_RANGE, format!("bytes */{total_len}"))
                     .body(Body::empty())
-                    .map_err(|error| internal_error(error, "failed to build range response"))?);
+                    .map_err(|error| internal_error(error, "failed to build range response"));
             }
         },
     };
@@ -709,6 +799,8 @@ struct PlayEventRequest {
     event_type: String,
     position_ms: i64,
     duration_ms: i64,
+    mix_generation_key: Option<String>,
+    mix_id: Option<i64>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -723,7 +815,8 @@ struct PlayEventTrackIdentity {
 struct PlayEventRow {
     id: i64,
     user_id: i64,
-    track_id: i64,
+    track_id: Option<i64>,
+    legacy_track_id: Option<i64>,
     track_title: String,
     track_path: String,
     event_type: String,
@@ -731,6 +824,7 @@ struct PlayEventRow {
     position_ms: i64,
     duration_ms: i64,
     full_listen: i64,
+    mix_id: Option<i64>,
     display_name: String,
     role: String,
 }
@@ -744,7 +838,7 @@ struct PlayEventUserSummary {
 
 #[derive(Serialize)]
 struct PlayEventTrackSummary {
-    id: i64,
+    id: Option<i64>,
     title: String,
     path: String,
 }
@@ -754,13 +848,15 @@ struct PlayEventResponse {
     id: i64,
     event_type: String,
     user_id: i64,
-    track_id: i64,
+    track_id: Option<i64>,
+    legacy_track_id: Option<i64>,
     user: PlayEventUserSummary,
     track: PlayEventTrackSummary,
     timestamp: String,
     position_ms: i64,
     duration_ms: i64,
     full_listen: bool,
+    mix_id: Option<i64>,
 }
 
 impl From<PlayEventRow> for PlayEventResponse {
@@ -770,6 +866,7 @@ impl From<PlayEventRow> for PlayEventResponse {
             event_type: row.event_type,
             user_id: row.user_id,
             track_id: row.track_id,
+            legacy_track_id: row.legacy_track_id,
             user: PlayEventUserSummary {
                 id: row.user_id,
                 display_name: row.display_name,
@@ -784,6 +881,7 @@ impl From<PlayEventRow> for PlayEventResponse {
             position_ms: row.position_ms,
             duration_ms: row.duration_ms,
             full_listen: row.full_listen == 1,
+            mix_id: row.mix_id,
         }
     }
 }
@@ -792,9 +890,11 @@ async fn play_events(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<Vec<PlayEventResponse>>, Response> {
     let rows = sqlx::query_as::<_, PlayEventRow>(
-        "SELECT pe.id, pe.user_id, pe.track_id, pe.track_title, pe.track_path, \
+        "SELECT pe.id, pe.user_id, \
+       CASE WHEN pe.is_legacy = 1 THEN NULL ELSE pe.track_id END AS track_id, \
+       pe.legacy_track_id, pe.track_title, pe.track_path, \
                 pe.event_type, pe.recorded_at, pe.position_ms, pe.duration_ms, \
-                pe.full_listen, u.display_name, u.role \
+                pe.full_listen, pe.mix_id, u.display_name, u.role \
          FROM play_events pe JOIN users u ON u.id = pe.user_id \
          ORDER BY pe.id",
     )
@@ -825,7 +925,10 @@ async fn record_play_event(
 
     let host = load_host(&state.pool).await?;
     let track = sqlx::query_as::<_, PlayEventTrackIdentity>(
-        "SELECT id, title, path, duration_ms FROM tracks WHERE id = ?",
+        "SELECT t.id, t.title, mf.path, t.duration_ms \
+         FROM tracks t \
+         JOIN media_files mf ON mf.id = t.preferred_media_file_id AND mf.track_id = t.id \
+         WHERE t.id = ?",
     )
     .bind(request.track_id)
     .fetch_optional(&state.pool)
@@ -845,10 +948,21 @@ async fn record_play_event(
         .begin()
         .await
         .map_err(|error| internal_error(error, "failed to start Play Event transaction"))?;
+    let mix_id = mixes::resolve_mix_for_event(
+        &state.mix_cache,
+        &mut tx,
+        host.id,
+        track.id,
+        request.mix_generation_key.as_deref(),
+        request.mix_id,
+        &request.event_type,
+    )
+    .await
+    .map_err(mix_error_response)?;
     let event_id = sqlx::query(
         "INSERT INTO play_events \
-         (user_id, track_id, track_title, track_path, event_type, position_ms, duration_ms, full_listen) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, 0)",
+         (user_id, track_id, legacy_track_id, track_title, track_path, event_type, position_ms, duration_ms, full_listen, mix_id) \
+         VALUES (?, ?, NULL, ?, ?, ?, ?, ?, 0, ?)",
     )
     .bind(host.id)
     .bind(track.id)
@@ -857,6 +971,7 @@ async fn record_play_event(
     .bind(&request.event_type)
     .bind(request.position_ms)
     .bind(duration_ms)
+    .bind(mix_id)
     .execute(&mut *tx)
     .await
     .map_err(|error| internal_error(error, "failed to record Play Event"))?
@@ -868,6 +983,7 @@ async fn record_play_event(
              WHERE id = ? AND NOT EXISTS ( \
                  SELECT 1 FROM play_events AS other \
                  WHERE other.user_id = ? AND other.track_id = ? AND other.full_listen = 1 \
+                 AND other.is_legacy = 0 \
              )",
         )
         .bind(event_id)
@@ -879,9 +995,11 @@ async fn record_play_event(
     }
 
     let row = sqlx::query_as::<_, PlayEventRow>(
-        "SELECT pe.id, pe.user_id, pe.track_id, pe.track_title, pe.track_path, \
+        "SELECT pe.id, pe.user_id, \
+       CASE WHEN pe.is_legacy = 1 THEN NULL ELSE pe.track_id END AS track_id, \
+       pe.legacy_track_id, pe.track_title, pe.track_path, \
                 pe.event_type, pe.recorded_at, pe.position_ms, pe.duration_ms, \
-                pe.full_listen, u.display_name, u.role \
+                pe.full_listen, pe.mix_id, u.display_name, u.role \
          FROM play_events pe JOIN users u ON u.id = pe.user_id \
          WHERE pe.id = ?",
     )
@@ -892,8 +1010,165 @@ async fn record_play_event(
     tx.commit()
         .await
         .map_err(|error| internal_error(error, "failed to commit Play Event"))?;
+    if let (Some(generation_key), Some(mix_id)) = (request.mix_generation_key.as_deref(), mix_id) {
+        state.mix_cache.mark_saved(generation_key, mix_id);
+    }
 
     Ok((StatusCode::CREATED, Json(row.into())))
+}
+
+#[derive(Debug, Deserialize)]
+struct MixPageQuery {
+    genre: Option<String>,
+}
+
+#[derive(Template)]
+#[template(path = "mixes.html")]
+struct MixesTemplate<'a> {
+    host_name: &'a str,
+    htmx: bool,
+    candidates: Vec<mixes::MixCandidate>,
+    recent: Vec<mixes::RecentPlay>,
+    genre_enabled: bool,
+}
+
+#[derive(Template)]
+#[template(path = "mix_detail.html")]
+struct MixDetailTemplate<'a> {
+    host_name: &'a str,
+    htmx: bool,
+    mix: mixes::SavedMix,
+}
+
+#[derive(Template)]
+#[template(path = "recent.html")]
+struct RecentTemplate<'a> {
+    host_name: &'a str,
+    htmx: bool,
+    recent: Vec<mixes::RecentPlay>,
+}
+
+async fn mixes_page(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<MixPageQuery>,
+    headers: HeaderMap,
+) -> Result<Html<String>, Response> {
+    let host = load_host(&state.pool).await?;
+    let genre_enabled = query.genre.as_deref() != Some("off");
+    let mut weights = state.mix_weights.clone();
+    if !genre_enabled {
+        weights.genre = 0.0;
+    }
+    let candidates = mixes::daily_candidates(
+        &state.pool,
+        &state.mix_cache,
+        host.id,
+        &weights,
+        genre_enabled,
+        false,
+    )
+    .await
+    .map_err(mix_error_response)?;
+    let recent = mixes::recent_plays(&state.pool, host.id, 12)
+        .await
+        .map_err(mix_error_response)?;
+    let template = MixesTemplate {
+        host_name: &host.display_name,
+        htmx: is_htmx(&headers),
+        candidates,
+        recent,
+        genre_enabled,
+    };
+    render_template(&template)
+}
+
+async fn refresh_mixes(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<MixPageQuery>,
+) -> Result<Redirect, Response> {
+    let host = load_host(&state.pool).await?;
+    let genre_enabled = query.genre.as_deref() != Some("off");
+    let mut weights = state.mix_weights.clone();
+    if !genre_enabled {
+        weights.genre = 0.0;
+    }
+    mixes::daily_candidates(
+        &state.pool,
+        &state.mix_cache,
+        host.id,
+        &weights,
+        genre_enabled,
+        true,
+    )
+    .await
+    .map_err(mix_error_response)?;
+    Ok(Redirect::to(if genre_enabled {
+        "/mixes"
+    } else {
+        "/mixes?genre=off"
+    }))
+}
+
+async fn mix_detail_page(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+) -> Result<Html<String>, Response> {
+    let host = load_host(&state.pool).await?;
+    let mix = mixes::load_saved_mix(&state.pool, id, host.id)
+        .await
+        .map_err(mix_error_response)?
+        .ok_or_else(not_found)?;
+    let template = MixDetailTemplate {
+        host_name: &host.display_name,
+        htmx: is_htmx(&headers),
+        mix,
+    };
+    render_template(&template)
+}
+
+async fn recent_page(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Html<String>, Response> {
+    let host = load_host(&state.pool).await?;
+    let recent = mixes::recent_plays(&state.pool, host.id, 100)
+        .await
+        .map_err(mix_error_response)?;
+    let template = RecentTemplate {
+        host_name: &host.display_name,
+        htmx: is_htmx(&headers),
+        recent,
+    };
+    render_template(&template)
+}
+
+async fn import_enrichment(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<enrichment::ImportRequest>,
+) -> Result<(StatusCode, Json<enrichment::ImportSummary>), Response> {
+    let summary = enrichment::import_sidecar(&state.pool, &state.music_dir, request)
+        .await
+        .map_err(enrichment_error_response)?;
+    Ok((StatusCode::CREATED, Json(summary)))
+}
+
+fn mix_error_response(error: mixes::MixError) -> Response {
+    match error {
+        mixes::MixError::Invalid(message) => (StatusCode::BAD_REQUEST, message).into_response(),
+        mixes::MixError::Internal(error) => internal_error(error, "Mix request failed"),
+    }
+}
+
+fn enrichment_error_response(error: enrichment::ImportError) -> Response {
+    match error {
+        enrichment::ImportError::Invalid(message) => {
+            (StatusCode::BAD_REQUEST, message).into_response()
+        }
+        enrichment::ImportError::Internal(error) => {
+            internal_error(error, "Enrichment import failed")
+        }
+    }
 }
 
 #[derive(Serialize)]
