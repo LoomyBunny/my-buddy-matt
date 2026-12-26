@@ -13,6 +13,9 @@
           <div>
             <h2>{{ album.title }}</h2>
             <p class="entity-kicker">Album</p>
+            <p class="track-actions">
+              <button type="button" class="track-play context-play" data-play-album data-album-id="{{ album.id }}" aria-label="Play Album {{ album.title }}">Play Album</button>
+            </p>
           </div>
         </header>
         <p class="album-artist">

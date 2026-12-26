@@ -382,14 +382,16 @@
 
   restoreVolumePreference();
 
+  var skipToggle = document.getElementById("player-skip");
   var currentTrack = null;
+  var currentTrackPlayback = null;
+  var activeSession = null;
   var playbackState = "idle";
   var seeking = false;
   var playbackGeneration = 0;
-  var startedEmitted = false;
-  var completedEmitted = false;
-  var lastProgressPositionMs = 0;
-  var thresholdProgressSent = false;
+  var sessionGeneration = 0;
+  var ignoreNextPause = false;
+  var mixCandidateSaves = Object.create(null);
 
   function hasTrack() {
     return Boolean(currentTrack);
@@ -407,96 +409,243 @@
       : 0;
   }
 
-  function currentDurationMs() {
+  function reportedDurationMs() {
     var total = duration();
-    if (total !== null) {
-      return Math.max(0, Math.round(total * 1000));
+    if (total !== null && total > 0) {
+      return Math.round(total * 1000);
+    }
+    if (currentTrackPlayback && currentTrackPlayback.reportedDurationMs > 0) {
+      return currentTrackPlayback.reportedDurationMs;
     }
     return currentTrack && Number.isFinite(currentTrack.durationMs)
       ? currentTrack.durationMs
       : 0;
   }
 
-  function trackIdFromUrl(url) {
-    var match = /\/tracks\/(\d+)\/audio/.exec(url);
-    return match ? Number(match[1]) : null;
+  function currentDurationMs() {
+    return reportedDurationMs();
   }
 
-  function emitPlayEvent(eventType, track, positionMs, durationMs) {
-    if (!track || !Number.isFinite(track.id) || track.id <= 0) {
-      return;
+  function qualifyingDurationMs() {
+    // The API validates against the positive Library duration first, falling
+    // back to the player-reported media duration when the Library has none.
+    return currentTrack && currentTrack.durationMs > 0
+      ? currentTrack.durationMs
+      : reportedDurationMs();
+  }
+
+  function createPlaybackId(prefix) {
+    if (window.crypto && typeof window.crypto.randomUUID === "function") {
+      return prefix + "-" + window.crypto.randomUUID();
     }
-    var total = Number.isFinite(durationMs) ? durationMs : track.durationMs;
-    var payload = {
-      track_id: track.id,
-      event_type: eventType,
-      position_ms: Math.max(0, Math.round(Number.isFinite(positionMs) ? positionMs : 0)),
-      duration_ms: Math.max(0, Math.round(Number.isFinite(total) ? total : 0)),
-    };
-    if (track.mixGenerationKey) {
-      payload.mix_generation_key = track.mixGenerationKey;
+    if (window.crypto && typeof window.crypto.getRandomValues === "function") {
+      var bytes = new Uint8Array(16);
+      window.crypto.getRandomValues(bytes);
+      return prefix + "-" + Array.prototype.map.call(bytes, function (byte) {
+        return String(byte).padStart(2, "0");
+      }).join("");
     }
-    if (Number.isFinite(track.mixId) && track.mixId > 0) {
-      payload.mix_id = track.mixId;
+    return prefix + "-" + Date.now().toString(36) + "-" +
+      Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2);
+  }
+
+  function setPlayerData(name, value) {
+    if (player) {
+      player.setAttribute("data-" + name, value);
     }
-    fetch("/api/play-events", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-      keepalive: true,
-    }).catch(function () {
-      // Playback must continue if event reporting is unavailable.
+  }
+
+  function syncSessionData() {
+    var sessionActive = Boolean(activeSession && activeSession.active);
+    var playbackActive = Boolean(sessionActive && currentTrackPlayback);
+    setPlayerData("session-id", sessionActive ? activeSession.id : "");
+    setPlayerData("track-playback-id", playbackActive ? currentTrackPlayback.id : "");
+    setPlayerData("selection-kind", sessionActive ? activeSession.selection.kind : "");
+    setPlayerData("selection-id", sessionActive ? String(activeSession.selection.id) : "");
+    setPlayerData("queue-state", activeSession ? activeSession.queueState : "idle");
+    setPlayerData("queue-track-ids", activeSession ? activeSession.queue.map(function (track) {
+      return track.id;
+    }).join(",") : "");
+    setPlayerData("queue-index", sessionActive && activeSession.queue.length > 0
+      ? String(activeSession.index)
+      : "");
+    setPlayerData("queue-exhausted", activeSession && activeSession.queueState === "exhausted"
+      ? "true"
+      : "false");
+    setPlayerData("listened-ms", currentTrackPlayback
+      ? String(currentTrackPlayback.listenedMs)
+      : "0");
+    setPlayerData("full-listen-state", currentTrackPlayback
+      ? currentTrackPlayback.fullListenState
+      : "none");
+  }
+
+  function isCurrentSession(session, generation) {
+    return activeSession === session && session.generation === generation;
+  }
+
+  function retryableStatus(status) {
+    return status === 408 || status === 429 || status >= 500;
+  }
+
+  // The request body is serialized once. Every retry therefore has identical
+  // IDs, evidence, and first-crossing timestamp, as required by the API.
+  function requestWithRetry(path, method, payload, onRetry) {
+    var body = JSON.stringify(payload);
+    var attempt = 0;
+    return new Promise(function (resolve, reject) {
+      function scheduleRetry() {
+        attempt += 1;
+        var delay = Math.min(10000, 250 * Math.pow(2, attempt - 1));
+        if (onRetry) {
+          onRetry(attempt);
+        }
+        window.setTimeout(send, delay);
+      }
+
+      function send() {
+        fetch(path, {
+          method: method,
+          headers: { "Content-Type": "application/json" },
+          body: body,
+          keepalive: true,
+        }).then(function (response) {
+          if (response.ok) {
+            response.json().then(resolve, reject);
+          } else if (retryableStatus(response.status)) {
+            scheduleRetry();
+          } else {
+            reject(new Error(method + " " + path + " returned HTTP " + response.status));
+          }
+        }, scheduleRetry);
+      }
+
+      send();
     });
   }
 
-  function resetPlaybackFlags() {
-    startedEmitted = false;
-    completedEmitted = false;
-    lastProgressPositionMs = 0;
-    thresholdProgressSent = false;
+  function markMixSaved(generationKey, mixId) {
+    document.querySelectorAll("[data-play-mix][data-mix-generation-key]").forEach(function (trigger) {
+      if (trigger.getAttribute("data-mix-generation-key") === generationKey) {
+        trigger.setAttribute("data-mix-id", String(mixId));
+      }
+    });
+    if (player && typeof CustomEvent === "function") {
+      player.dispatchEvent(new CustomEvent("player:mixsaved", {
+        bubbles: true,
+        detail: { generationKey: generationKey, mixId: mixId },
+      }));
+    }
   }
 
-  function markStarted() {
-    if (!currentTrack || startedEmitted || completedEmitted) {
+  function saveMixCandidate(generationKey, trackId) {
+    var cached = mixCandidateSaves[generationKey];
+    if (cached && cached.trackId === trackId) {
+      return cached.promise;
+    }
+    var payload = { generation_key: generationKey, track_id: trackId };
+    var promise = requestWithRetry("/api/mix-candidates/save", "POST", payload).then(function (result) {
+      markMixSaved(generationKey, result.mix_id);
+      return result;
+    });
+    mixCandidateSaves[generationKey] = { trackId: trackId, promise: promise };
+    promise.catch(function () {
+      if (mixCandidateSaves[generationKey] &&
+          mixCandidateSaves[generationKey].promise === promise) {
+        delete mixCandidateSaves[generationKey];
+      }
+    });
+    return promise;
+  }
+
+  function captureFullListen() {
+    var playback = currentTrackPlayback;
+    var session = activeSession;
+    if (!playback || !session || !session.active || playback.fullListenCaptured) {
       return;
     }
-    startedEmitted = true;
+    var reported = reportedDurationMs();
+    var qualifying = qualifyingDurationMs();
+    var threshold = Math.ceil(qualifying / 2);
+    if (reported <= 0 || qualifying <= 0 || playback.listenedMs < threshold) {
+      return;
+    }
+
+    playback.fullListenCaptured = true;
+    playback.fullListenState = "recording";
+    var payload = {
+      session: {
+        selection: {
+          kind: session.selection.kind,
+          id: session.selection.id,
+        },
+        starting_track_id: session.startingTrackId,
+        starting_track_playback_id: session.startingTrackPlaybackId,
+        started_at: session.startedAt,
+      },
+      track_id: currentTrack.id,
+      duration_ms: reported,
+      listened_ms: playback.listenedMs,
+      position_ms: Math.min(currentPositionMs(), reported),
+      crossed_at: new Date().toISOString(),
+    };
+    var path = "/api/playback-sessions/" + encodeURIComponent(session.id) +
+      "/track-playbacks/" + encodeURIComponent(playback.id) + "/full-listen";
+    syncSessionData();
+    requestWithRetry(path, "PUT", payload, function () {
+      playback.fullListenState = "retrying";
+      if (currentTrackPlayback === playback) {
+        syncSessionData();
+      }
+    }).then(function (result) {
+      playback.fullListenState = "recorded";
+      if (currentTrackPlayback === playback) {
+        syncSessionData();
+      }
+      if (player && typeof CustomEvent === "function") {
+        player.dispatchEvent(new CustomEvent("player:fulllisten", {
+          bubbles: true,
+          detail: {
+            sessionId: session.id,
+            trackPlaybackId: playback.id,
+            response: result,
+          },
+        }));
+      }
+    }, function () {
+      playback.fullListenState = "failed";
+      if (currentTrackPlayback === playback) {
+        syncSessionData();
+      }
+    });
+  }
+
+  function sampleAccumulator(finalSample) {
+    var playback = currentTrackPlayback;
+    if (!playback) {
+      return;
+    }
     var position = currentPositionMs();
-    lastProgressPositionMs = position;
-    emitPlayEvent("started", currentTrack, position, currentDurationMs());
-  }
-
-  function emitProgress(force) {
-    if (!currentTrack || !startedEmitted || completedEmitted) {
-      return;
+    var canSample = playback.accumulating && !seeking && !audio.seeking && !playback.buffering;
+    var delta = 0;
+    if (canSample && (finalSample || (!audio.paused && !audio.ended))) {
+      delta = position - playback.lastPositionMs;
+      if (delta > 0) {
+        // Only advancing media position counts. Wall-clock time and playback
+        // rate never contribute directly; repeated positive passages do count.
+        playback.listenedMs += delta;
+      } else {
+        delta = 0;
+      }
     }
-    var position = currentPositionMs();
-    var total = currentDurationMs();
-    if (total <= 0) {
-      return;
+    playback.lastPositionMs = position;
+    if (!finalSample && (audio.paused || audio.ended || seeking || audio.seeking)) {
+      playback.accumulating = false;
     }
-    var crossesThreshold = position * 2 >= total;
-    var shouldSend =
-      force ||
-      Math.abs(position - lastProgressPositionMs) >= 5000 ||
-      (crossesThreshold && !thresholdProgressSent);
-    if (!shouldSend) {
-      return;
+    if (delta > 0) {
+      syncSessionData();
+      captureFullListen();
     }
-    emitPlayEvent("progress", currentTrack, position, total);
-    lastProgressPositionMs = position;
-    if (crossesThreshold) {
-      thresholdProgressSent = true;
-    }
-  }
-
-  function completePlayback() {
-    if (!currentTrack || completedEmitted) {
-      return;
-    }
-    markStarted();
-    completedEmitted = true;
-    emitPlayEvent("completed", currentTrack, currentPositionMs(), currentDurationMs());
   }
 
   function formatTime(value) {
@@ -568,6 +717,11 @@
               : null,
             positionMs: currentPositionMs(),
             durationMs: currentDurationMs(),
+            sessionId: activeSession && activeSession.active ? activeSession.id : null,
+            trackPlaybackId: currentTrackPlayback ? currentTrackPlayback.id : null,
+            listenedMs: currentTrackPlayback ? currentTrackPlayback.listenedMs : 0,
+            queueIndex: activeSession ? activeSession.index : null,
+            queueLength: activeSession ? activeSession.queue.length : 0,
           },
         })
       );
@@ -576,6 +730,9 @@
 
   function showError(message) {
     seeking = false;
+    if (currentTrackPlayback) {
+      currentTrackPlayback.accumulating = false;
+    }
     if (errorLabel) {
       errorLabel.textContent = message;
       errorLabel.hidden = false;
@@ -644,7 +801,7 @@
     }
 
     seek.disabled =
-      !hasTrack() || playbackState === "error" || total === null || total <= 0;
+      !hasTrack() || !currentTrackPlayback || playbackState === "error" || total === null || total <= 0;
   }
 
   function syncControls() {
@@ -657,13 +814,23 @@
     } else if (selected && !audio.paused) {
       action = "Pause";
     }
-    toggle.disabled = !selected;
+    toggle.disabled = !selected || !currentTrackPlayback;
     toggle.textContent = action;
     toggle.setAttribute(
       "aria-label",
       action + (currentTrack ? " " + currentTrack.title : "")
     );
+    if (skipToggle) {
+      var canSkip = Boolean(activeSession && activeSession.active &&
+        activeSession.queueState === "ready" && currentTrackPlayback);
+      skipToggle.disabled = !canSkip;
+      skipToggle.setAttribute(
+        "aria-label",
+        currentTrack ? "Skip Track " + currentTrack.title : "Skip Track"
+      );
+    }
     syncTrackIdentity();
+    syncSessionData();
 
     if (!selected) {
       clearError();
@@ -707,7 +874,7 @@
   }
 
   function startPlayback() {
-    if (!currentTrack) {
+    if (!currentTrack || !currentTrackPlayback) {
       return;
     }
     playbackGeneration += 1;
@@ -736,95 +903,313 @@
     }
   }
 
-  function playTrack(selection) {
-    var previousTrack = currentTrack;
-    if (previousTrack && startedEmitted && !completedEmitted) {
-      if (audio.ended) {
-        completedEmitted = true;
-        emitPlayEvent(
-          "completed",
-          previousTrack,
-          currentPositionMs(),
-          currentDurationMs()
-        );
-      } else {
-        emitPlayEvent(
-          "skipped",
-          previousTrack,
-          currentPositionMs(),
-          currentDurationMs()
-        );
+  function trackFromTrigger(trigger) {
+    var id = Number(trigger.getAttribute("data-track-id"));
+    var total = Number(trigger.getAttribute("data-track-duration-ms"));
+    return {
+      id: id,
+      url: trigger.getAttribute("data-track-url"),
+      title: trigger.getAttribute("data-track-title") || "Track",
+      artists: trigger.getAttribute("data-track-artists") || "",
+      album: trigger.getAttribute("data-track-album") || "",
+      durationMs: Number.isFinite(total) && total >= 0 ? total : 0,
+      albumPlaceholder: trigger.getAttribute("data-album-placeholder") || "",
+      mixGenerationKey: trigger.getAttribute("data-mix-generation-key") || null,
+    };
+  }
+
+  function trackFromRecommendation(track) {
+    return {
+      id: Number(track.id),
+      url: track.audio_url,
+      title: track.title || "Track",
+      artists: track.artist_names || "",
+      album: track.album_title || "",
+      durationMs: Number(track.duration_ms) || 0,
+      albumPlaceholder: track.album_placeholder_svg || "",
+      mixGenerationKey: null,
+    };
+  }
+
+  function validTrack(track) {
+    return track && Number.isFinite(track.id) && track.id > 0 && Boolean(track.url);
+  }
+
+  function uniqueTracks(tracks) {
+    var seen = Object.create(null);
+    return tracks.filter(function (track) {
+      if (!validTrack(track) || seen[track.id]) {
+        return false;
       }
+      seen[track.id] = true;
+      return true;
+    });
+  }
+
+  function contextTracks(container) {
+    if (!container) {
+      return [];
+    }
+    return Array.prototype.map.call(
+      container.querySelectorAll("[data-play-track]"),
+      trackFromTrigger
+    ).filter(validTrack);
+  }
+
+  function finishSession(queueState) {
+    if (currentTrackPlayback) {
+      currentTrackPlayback.accumulating = false;
+    }
+    if (activeSession) {
+      activeSession.active = false;
+      activeSession.queue = [];
+      activeSession.queueState = queueState;
+    }
+    syncControls();
+  }
+
+  function loadQueueTrack(index, trackPlaybackId, options) {
+    var session = activeSession;
+    if (!session || !session.active || session.queueState !== "ready" ||
+        index < 0 || index >= session.queue.length) {
+      return;
+    }
+    session.index = index;
+    currentTrack = session.queue[index];
+    currentTrackPlayback = {
+      id: trackPlaybackId,
+      listenedMs: 0,
+      lastPositionMs: 0,
+      reportedDurationMs: 0,
+      accumulating: false,
+      buffering: true,
+      fullListenCaptured: false,
+      fullListenState: "none",
+    };
+    seeking = false;
+    clearError();
+    updateThumbnail(currentTrack.albumPlaceholder);
+    syncTrackIdentity();
+    setPlaybackState("loading");
+    syncControls();
+    updateProgress(0);
+
+    if (options.mixGenerationKey) {
+      // Candidate saving is independent of Session/Full Listen submission.
+      saveMixCandidate(options.mixGenerationKey, currentTrack.id).catch(function () {
+        // Playback continues; a later manual pick can retry the idempotent save.
+      });
     }
 
     playbackGeneration += 1;
-    var id = Number(selection.trackId);
-    if (!Number.isFinite(id) || id <= 0) {
-      id = trackIdFromUrl(selection.url);
-    }
-    var total = Number(selection.durationMs);
-    currentTrack = {
-      id: id,
-      url: selection.url,
-      title: selection.title || "Track",
-      artists: selection.artists || "",
-      album: selection.album || "",
-      durationMs: Number.isFinite(total) && total >= 0 ? total : 0,
-      mixGenerationKey: selection.mixGenerationKey || null,
-      mixId: Number(selection.mixId) > 0 ? Number(selection.mixId) : null,
-    };
-    updateThumbnail(selection.albumPlaceholder);
-    resetPlaybackFlags();
-    seeking = false;
-    clearError();
-    syncTrackIdentity();
-    setPlaybackState("loading");
-    audio.src = selection.url;
+    audio.src = currentTrack.url;
     audio.load();
-    syncControls();
-    updateProgress(0);
     startPlayback();
   }
 
-  document.addEventListener("click", function (event) {
-    var trigger = event.target.closest
-      ? event.target.closest("[data-play-track]")
-      : null;
-    if (!trigger) {
+  function advanceQueue() {
+    var session = activeSession;
+    if (!session || !session.active) {
       return;
     }
-    var url = trigger.getAttribute("data-track-url");
-    if (!url) {
+    if (currentTrackPlayback) {
+      sampleAccumulator(true);
+      currentTrackPlayback.accumulating = false;
+    }
+    var nextIndex = session.index + 1;
+    if (nextIndex < session.queue.length) {
+      if (!audio.paused) {
+        ignoreNextPause = true;
+        audio.pause();
+      }
+      loadQueueTrack(nextIndex, createPlaybackId("playback"), {});
       return;
     }
-    event.preventDefault();
-    playTrack({
-      url: url,
-      title: trigger.getAttribute("data-track-title"),
-      trackId: trigger.getAttribute("data-track-id"),
-      durationMs: trigger.getAttribute("data-track-duration-ms"),
-      artists: trigger.getAttribute("data-track-artists"),
-      album: trigger.getAttribute("data-track-album"),
-      albumPlaceholder: trigger.getAttribute("data-album-placeholder"),
-      mixGenerationKey: trigger.getAttribute("data-mix-generation-key"),
-      mixId: trigger.getAttribute("data-mix-id"),
+
+    finishSession("exhausted");
+    setPlaybackState("ended", "Playback Queue exhausted — Ended " +
+      (currentTrack ? currentTrack.title : "Track"));
+    syncControls();
+  }
+
+  function beginManualSession(selection, context, options) {
+    context = uniqueTracks(context);
+    if (context.length === 0) {
+      showError("The selected context has no playable Tracks.");
+      syncControls();
+      return;
+    }
+
+    if (currentTrackPlayback && !seeking) {
+      sampleAccumulator(true);
+      currentTrackPlayback.accumulating = false;
+    }
+    if (activeSession) {
+      activeSession.active = false;
+      activeSession.queue = [];
+    }
+    if (!audio.paused) {
+      ignoreNextPause = true;
+      audio.pause();
+    }
+
+    var generation = ++sessionGeneration;
+    var session = {
+      id: createPlaybackId("session"),
+      selection: { kind: selection.kind, id: Number(selection.id) },
+      startingTrackId: context[0].id,
+      startingTrackPlaybackId: createPlaybackId("playback"),
+      startedAt: new Date().toISOString(),
+      queue: [],
+      index: 0,
+      queueState: "building",
+      active: true,
+      generation: generation,
+    };
+    activeSession = session;
+    currentTrack = context[0];
+    currentTrackPlayback = null;
+    seeking = false;
+    playbackGeneration += 1;
+    audio.removeAttribute("src");
+    audio.load();
+    clearError();
+    updateThumbnail(currentTrack.albumPlaceholder);
+    syncTrackIdentity();
+    setPlaybackState("loading", "Building Playback Queue for " + currentTrack.title + "…");
+    syncControls();
+    updateProgress(0);
+
+    var preparation = Promise.resolve();
+    if (selection.kind === "mix" && options.mixGenerationKey && !(session.selection.id > 0)) {
+      preparation = saveMixCandidate(options.mixGenerationKey, context[0].id).then(function (result) {
+        if (isCurrentSession(session, generation)) {
+          session.selection = { kind: "mix", id: Number(result.mix_id) };
+          syncSessionData();
+        }
+      });
+    }
+
+    preparation.then(function () {
+      if (!isCurrentSession(session, generation)) {
+        return null;
+      }
+      var request = {
+        selection: session.selection,
+        current_track_id: session.startingTrackId,
+        exclude_track_ids: context.map(function (track) { return track.id; }),
+        limit: null,
+      };
+      return fetch("/api/recommendations/local", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(request),
+      }).then(function (response) {
+        return response.json().then(function (body) {
+          if (!response.ok) {
+            throw new Error("Local recommendations returned HTTP " + response.status);
+          }
+          return body;
+        });
+      });
+    }).then(function (response) {
+      if (!response || !isCurrentSession(session, generation)) {
+        return;
+      }
+      if (!Array.isArray(response.tracks)) {
+        throw new Error("Local recommendations returned no Track ordering");
+      }
+      var recommended = response.tracks.map(trackFromRecommendation);
+      session.queue = uniqueTracks(context.concat(recommended));
+      session.queueState = "ready";
+      syncSessionData();
+      loadQueueTrack(0, session.startingTrackPlaybackId, options);
+    }).catch(function (error) {
+      if (!isCurrentSession(session, generation)) {
+        return;
+      }
+      showError("Could not build the Playback Queue: " + error.message);
+      finishSession("error");
+      syncControls();
     });
+  }
+
+  document.addEventListener("click", function (event) {
+    var target = event.target;
+    var trackTrigger = target.closest ? target.closest("[data-play-track]") : null;
+    if (trackTrigger) {
+      var track = trackFromTrigger(trackTrigger);
+      if (!validTrack(track)) {
+        return;
+      }
+      event.preventDefault();
+      beginManualSession(
+        { kind: "track", id: track.id },
+        [track],
+        { mixGenerationKey: track.mixGenerationKey }
+      );
+      return;
+    }
+
+    var albumTrigger = target.closest ? target.closest("[data-play-album]") : null;
+    if (albumTrigger) {
+      var albumContext = contextTracks(albumTrigger.closest(".album"));
+      var albumId = Number(albumTrigger.getAttribute("data-album-id"));
+      if (albumContext.length > 0 && albumId > 0) {
+        event.preventDefault();
+        beginManualSession({ kind: "album", id: albumId }, albumContext, {});
+      }
+      return;
+    }
+
+    var mixTrigger = target.closest ? target.closest("[data-play-mix]") : null;
+    if (mixTrigger) {
+      var mixContainer = mixTrigger.closest(".mix-detail") || mixTrigger.closest(".mix-card");
+      var mixContext = contextTracks(mixContainer);
+      var mixId = Number(mixTrigger.getAttribute("data-mix-id"));
+      var generationKey = mixTrigger.getAttribute("data-mix-generation-key");
+      if (mixContext.length > 0 && (mixId > 0 || generationKey)) {
+        event.preventDefault();
+        beginManualSession(
+          { kind: "mix", id: mixId > 0 ? mixId : 0 },
+          mixContext,
+          { mixGenerationKey: generationKey }
+        );
+      }
+    }
   });
 
   toggle.addEventListener("click", function () {
-    if (!hasTrack()) {
+    if (!hasTrack() || !currentTrackPlayback) {
       return;
     }
     if (audio.paused) {
       if (audio.ended && currentTrack) {
-        resetPlaybackFlags();
-        audio.currentTime = 0;
+        // Exhaustion ended the old Session. Replay is a new manual Track pick,
+        // never a repeat within the destroyed Queue.
+        beginManualSession(
+          { kind: "track", id: currentTrack.id },
+          [currentTrack],
+          {}
+        );
+      } else {
+        startPlayback();
       }
-      startPlayback();
     } else {
       audio.pause();
     }
   });
+
+  if (skipToggle) {
+    skipToggle.addEventListener("click", function () {
+      if (!activeSession || !activeSession.active || !currentTrackPlayback) {
+        return;
+      }
+      // Track Skips are deliberately not submitted. Advancing retains the
+      // Session and its fixed Queue, just like a natural media end.
+      advanceQueue();
+    });
+  }
 
   if (seek) {
     seek.addEventListener("input", function () {
@@ -832,6 +1217,9 @@
         return;
       }
       seeking = true;
+      if (currentTrackPlayback) {
+        currentTrackPlayback.accumulating = false;
+      }
       var position = Number(seek.value);
       if (Number.isFinite(position)) {
         audio.currentTime = position;
@@ -839,49 +1227,78 @@
       }
     });
     seek.addEventListener("change", function () {
-      seeking = false;
+      if (!audio.seeking) {
+        seeking = false;
+      }
       updateProgress();
-      emitProgress(true);
     });
     seek.addEventListener("blur", function () {
-      seeking = false;
+      if (!audio.seeking) {
+        seeking = false;
+      }
       updateProgress();
     });
   }
 
   audio.addEventListener("loadstart", function () {
-    if (hasTrack() && !audio.error) {
+    if (currentTrackPlayback) {
+      currentTrackPlayback.accumulating = false;
+      currentTrackPlayback.buffering = true;
+      currentTrackPlayback.lastPositionMs = currentPositionMs();
       setPlaybackState("loading");
       syncControls();
     }
   });
   audio.addEventListener("play", function () {
-    markStarted();
+    if (currentTrackPlayback) {
+      currentTrackPlayback.buffering = audio.readyState < 3;
+      currentTrackPlayback.lastPositionMs = currentPositionMs();
+      currentTrackPlayback.accumulating = !currentTrackPlayback.buffering && !seeking && !audio.seeking;
+    }
     setPlaybackState(audio.readyState >= 3 ? "playing" : "loading");
     syncControls();
   });
   audio.addEventListener("playing", function () {
-    if (hasTrack()) {
+    if (currentTrackPlayback) {
+      if (currentTrackPlayback.accumulating && !currentTrackPlayback.buffering) {
+        sampleAccumulator(false);
+      }
+      currentTrackPlayback.buffering = false;
+      currentTrackPlayback.lastPositionMs = currentPositionMs();
+      currentTrackPlayback.accumulating = !seeking && !audio.seeking;
       setPlaybackState("playing");
       syncControls();
     }
   });
   audio.addEventListener("pause", function () {
+    if (ignoreNextPause) {
+      ignoreNextPause = false;
+      return;
+    }
+    if (currentTrackPlayback) {
+      sampleAccumulator(true);
+      currentTrackPlayback.accumulating = false;
+      currentTrackPlayback.lastPositionMs = currentPositionMs();
+    }
     if (hasTrack() && audio.paused && !audio.ended && playbackState !== "error") {
       setPlaybackState("paused");
     }
     syncControls();
   });
   audio.addEventListener("ended", function () {
-    if (!audio.ended) {
+    if (!audio.ended || !currentTrackPlayback) {
       return;
     }
-    completePlayback();
-    setPlaybackState("ended");
-    syncControls();
+    sampleAccumulator(true);
+    currentTrackPlayback.accumulating = false;
+    advanceQueue();
   });
   audio.addEventListener("waiting", function () {
-    if (hasTrack() && !audio.paused && !audio.ended && !audio.error) {
+    if (currentTrackPlayback && !audio.paused && !audio.ended && !audio.error) {
+      sampleAccumulator(true);
+      currentTrackPlayback.buffering = true;
+      currentTrackPlayback.accumulating = false;
+      currentTrackPlayback.lastPositionMs = currentPositionMs();
       setPlaybackState("loading");
       syncControls();
     }
@@ -890,39 +1307,71 @@
     if (!seeking) {
       updateProgress();
     }
-    emitProgress(false);
+    sampleAccumulator(false);
   });
   audio.addEventListener("loadedmetadata", function () {
     var total = duration();
-    if (currentTrack && total !== null && total > 0) {
-      currentTrack.durationMs = Math.round(total * 1000);
+    if (currentTrackPlayback && total !== null && total > 0) {
+      currentTrackPlayback.reportedDurationMs = Math.round(total * 1000);
+      captureFullListen();
     }
     syncControls();
   });
   audio.addEventListener("durationchange", function () {
     var total = duration();
-    if (currentTrack && total !== null && total > 0) {
-      currentTrack.durationMs = Math.round(total * 1000);
+    if (currentTrackPlayback && total !== null && total > 0) {
+      currentTrackPlayback.reportedDurationMs = Math.round(total * 1000);
+      captureFullListen();
     }
     syncControls();
   });
+  audio.addEventListener("ratechange", function () {
+    sampleAccumulator(false);
+  });
   audio.addEventListener("seeking", function () {
-    if (hasTrack()) {
-      seeking = true;
+    seeking = true;
+    if (currentTrackPlayback) {
+      // Do not sample across this boundary: currentTime may already contain
+      // the seek destination, which is not listening evidence.
+      currentTrackPlayback.accumulating = false;
+      currentTrackPlayback.lastPositionMs = currentPositionMs();
       updateProgress();
     }
   });
   audio.addEventListener("seeked", function () {
     seeking = false;
+    if (currentTrackPlayback) {
+      currentTrackPlayback.lastPositionMs = currentPositionMs();
+      currentTrackPlayback.buffering = audio.readyState < 3;
+      currentTrackPlayback.accumulating = !audio.paused && !audio.ended &&
+        !currentTrackPlayback.buffering;
+    }
     syncControls();
-    emitProgress(true);
   });
   audio.addEventListener("error", function () {
-    if (!hasTrack()) {
+    if (!currentTrackPlayback) {
       return;
     }
     showError(playbackErrorMessage());
     syncControls();
+  });
+
+  // Timers only sample the media position; they never add wall-clock listening
+  // time. This also catches threshold crossings between coarse timeupdate events.
+  window.setInterval(function () {
+    if (currentTrackPlayback && currentTrackPlayback.accumulating) {
+      sampleAccumulator(false);
+    }
+  }, 100);
+
+  window.addEventListener("beforeunload", function () {
+    if (currentTrackPlayback) {
+      currentTrackPlayback.accumulating = false;
+    }
+    if (activeSession) {
+      activeSession.active = false;
+      activeSession.queue = [];
+    }
   });
 
   syncControls();
