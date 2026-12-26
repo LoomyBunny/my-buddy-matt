@@ -1604,9 +1604,7 @@ impl MusicBrainzService {
         for (track_id, name) in artist_rows {
             artists.entry(track_id).or_default().push(name);
         }
-        let observations = self
-            .load_observations(album_id, include_incomplete)
-            .await?;
+        let observations = self.load_observations(album_id, include_incomplete).await?;
         let mut by_track: HashMap<i64, Vec<ObservationRow>> = HashMap::new();
         for observation in &observations {
             by_track
@@ -2593,50 +2591,103 @@ fn validate_exact_album(
             let fetched_recording =
                 fetched_recordings.get(&candidate.recording.id.to_ascii_lowercase());
             let recording_duration = fetched_recording.and_then(|recording| recording.length);
-            let (remote_duration, duration_source) = match (candidate.length, recording_duration) {
-                (Some(duration), _) => (Some(duration), "release_track"),
-                (None, Some(duration)) => (Some(duration), "recording_supporting"),
-                (None, None) => (None, "missing"),
-            };
-            match (track.duration_ms > 0, remote_duration) {
-                (true, Some(remote_duration)) if remote_duration > 0 => {
-                    if (track.duration_ms - remote_duration).abs() > DURATION_TOLERANCE_MS {
-                        issues.push(format!("duration mismatch beyond {DURATION_TOLERANCE_MS}ms: local {}, remote {}",
-                            track.duration_ms, remote_duration));
+            if track.duration_ms <= 0 {
+                issues.push("local duration evidence is missing or not positive".into());
+            }
+            match candidate.length {
+                None => issues.push("Release Track duration evidence is missing".into()),
+                Some(duration) if duration <= 0 => {
+                    issues.push("Release Track duration evidence is not positive".into());
+                }
+                _ => {}
+            }
+            match recording_duration {
+                None => issues.push("fetched Recording duration evidence is missing".into()),
+                Some(duration) if duration <= 0 => {
+                    issues.push("fetched Recording duration evidence is not positive".into());
+                }
+                _ => {}
+            }
+            if let (Some(release_track_duration), Some(recording_duration)) =
+                (candidate.length, recording_duration)
+                && release_track_duration > 0
+                && recording_duration > 0
+            {
+                if track.duration_ms > 0 {
+                    if (track.duration_ms - release_track_duration).abs() > DURATION_TOLERANCE_MS {
+                        issues.push(format!(
+                            "Release Track duration mismatch beyond {DURATION_TOLERANCE_MS}ms: local {}, Release Track {}",
+                            track.duration_ms, release_track_duration
+                        ));
+                    }
+                    if (track.duration_ms - recording_duration).abs() > DURATION_TOLERANCE_MS {
+                        issues.push(format!(
+                            "fetched Recording duration mismatch beyond {DURATION_TOLERANCE_MS}ms: local {}, Recording {}",
+                            track.duration_ms, recording_duration
+                        ));
                     }
                 }
-                (true, None) => {
-                    issues.push("duration evidence is missing locally or remotely".into())
+                if (release_track_duration - recording_duration).abs() > DURATION_TOLERANCE_MS {
+                    issues.push(format!(
+                        "Release Track and fetched Recording duration mismatch beyond {DURATION_TOLERANCE_MS}ms: {release_track_duration} versus {recording_duration}"
+                    ));
                 }
-                _ => issues.push("local duration evidence is missing".into()),
             }
-            let (credits, credit_source): (&Vec<ArtistCredit>, &str) =
-                if !candidate.artist_credit.is_empty() {
-                    (&candidate.artist_credit, "release_track")
-                } else if let Some(credits) = fetched_recording
-                    .map(|recording| &recording.artist_credit)
-                    .filter(|credits| !credits.is_empty())
-                {
-                    (credits, "recording_supporting")
-                } else {
-                    (&candidate.artist_credit, "missing")
-                };
-            if credit_source == "missing" {
-                issues
-                    .push("Release Track and fetched Recording credit evidence is missing".into());
+
+            let recording_credits =
+                fetched_recording.map(|recording| recording.artist_credit.as_slice());
+            if candidate.artist_credit.is_empty() {
+                issues.push("Release Track credit evidence is missing".into());
+            } else {
+                if !normalized_names_match(
+                    &track.artist_names,
+                    &credit_names(&candidate.artist_credit),
+                ) {
+                    issues.push(format!(
+                        "Release Track ordered Artist credits mismatch: local {:?}, Release Track {:?}",
+                        track.artist_names,
+                        credit_names(&candidate.artist_credit)
+                    ));
+                }
+                for declared in ordered_sequences(&track.observations, IdentifierKind::Artist) {
+                    if declared != credit_ids(&candidate.artist_credit) {
+                        issues.push(
+                            "ordered Artist MBIDs do not match exact Release Track credits".into(),
+                        );
+                    }
+                }
             }
-            if !normalized_names_match(&track.artist_names, &credit_names(credits)) {
-                issues.push(format!(
-                    "ordered Artist credits mismatch: local {:?}, remote {:?}",
-                    track.artist_names,
-                    credit_names(credits)
-                ));
-            }
-            for declared in ordered_sequences(&track.observations, IdentifierKind::Artist) {
-                if declared != credit_ids(credits) {
-                    issues.push(
-                        "ordered Artist MBIDs do not match exact Release Track credits".into(),
-                    );
+            match recording_credits {
+                None => issues.push("fetched Recording credit evidence is missing".into()),
+                Some([]) => {
+                    issues.push("fetched Recording credit evidence is missing".into());
+                }
+                Some(credits) => {
+                    if !normalized_names_match(&track.artist_names, &credit_names(credits)) {
+                        issues.push(format!(
+                            "fetched Recording ordered Artist credits mismatch: local {:?}, Recording {:?}",
+                            track.artist_names,
+                            credit_names(credits)
+                        ));
+                    }
+                    for declared in ordered_sequences(&track.observations, IdentifierKind::Artist) {
+                        if declared != credit_ids(credits) {
+                            issues.push(
+                                "ordered Artist MBIDs do not match fetched Recording credits"
+                                    .into(),
+                            );
+                        }
+                    }
+                    if !candidate.artist_credit.is_empty()
+                        && (credit_ids(&candidate.artist_credit) != credit_ids(credits)
+                            || credit_names(&candidate.artist_credit) != credit_names(credits)
+                            || credit_joinphrases(&candidate.artist_credit)
+                                != credit_joinphrases(credits))
+                    {
+                        issues.push(
+                            "Release Track and fetched Recording ordered Artist IDs, credited names, or joinphrases differ".into(),
+                        );
+                    }
                 }
             }
             for declared in observation_values(&track.observations, IdentifierKind::Isrc) {
@@ -2676,28 +2727,10 @@ fn validate_exact_album(
                     "disc": disc, "position": candidate.position,
                     "duration_ms": candidate.length,
                     "recording_duration_ms": recording_duration,
-                    "duration_source": duration_source,
-                    "artist_credits": if credit_source == "release_track" {
-                        json!(credit_display(credits))
-                    } else {
-                        Value::Null
-                    },
-                    "artist_mbids": if credit_source == "release_track" {
-                        json!(credit_ids(credits))
-                    } else {
-                        Value::Null
-                    },
-                    "recording_artist_credits": if credit_source == "recording_supporting" {
-                        json!(credit_display(credits))
-                    } else {
-                        Value::Null
-                    },
-                    "recording_artist_mbids": if credit_source == "recording_supporting" {
-                        json!(credit_ids(credits))
-                    } else {
-                        Value::Null
-                    },
-                    "credit_source": credit_source,
+                    "artist_credits": credit_display(&candidate.artist_credit),
+                    "artist_mbids": credit_ids(&candidate.artist_credit),
+                    "recording_artist_credits": recording_credits.map(credit_display),
+                    "recording_artist_mbids": recording_credits.map(credit_ids),
                     "isrcs": exact_isrcs,
                 }),
             });
@@ -3741,7 +3774,10 @@ mod tests {
         response.headers[0].1 = "Thursday, 26-Dec-75 12:00:02 GMT".into();
         let future = parse_http_date("Thursday, 26-Dec-75 12:00:02 GMT", now).unwrap();
         assert_eq!(future.year(), 2075);
-        assert_eq!(retry_after(&response, now), (future - now).to_std().unwrap());
+        assert_eq!(
+            retry_after(&response, now),
+            (future - now).to_std().unwrap()
+        );
         response.headers[0].1 = "Friday, 26-Dec-75 12:00:02 GMT".into();
         assert_eq!(
             retry_after(&response, now),
@@ -3763,9 +3799,16 @@ mod tests {
         response.headers[0].1 = "Saturday, 26-Dec-76 12:00:00 GMT".into();
         let boundary = parse_http_date("Saturday, 26-Dec-76 12:00:00 GMT", now).unwrap();
         assert_eq!(boundary.year(), 2076);
-        assert_eq!(retry_after(&response, now), (boundary - now).to_std().unwrap());
+        assert_eq!(
+            retry_after(&response, now),
+            (boundary - now).to_std().unwrap()
+        );
         response.headers[0].1 = "Saturday, 26-Dec-76 12:00:02 GMT".into();
-        assert_eq!(retry_after(&response, now), Duration::from_secs(1), "two seconds beyond the moving cutoff is rejected");
+        assert_eq!(
+            retry_after(&response, now),
+            Duration::from_secs(1),
+            "two seconds beyond the moving cutoff is rejected"
+        );
         response.headers[0].1 = "Sat Dec 26 12:00:02 2026".into();
         assert_eq!(
             retry_after(&response, now),

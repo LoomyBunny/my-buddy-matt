@@ -355,7 +355,9 @@ fn collect_vorbis_comment(
         }
         return (
             false,
-            Some(format!("malformed Vorbis identifier field {key}: missing separator")),
+            Some(format!(
+                "malformed Vorbis identifier field {key}: missing separator"
+            )),
         );
     };
     let value = &comment[separator + 1..];
@@ -612,15 +614,11 @@ fn classify_identifier_frame(
     if !supported_identifier_frame(id) {
         return FrameClass::Unrelated;
     }
-    let (content, encoding_error) = match decode_frame_content(
-        major,
-        format_flags,
-        content,
-        tag_unsynchronised,
-    ) {
-        Ok(prepared) => prepared,
-        Err(_) => return FrameClass::UnknownEncoded,
-    };
+    let (content, encoding_error) =
+        match decode_frame_content(major, format_flags, content, tag_unsynchronised) {
+            Ok(prepared) => prepared,
+            Err(_) => return FrameClass::UnknownEncoded,
+        };
     let supported = |namespace: String, key: String| {
         FrameClass::Supported(SupportedFrame {
             namespace,
@@ -653,8 +651,7 @@ fn classify_identifier_frame(
                 .unwrap_or(content.len());
             let owner = &content[..end];
             if owner == UFID_OWNER.as_bytes()
-                || (owner.starts_with(UFID_OWNER.as_bytes())
-                    && std::str::from_utf8(owner).is_err())
+                || (owner.starts_with(UFID_OWNER.as_bytes()) && std::str::from_utf8(owner).is_err())
             {
                 supported("UFID".into(), UFID_OWNER.into())
             } else if std::str::from_utf8(owner).is_ok() {
@@ -679,7 +676,11 @@ pub fn is_supported_identifier_namespace(namespace: &str, key: &str) -> bool {
     }
 }
 
-fn parse_id3_tag(bytes: &[u8], offset: usize, output: &mut Vec<TagObservation>) -> Result<ImportReport> {
+fn parse_id3_tag(
+    bytes: &[u8],
+    offset: usize,
+    output: &mut Vec<TagObservation>,
+) -> Result<ImportReport> {
     let mut complete = true;
     let mut diagnostics = Vec::new();
     let header = bytes
@@ -917,7 +918,8 @@ fn parse_txxx(
         let (&encoding, payload) = content
             .split_first()
             .ok_or_else(|| "empty TXXX frame".to_string())?;
-        let (description, values) = split_terminator(payload, encoding).map_err(|error| error.to_string())?;
+        let (description, values) =
+            split_terminator(payload, encoding).map_err(|error| error.to_string())?;
         let values = split_values(values, encoding);
         let byte_order = consistent_byte_order(encoding, description, &values)?;
         let description = decode_text_strict(encoding, description, byte_order)?;
@@ -1081,15 +1083,7 @@ fn parse_text(id: &str, content: &[u8], output: &mut Vec<TagObservation>) -> Imp
     match result {
         Ok((values, decoded)) => {
             for (raw, value) in values.into_iter().zip(decoded) {
-                push(
-                    output,
-                    "ID3v2",
-                    id,
-                    id,
-                    raw,
-                    value,
-                    IdentifierKind::Isrc,
-                );
+                push(output, "ID3v2", id, id, raw, value, IdentifierKind::Isrc);
             }
             ImportReport {
                 complete: true,
@@ -1167,7 +1161,9 @@ fn decode_text_strict(
             let (little, payload) = match bytes {
                 [0xff, 0xfe, rest @ ..] => {
                     if inherited_little.is_some_and(|inherited| !inherited) {
-                        return Err("UTF-16 little-endian BOM conflicts with frame byte order".into());
+                        return Err(
+                            "UTF-16 little-endian BOM conflicts with frame byte order".into()
+                        );
                     }
                     (true, rest)
                 }
@@ -1195,20 +1191,19 @@ fn decode_text_strict(
 }
 
 fn decode_utf16_strict(bytes: &[u8], little: bool) -> std::result::Result<String, String> {
-    if bytes.len() % 2 != 0 {
+    if !bytes.len().is_multiple_of(2) {
         return Err("odd-length UTF-16 ID3 text".into());
     }
-    let units = bytes.chunks_exact(2).map(|pair| {
+    let (chunks, _) = bytes.as_chunks::<2>();
+    let units = chunks.iter().map(|pair| {
         if little {
-            u16::from_le_bytes([pair[0], pair[1]])
+            u16::from_le_bytes(*pair)
         } else {
-            u16::from_be_bytes([pair[0], pair[1]])
+            u16::from_be_bytes(*pair)
         }
     });
     char::decode_utf16(units)
-        .map(|character| {
-            character.map_err(|_| "unpaired UTF-16 surrogate in ID3 text".to_string())
-        })
+        .map(|character| character.map_err(|_| "unpaired UTF-16 surrogate in ID3 text".to_string()))
         .collect()
 }
 
@@ -1523,9 +1518,11 @@ mod tests {
         let mut observations = Vec::new();
         parse_id3_tag(&bytes, 0, &mut observations).unwrap();
         assert_eq!(observations.len(), 1);
-        assert!(observations
-            .iter()
-            .all(|observation| observation.identifier_kind != IdentifierKind::Unparsed));
+        assert!(
+            observations
+                .iter()
+                .all(|observation| observation.identifier_kind != IdentifierKind::Unparsed)
+        );
         assert!(!observations.iter().any(|observation| {
             observation.value.contains("SECRET-IMAGE-BYTES")
                 || observation.value_hex.contains(&hex(b"SECRET-IMAGE-BYTES"))

@@ -3111,133 +3111,190 @@ async fn unrelated_diagnostics_do_not_block_verification() {
 }
 
 #[tokio::test]
-async fn duration_and_credits_use_labeled_supporting_evidence_without_backfilling() {
-    let fixture = PilotFixture::new(true).await;
-    let transport = Arc::new(MockTransport::new(|request| {
-        let url = request.url.as_str();
-        if url.contains(&format!("/release/{RELEASE}")) {
-            let mut value: Value = serde_json::from_str(&release_json(
-                RELEASE,
-                RELEASE_TRACK,
-                RECORDING,
-                "Album",
-                "Song",
-                1,
-                180_000,
-                false,
-            ))
-            .unwrap();
-            value["media"][0]["tracks"][0]
-                .as_object_mut()
-                .unwrap()
-                .remove("length");
-            value["media"][0]["tracks"][0]
-                .as_object_mut()
-                .unwrap()
-                .remove("artist-credit");
-            Ok(response(request, 200, value.to_string()))
-        } else if url.contains(&format!("/recording/{RECORDING}")) {
-            Ok(response(request, 200, recording_json(RECORDING)))
-        } else if url.contains(&format!("/artist/{ARTIST}")) {
-            Ok(response(request, 200, artist_json()))
-        } else {
-            Ok(response(request, 404, "{}".into()))
-        }
-    }));
-    let service = fixture.service(transport, Arc::new(FakeClock::new()), Duration::ZERO);
-    let verified = service
-        .verify(fixture.album_id, fixture.host_id, None, false)
-        .await
-        .unwrap();
-    assert_eq!(verified.state, "confirmed", "{:?}", verified.evidence);
-    let core = &verified.tracks[0].core_fields;
-    assert!(
-        core.iter()
-            .any(|field| field.label == "duration source" && field.value == "recording_supporting")
-    );
-    assert!(
-        core.iter()
-            .any(|field| field.label == "credit source" && field.value == "recording_supporting")
-    );
-    assert!(
-        core.iter()
-            .any(|field| field.label == "duration ms" && field.value == "—")
-    );
-    assert!(
-        core.iter()
-            .any(|field| field.label == "recording duration ms" && field.value == "180000")
-    );
+async fn exact_duration_and_credit_evidence_is_independent_and_required() {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Mutation {
+        Control,
+        MissingReleaseTrackDuration,
+        NonPositiveReleaseTrackDuration,
+        MissingFetchedRecordingDuration,
+        NonPositiveFetchedRecordingDuration,
+        MissingReleaseTrackCredits,
+        MissingFetchedRecordingCredits,
+        MismatchedReleaseTrackDuration,
+        MismatchedFetchedRecordingDuration,
+        MismatchedReleaseTrackCredits,
+        MismatchedFetchedRecordingCredits,
+    }
 
-    let missing_fixture = PilotFixture::new(true).await;
-    let missing_transport = Arc::new(MockTransport::new(|request| {
-        let url = request.url.as_str();
-        if url.contains(&format!("/release/{RELEASE}")) {
-            let mut value: Value = serde_json::from_str(&release_json(
-                RELEASE,
-                RELEASE_TRACK,
-                RECORDING,
-                "Album",
-                "Song",
-                1,
-                180_000,
-                false,
-            ))
+    let cases = [
+        (Mutation::Control, "confirmed", ""),
+        (
+            Mutation::MissingReleaseTrackDuration,
+            "conflict",
+            "Release Track duration evidence is missing",
+        ),
+        (
+            Mutation::NonPositiveReleaseTrackDuration,
+            "conflict",
+            "Release Track duration evidence is not positive",
+        ),
+        (
+            Mutation::MissingFetchedRecordingDuration,
+            "conflict",
+            "fetched Recording duration evidence is missing",
+        ),
+        (
+            Mutation::NonPositiveFetchedRecordingDuration,
+            "conflict",
+            "fetched Recording duration evidence is not positive",
+        ),
+        (
+            Mutation::MissingReleaseTrackCredits,
+            "conflict",
+            "Release Track credit evidence is missing",
+        ),
+        (
+            Mutation::MissingFetchedRecordingCredits,
+            "conflict",
+            "fetched Recording credit evidence is missing",
+        ),
+        (
+            Mutation::MismatchedReleaseTrackDuration,
+            "conflict",
+            "Release Track duration mismatch",
+        ),
+        (
+            Mutation::MismatchedFetchedRecordingDuration,
+            "conflict",
+            "fetched Recording duration mismatch",
+        ),
+        (
+            Mutation::MismatchedReleaseTrackCredits,
+            "conflict",
+            "Release Track ordered Artist credits mismatch",
+        ),
+        (
+            Mutation::MismatchedFetchedRecordingCredits,
+            "conflict",
+            "fetched Recording ordered Artist credits mismatch",
+        ),
+    ];
+
+    for (mutation, expected_state, expected_evidence) in cases {
+        let fixture = PilotFixture::new(true).await;
+        let transport = Arc::new(MockTransport::new(move |request| {
+            let url = request.url.as_str();
+            if url.contains(&format!("/release/{RELEASE}")) {
+                let mut value: Value = serde_json::from_str(&release_json(
+                    RELEASE,
+                    RELEASE_TRACK,
+                    RECORDING,
+                    "Album",
+                    "Song",
+                    1,
+                    180_000,
+                    false,
+                ))
+                .unwrap();
+                let track = &mut value["media"][0]["tracks"][0];
+                match mutation {
+                    Mutation::MissingReleaseTrackDuration => {
+                        track.as_object_mut().unwrap().remove("length");
+                    }
+                    Mutation::NonPositiveReleaseTrackDuration => track["length"] = json!(0),
+                    Mutation::MissingReleaseTrackCredits => {
+                        track["artist-credit"] = json!([]);
+                    }
+                    Mutation::MismatchedReleaseTrackDuration => {
+                        track["length"] = json!(190_000);
+                    }
+                    Mutation::MismatchedReleaseTrackCredits => {
+                        track["artist-credit"][0]["name"] =
+                            Value::String("Release Track Credit".into());
+                    }
+                    Mutation::NonPositiveFetchedRecordingDuration => {
+                        track["recording"]["length"] = json!(0);
+                    }
+                    Mutation::MismatchedFetchedRecordingDuration => {
+                        track["recording"]["length"] = json!(190_000);
+                    }
+                    Mutation::MismatchedFetchedRecordingCredits => {
+                        track["recording"]["artist-credit"][0]["name"] =
+                            Value::String("Fetched Recording Credit".into());
+                    }
+                    _ => {}
+                }
+                Ok(response(request, 200, value.to_string()))
+            } else if url.contains(&format!("/recording/{RECORDING}")) {
+                let mut value: Value = serde_json::from_str(&recording_json(RECORDING)).unwrap();
+                match mutation {
+                    Mutation::MissingFetchedRecordingDuration => {
+                        value.as_object_mut().unwrap().remove("length");
+                    }
+                    Mutation::NonPositiveFetchedRecordingDuration => {
+                        value["length"] = json!(0);
+                    }
+                    Mutation::MissingFetchedRecordingCredits => {
+                        value["artist-credit"] = json!([]);
+                    }
+                    Mutation::MismatchedFetchedRecordingDuration => {
+                        value["length"] = json!(190_000);
+                    }
+                    Mutation::MismatchedFetchedRecordingCredits => {
+                        value["artist-credit"][0]["name"] =
+                            Value::String("Fetched Recording Credit".into());
+                    }
+                    _ => {}
+                }
+                Ok(response(request, 200, value.to_string()))
+            } else if url.contains(&format!("/artist/{ARTIST}")) {
+                Ok(response(request, 200, artist_json()))
+            } else {
+                Ok(response(request, 404, "{}".into()))
+            }
+        }));
+        let service = fixture.service(transport, Arc::new(FakeClock::new()), Duration::ZERO);
+        let verified = service
+            .verify(fixture.album_id, fixture.host_id, None, false)
+            .await
             .unwrap();
-            value["media"][0]["tracks"][0]
-                .as_object_mut()
-                .unwrap()
-                .remove("length");
-            value["media"][0]["tracks"][0]["recording"]
-                .as_object_mut()
-                .unwrap()
-                .remove("length");
-            value["media"][0]["tracks"][0]
-                .as_object_mut()
-                .unwrap()
-                .remove("artist-credit");
-            value["media"][0]["tracks"][0]["recording"]
-                .as_object_mut()
-                .unwrap()
-                .remove("artist-credit");
-            Ok(response(request, 200, value.to_string()))
-        } else if url.contains(&format!("/recording/{RECORDING}")) {
-            let mut value: Value = serde_json::from_str(&recording_json(RECORDING)).unwrap();
-            value.as_object_mut().unwrap().remove("length");
-            value["artist-credit"] = json!([]);
-            Ok(response(request, 200, value.to_string()))
-        } else if url.contains(&format!("/artist/{ARTIST}")) {
-            Ok(response(request, 200, artist_json()))
+        assert_eq!(
+            verified.state, expected_state,
+            "{mutation:?}: {:?}",
+            verified.evidence
+        );
+
+        if mutation == Mutation::Control {
+            let core = &verified.tracks[0].core_fields;
+            for (label, value) in [
+                ("duration ms", "180000"),
+                ("recording duration ms", "180000"),
+                ("artist credits", "Artist"),
+                ("recording artist credits", "Artist"),
+            ] {
+                assert!(
+                    core.iter()
+                        .any(|field| field.label == label && field.value == value),
+                    "missing direct core field {label}={value}: {core:?}"
+                );
+            }
+            assert!(
+                core.iter().all(|field| !field.value.contains("supporting")),
+                "supporting evidence must not replace direct evidence: {core:?}"
+            );
         } else {
-            Ok(response(request, 404, "{}".into()))
+            assert_eq!(verified.tracks[0].state, "conflict", "{mutation:?}");
+            assert!(
+                verified.tracks[0]
+                    .evidence
+                    .iter()
+                    .any(|issue| issue.contains(expected_evidence)),
+                "{mutation:?} lacked {expected_evidence:?}: {:?}",
+                verified.tracks[0].evidence
+            );
         }
-    }));
-    let missing_service = missing_fixture.service(
-        missing_transport,
-        Arc::new(FakeClock::new()),
-        Duration::ZERO,
-    );
-    let missing = missing_service
-        .verify(
-            missing_fixture.album_id,
-            missing_fixture.host_id,
-            None,
-            false,
-        )
-        .await
-        .unwrap();
-    assert_eq!(missing.state, "conflict");
-    assert!(
-        missing.tracks[0]
-            .evidence
-            .iter()
-            .any(|issue| issue.contains("duration evidence is missing"))
-    );
-    assert!(
-        missing.tracks[0]
-            .evidence
-            .iter()
-            .any(|issue| issue.contains("credit evidence is missing"))
-    );
+    }
 }
 
 #[tokio::test]
