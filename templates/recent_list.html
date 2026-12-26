@@ -8,7 +8,7 @@
       <h3 id="recent-session-{{ session.id }}">
         <a href="{{ session.selection.url }}" hx-get="{{ session.selection.url }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">{{ session.selection.title }}</a>
         {% if session.selection.kind.is_track() %}
-        <span class="recent-session-header-detail"> - {{ session.starting_track.artist_names }} +{{ session.autoplay_full_listen_count }}</span>
+        <span class="recent-session-header-detail"> - {{ session.starting_track.artist_names }} + {{ session.autoplay_full_listen_count }}</span>
         {% else %}
         <span class="recent-session-header-detail"> &middot; {{ session.selection.kind.context_label() }} &middot; Starting Track: <a href="{{ session.starting_track.url }}" hx-get="{{ session.starting_track.url }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">{{ session.starting_track.title }}</a> &middot; +{{ session.autoplay_full_listen_count }} autoplay Full Listens</span>
         {% endif %}

@@ -532,7 +532,7 @@ def assert_context_cards(cards):
         "browser-album-session",
     ], cards[:3]
     track = card_by_id(cards, "browser-track-session")
-    assert track["header"] == "Manual Song - Manual Artist +1", track
+    assert track["header"] == "Manual Song - Manual Artist + 1", track
     assert track["summary"] == "Full Listen Tracks (2)", track
     assert [listen["title"] for listen in track["listens"]] == ["Manual Song", "Next Song"], track
 
@@ -571,7 +571,7 @@ def exercise_browser(browser, app, data_dir, album_id, tracks):
     browser.click(".sidebar-nav a[href='/mixes']")
     wait_until(lambda: browser.execute("return location.pathname === '/mixes';"), "empty Mixes")
     assert_htmx_player(browser)
-    assert browser.execute("return Boolean(document.querySelector('.recent-plays [data-recent-empty]'));")
+    assert browser.execute("return Boolean(document.querySelector('.recent-sessions [data-recent-empty]'));")
 
     with database(data_dir) as connection:
         tracks = track_rows(connection)
@@ -596,6 +596,8 @@ def exercise_browser(browser, app, data_dir, album_id, tracks):
     cards = recent_cards(browser)
     assert len(cards) == 25, len(cards)
     assert_context_cards(cards)
+    # Intentional legacy-vocabulary absence assertion; canonical selectors use
+    # .recent-sessions and the avoided term appears nowhere in production.
     assert not browser.execute("return document.body.textContent.includes('Recent Plays');")
     assert browser.execute("return document.querySelectorAll('[data-play-id], .recent-event').length") == 0
 
@@ -632,7 +634,7 @@ def exercise_browser(browser, app, data_dir, album_id, tracks):
     browser.click(".sidebar-nav a[href='/mixes']")
     wait_until(lambda: browser.execute("return location.pathname === '/mixes';"), "Mix-embedded Recent")
     assert_htmx_player(browser)
-    mix_cards = recent_cards(browser, ".recent-plays")
+    mix_cards = recent_cards(browser, ".recent-sessions")
     assert len(mix_cards) == 12, len(mix_cards)
     assert_context_cards(mix_cards)
 
