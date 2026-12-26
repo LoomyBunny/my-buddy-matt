@@ -503,6 +503,7 @@ fn http_request(
     path: &str,
     content_type: Option<&str>,
     body: Option<&str>,
+    extra_headers: &[(&str, &str)],
 ) -> TestResponse {
     let mut stream = TcpStream::connect(app.address).unwrap();
     stream
@@ -516,6 +517,9 @@ fn http_request(
     .unwrap();
     if let Some(content_type) = content_type {
         write!(stream, "Content-Type: {content_type}\r\n").unwrap();
+    }
+    for (name, value) in extra_headers {
+        write!(stream, "{name}: {value}\r\n").unwrap();
     }
     if let Some(body) = body {
         write!(stream, "Content-Length: {}\r\n", body.len()).unwrap();
@@ -555,19 +559,34 @@ fn http_request(
     }
 }
 fn get(app: &RunningApp, path: &str) -> TestResponse {
-    http_request(app, "GET", path, None, None)
+    http_request(app, "GET", path, None, None, &[])
 }
 fn post_form(app: &RunningApp, path: &str, body: &str) -> TestResponse {
+    post_form_inner(app, path, body, false)
+}
+fn post_form_htmx(app: &RunningApp, path: &str, body: &str) -> TestResponse {
+    post_form_inner(app, path, body, true)
+}
+fn post_form_inner(app: &RunningApp, path: &str, body: &str, htmx: bool) -> TestResponse {
+    let origin = format!("http://{}", app.address);
+    let mut headers = vec![
+        ("Origin", origin.as_str()),
+        ("Sec-Fetch-Site", "same-origin"),
+    ];
+    if htmx {
+        headers.push(("HX-Request", "true"));
+    }
     http_request(
         app,
         "POST",
         path,
         Some("application/x-www-form-urlencoded"),
         Some(body),
+        &headers,
     )
 }
 fn post_json(app: &RunningApp, path: &str, body: &str) -> TestResponse {
-    http_request(app, "POST", path, Some("application/json"), Some(body))
+    http_request(app, "POST", path, Some("application/json"), Some(body), &[])
 }
 
 #[tokio::test]
@@ -746,7 +765,7 @@ async fn http_candidates_require_membership_explicit_choice_and_exclusive_confir
             .contains("refresh current verification's core responses")
     );
 
-    let search = post_form(
+    let search = post_form_htmx(
         &app,
         &format!("/albums/{}/musicbrainz/search", fixture.album_id),
         "query=Album",
@@ -1035,11 +1054,8 @@ async fn http_throttles_retries_and_never_turns_transient_into_not_found() {
             }
         }))
     };
-    let service = fixture.service(
-        transport.clone(),
-        Arc::new(FakeClock::new()),
-        Duration::from_millis(40),
-    );
+    let clock = Arc::new(FakeClock::new());
+    let service = fixture.service(transport.clone(), clock.clone(), Duration::from_millis(40));
     let app = start_app(&fixture, service).await;
     let path = format!("/albums/{}/musicbrainz/supplementary", fixture.album_id);
     let retried = post_form(&app, &path, &format!("entity_type=release&mbid={RELEASE}"));
@@ -1049,8 +1065,14 @@ async fn http_throttles_retries_and_never_turns_transient_into_not_found() {
     assert_eq!(transient.status, 503, "{}", transient.body);
     assert_eq!(transient.header("retry-after"), Some("2"));
     let before_cached = calls.load(Ordering::SeqCst);
+    clock.advance(Duration::from_millis(100));
     let cached = post_form(&app, &path, &format!("entity_type=artist&mbid={ARTIST}"));
     assert_eq!(cached.status, 503);
+    assert_eq!(
+        cached.header("retry-after"),
+        Some("2"),
+        "1.9 seconds rounds up, never down"
+    );
     assert_eq!(
         calls.load(Ordering::SeqCst),
         before_cached,
@@ -1500,4 +1522,360 @@ fn production_contract_is_one_call_per_second() {
     assert_eq!(MIN_REQUEST_INTERVAL, Duration::from_secs(1));
     assert!(USER_AGENT.starts_with("MyBuddyMatt/"));
     assert!(USER_AGENT.ends_with("(https://github.com/LoomyBunny/my-buddy-matt)"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bare_and_cross_site_posts_are_rejected_before_any_transport() {
+    let fixture = PilotFixture::new(true).await;
+    let transport = core_mock();
+    let service = fixture.service(
+        transport.clone(),
+        Arc::new(FakeClock::new()),
+        Duration::ZERO,
+    );
+    let app = start_app(&fixture, service).await;
+    let path = format!("/albums/{}/musicbrainz/verify", fixture.album_id);
+    let form = format!("release_mbid={RELEASE}");
+
+    let bare = http_request(
+        &app,
+        "POST",
+        &path,
+        Some("application/x-www-form-urlencoded"),
+        Some(&form),
+        &[],
+    );
+    assert_eq!(bare.status, 403);
+    assert_eq!(transport.count(), 0);
+
+    let cross_site = http_request(
+        &app,
+        "POST",
+        &path,
+        Some("application/x-www-form-urlencoded"),
+        Some(&form),
+        &[
+            ("Origin", "https://attacker.example"),
+            ("Sec-Fetch-Site", "cross-site"),
+        ],
+    );
+    assert_eq!(cross_site.status, 403);
+    assert_eq!(transport.count(), 0);
+
+    let origin = format!("http://{}", app.address);
+    let missing_fetch_site = http_request(
+        &app,
+        "POST",
+        &path,
+        Some("application/x-www-form-urlencoded"),
+        Some(&form),
+        &[("Origin", origin.as_str())],
+    );
+    assert_eq!(missing_fetch_site.status, 403);
+    assert_eq!(transport.count(), 0);
+
+    let wrong_authority = http_request(
+        &app,
+        "POST",
+        &path,
+        Some("application/x-www-form-urlencoded"),
+        Some(&form),
+        &[
+            ("Origin", "http://attacker.example"),
+            ("Sec-Fetch-Site", "same-origin"),
+        ],
+    );
+    assert_eq!(wrong_authority.status, 403);
+    assert_eq!(
+        transport.count(),
+        0,
+        "all rejected requests made zero calls"
+    );
+
+    let legitimate = post_form(&app, &path, &form);
+    assert_eq!(legitimate.status, 200, "{}", legitimate.body);
+    assert_eq!(
+        transport.count(),
+        3,
+        "legitimate app form remains functional"
+    );
+}
+
+#[tokio::test]
+async fn expired_refresh_generation_never_resurrects_older_success() {
+    let fixture = PilotFixture::new(false).await;
+    let (second_album, _, _) = fixture.add_second_album().await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let transport = {
+        let calls = calls.clone();
+        Arc::new(MockTransport::new(move |request| {
+            let call = calls.fetch_add(1, Ordering::SeqCst) + 1;
+            let status = if call == 2 { 404 } else { 200 };
+            Ok(response(request, status, format!("raw-version-{call}")))
+        }))
+    };
+    let clock = Arc::new(FakeClock::new());
+    let service = fixture.service(transport, clock.clone(), Duration::ZERO);
+    let first = service
+        .cache_supplementary(
+            fixture.album_id,
+            fixture.host_id,
+            SupplementaryEntity::Release,
+            RELEASE,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.version, 1);
+    let shared = service
+        .cache_supplementary(
+            second_album,
+            fixture.host_id,
+            SupplementaryEntity::Release,
+            RELEASE,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(shared.version, 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    let rejected = service
+        .cache_supplementary(
+            fixture.album_id,
+            fixture.host_id,
+            SupplementaryEntity::Release,
+            RELEASE,
+            true,
+        )
+        .await;
+    assert!(matches!(rejected, Err(MusicBrainzError::NotFound(_))));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    clock.advance(NEGATIVE_CACHE_TTL_FOR_TEST);
+    let refreshed = service
+        .cache_supplementary(
+            fixture.album_id,
+            fixture.host_id,
+            SupplementaryEntity::Release,
+            RELEASE,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        refreshed.version, 3,
+        "expired v2 fetches v3 instead of resurrecting v1"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    let other = service
+        .cache_supplementary(
+            second_album,
+            fixture.host_id,
+            SupplementaryEntity::Release,
+            RELEASE,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        other.version, 1,
+        "other Album retains its own successful generation"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+}
+
+const NEGATIVE_CACHE_TTL_FOR_TEST: Duration = Duration::from_secs(24 * 60 * 60 + 1);
+
+#[tokio::test]
+async fn retry_after_is_global_across_albums_and_entities() {
+    let fixture = PilotFixture::new(false).await;
+    let (second_album, _, _) = fixture.add_second_album().await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let transport = {
+        let calls = calls.clone();
+        Arc::new(MockTransport::new(move |request| {
+            let call = calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if call == 1 {
+                return Ok(response(request, 200, "shared-success".into()));
+            }
+            let mut response = response(request, 503, "retry".into());
+            response.headers.push(("Retry-After".into(), "2".into()));
+            Ok(response)
+        }))
+    };
+    let service = fixture.service(transport, Arc::new(FakeClock::new()), Duration::ZERO);
+    service
+        .cache_supplementary(
+            fixture.album_id,
+            fixture.host_id,
+            SupplementaryEntity::Release,
+            RELEASE,
+            false,
+        )
+        .await
+        .unwrap();
+    service
+        .cache_supplementary(
+            second_album,
+            fixture.host_id,
+            SupplementaryEntity::Release,
+            RELEASE,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    let first = service
+        .cache_supplementary(
+            fixture.album_id,
+            fixture.host_id,
+            SupplementaryEntity::Release,
+            RELEASE,
+            true,
+        )
+        .await;
+    assert!(matches!(first, Err(MusicBrainzError::Transient { .. })));
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    let second = service
+        .cache_supplementary(
+            second_album,
+            fixture.host_id,
+            SupplementaryEntity::Release,
+            RELEASE,
+            true,
+        )
+        .await;
+    assert!(
+        matches!(second, Err(MusicBrainzError::Transient { .. })),
+        "another Album's refresh cannot bypass active Retry-After"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    let other_entity = service
+        .search(second_album, fixture.host_id, "Album", false)
+        .await;
+    assert!(
+        matches!(other_entity, Err(MusicBrainzError::Transient { .. })),
+        "Retry-After also blocks a different entity and variant"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn lucene_variants_preserve_case_and_search_license_reflects_body() {
+    let fixture = PilotFixture::new(false).await;
+    let transport = Arc::new(MockTransport::new(|request| {
+        if request.url.contains("query=Album+AND+Artist") {
+            Ok(response(
+                request,
+                200,
+                json!({
+                    "releases": [{"id": RELEASE, "title": "Album", "score": 99,
+                        "artist-credit": [credit(ARTIST, "Artist")],
+                        "tags": [{"name": "secret-search-tag"}]}],
+                })
+                .to_string(),
+            ))
+        } else if request.url.contains("query=Album+and+Artist") {
+            Ok(response(
+                request,
+                200,
+                json!({
+                    "releases": [{"id": OTHER_RELEASE, "title": "Album",
+                        "artist-credit": [credit(ARTIST, "Artist")]}],
+                })
+                .to_string(),
+            ))
+        } else {
+            Ok(response(request, 400, "unexpected query".into()))
+        }
+    }));
+    let service = fixture.service(
+        transport.clone(),
+        Arc::new(FakeClock::new()),
+        Duration::ZERO,
+    );
+    service
+        .search(fixture.album_id, fixture.host_id, "Album AND Artist", false)
+        .await
+        .unwrap();
+    service
+        .search(fixture.album_id, fixture.host_id, "Album and Artist", false)
+        .await
+        .unwrap();
+    assert_eq!(
+        transport.count(),
+        2,
+        "case-distinct Lucene searches cannot share a variant"
+    );
+    let rows = sqlx::query_as::<_, (String, String, String)>(
+        "SELECT request_variant, license_class, source_url FROM musicbrainz_raw_responses",
+    )
+    .fetch_all(&fixture.pool)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_ne!(rows[0].0, rows[1].0);
+    let supplementary = rows.iter().find(|row| row.2.contains("AND")).unwrap();
+    assert_eq!(supplementary.1, "CC-BY-NC-SA-3.0");
+    let core = rows.iter().find(|row| row.2.contains("and")).unwrap();
+    assert_eq!(core.1, CORE_LICENSE_CLASS_FOR_TEST);
+    let evidence =
+        sqlx::query_scalar::<_, String>("SELECT evidence_json FROM musicbrainz_release_candidates")
+            .fetch_all(&fixture.pool)
+            .await
+            .unwrap();
+    assert!(
+        evidence
+            .iter()
+            .all(|value| value.contains("Album and Artist"))
+    );
+    assert!(
+        !evidence
+            .iter()
+            .any(|value| value.contains("secret-search-tag") || value.contains("score"))
+    );
+}
+
+const CORE_LICENSE_CLASS_FOR_TEST: &str = "CC0-1.0";
+
+#[tokio::test]
+async fn transport_errors_have_empty_raw_bodies_and_honest_provenance() {
+    let fixture = PilotFixture::new(false).await;
+    let transport = Arc::new(MockTransport::new(|_| Err("mock network failure".into())));
+    let service = fixture.service(
+        transport.clone(),
+        Arc::new(FakeClock::new()),
+        Duration::ZERO,
+    );
+    let result = service
+        .cache_supplementary(
+            fixture.album_id,
+            fixture.host_id,
+            SupplementaryEntity::Release,
+            RELEASE,
+            false,
+        )
+        .await;
+    assert!(matches!(result, Err(MusicBrainzError::Transient { .. })));
+    assert_eq!(transport.count(), 2);
+    let rows = sqlx::query_as::<_, (i64, Vec<u8>, String, String, String)>(
+        "SELECT http_status, raw_body, modification, provenance_json, response_kind \
+         FROM musicbrainz_raw_responses",
+    )
+    .fetch_all(&fixture.pool)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 2);
+    for (status, body, modification, provenance, kind) in rows {
+        assert_eq!(status, 0);
+        assert!(
+            body.is_empty(),
+            "local error text is not an HTTP response body"
+        );
+        assert!(modification.contains("No HTTP response was received"));
+        assert_eq!(kind, "transient");
+        let provenance: Value = serde_json::from_str(&provenance).unwrap();
+        assert_eq!(provenance["transport_error"], "mock network failure");
+    }
 }

@@ -37,6 +37,8 @@ const RAW_MODIFICATION: &str =
     "None; the raw response body is retained byte-for-byte in app-owned storage.";
 const SUPPLEMENTARY_MODIFICATION: &str = "None; raw response retained byte-for-byte. Supplementary fields are not extracted, displayed, or used in Mixes or recommendations.";
 const DERIVED_MODIFICATION: &str = "Core fields only were normalized for exact comparison. Raw responses and local Tags, Track Identity, Full Listens, Playback Sessions, Mix Plays, saved Mixes, and Media Files are unchanged.";
+const TRANSPORT_ERROR_MODIFICATION: &str = "No HTTP response was received. raw_body is empty; the locally generated error is recorded only in provenance_json.transport_error.";
+const SEARCH_SUPPLEMENTARY_MODIFICATION: &str = "Raw search response contains derived or supplementary fields and is retained under CC BY-NC-SA 3.0. Those fields are unused and undisplayed; only explicit core candidate fields are read.";
 
 pub trait MusicBrainzTransport: Send + Sync + 'static {
     fn get(&self, request: TransportRequest) -> std::result::Result<TransportResponse, String>;
@@ -181,6 +183,12 @@ struct ServiceInner {
     user_agent: String,
     serializer: RequestSerializer,
     run_lock: Mutex<()>,
+    retry_state: Mutex<RetryState>,
+}
+
+#[derive(Default)]
+struct RetryState {
+    next_attempt: Option<tokio::time::Instant>,
 }
 
 struct RequestSerializer {
@@ -252,6 +260,7 @@ impl MusicBrainzService {
                 user_agent,
                 serializer: RequestSerializer::new(interval),
                 run_lock: Mutex::new(()),
+                retry_state: Mutex::new(RetryState::default()),
             }),
         }
     }
@@ -261,6 +270,26 @@ impl MusicBrainzService {
     }
     fn pool(&self) -> &SqlitePool {
         &self.inner.pool
+    }
+
+    async fn global_retry_delay(&self) -> Option<Duration> {
+        let state = self.inner.retry_state.lock().await;
+        state.next_attempt.and_then(|next| {
+            let remaining = next.saturating_duration_since(tokio::time::Instant::now());
+            (!remaining.is_zero()).then_some(remaining)
+        })
+    }
+
+    async fn record_global_retry(&self, delay: Duration) {
+        let mut state = self.inner.retry_state.lock().await;
+        let candidate = tokio::time::Instant::now() + delay;
+        if state
+            .next_attempt
+            .map(|current| candidate > current)
+            .unwrap_or(true)
+        {
+            state.next_attempt = Some(candidate);
+        }
     }
 }
 
@@ -446,6 +475,13 @@ impl RawResponseRow {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ResponseLicense {
+    class: &'static str,
+    url: &'static str,
+    modification: &'static str,
+}
+
 #[derive(Debug, Clone)]
 struct RequestVariant {
     cache_key: String,
@@ -503,7 +539,9 @@ impl RequestVariant {
     }
 
     fn search(query: &str) -> Self {
-        let digest = Sha256::digest(normalize_component(query).as_bytes());
+        // Lucene operators and field values are case-sensitive. Never case-fold
+        // distinct searches into one raw-cache variant.
+        let digest = Sha256::digest(query.as_bytes());
         Self {
             cache_key: format!("release-search-v1:{digest:x}"),
             query: format!("query={}&fmt=json", percent_encode(query)),
@@ -511,6 +549,46 @@ impl RequestVariant {
             license_url: CORE_LICENSE_URL,
             modification: RAW_MODIFICATION,
         }
+    }
+
+    fn license_for_response(
+        &self,
+        key: &CacheKey,
+        body: &[u8],
+        transport_error: Option<&str>,
+    ) -> ResponseLicense {
+        let mut license = ResponseLicense {
+            class: self.license_class,
+            url: self.license_url,
+            modification: self.modification,
+        };
+        if key.entity_type == EntityType::ReleaseSearch.as_str() {
+            let supplementary = serde_json::from_slice::<Value>(body)
+                .map(|value| contains_supplementary_field(&value))
+                .unwrap_or(true);
+            if supplementary {
+                license.class = SUPPLEMENTARY_LICENSE_CLASS;
+                license.url = SUPPLEMENTARY_LICENSE_URL;
+                license.modification = SEARCH_SUPPLEMENTARY_MODIFICATION;
+            }
+        }
+        if transport_error.is_some() {
+            license.modification = TRANSPORT_ERROR_MODIFICATION;
+        }
+        license
+    }
+}
+
+fn contains_supplementary_field(value: &Value) -> bool {
+    match value {
+        Value::Object(object) => object.iter().any(|(key, value)| {
+            matches!(
+                key.as_str(),
+                "tags" | "genres" | "ratings" | "rating" | "annotation" | "annotations" | "score"
+            ) || contains_supplementary_field(value)
+        }),
+        Value::Array(values) => values.iter().any(contains_supplementary_field),
+        _ => false,
     }
 }
 
@@ -718,13 +796,14 @@ impl MusicBrainzService {
             ..logical.clone()
         };
         let redirected = final_url != source_url;
+        let license = variant.license_for_response(logical, &body, transport_error);
         let provenance = json!({
             "provider": PROVIDER, "entity_type": key.entity_type, "mbid": key.mbid,
             "request_variant": key.request_variant, "version": version,
             "source_url": source_url, "final_url": final_url,
-            "fetched_at": format_timestamp(fetched_at), "license_class": variant.license_class,
-            "license_url": variant.license_url, "redirected": redirected,
-            "modification": variant.modification, "user_id": user_id,
+            "fetched_at": format_timestamp(fetched_at), "license_class": license.class,
+            "license_url": license.url, "redirected": redirected,
+            "modification": license.modification, "user_id": user_id,
             "user_agent": self.inner.user_agent, "transport_error": transport_error,
             "supplementary_product_use": "unused-and-undisplayed",
         });
@@ -747,11 +826,11 @@ impl MusicBrainzService {
         .bind(&final_url)
         .bind(format_timestamp(fetched_at))
         .bind(expires_at.map(format_timestamp))
-        .bind(retry_after.map(|duration| duration.as_secs() as i64))
-        .bind(variant.license_class)
-        .bind(variant.license_url)
+        .bind(retry_after.map(|duration| duration.as_secs_f64().ceil() as i64))
+        .bind(license.class)
+        .bind(license.url)
         .bind(redirected)
-        .bind(variant.modification)
+        .bind(license.modification)
         .bind(provenance.to_string())
         .execute(&mut *tx)
         .await?;
@@ -766,11 +845,11 @@ impl MusicBrainzService {
             final_url,
             fetched_at,
             expires_at,
-            retry_after_seconds: retry_after.map(|duration| duration.as_secs() as i64),
-            license_class: variant.license_class.into(),
-            license_url: variant.license_url.into(),
+            retry_after_seconds: retry_after.map(|duration| duration.as_secs_f64().ceil() as i64),
+            license_class: license.class.into(),
+            license_url: license.url.into(),
             redirected,
-            modification: variant.modification.into(),
+            modification: license.modification.into(),
         })
     }
 
@@ -787,40 +866,37 @@ impl MusicBrainzService {
         let source_url = self.source_url(entity, &logical, &variant);
         let now = self.now();
 
-        if refresh {
-            // Honor an active Retry-After even on explicit refresh. Other kinds
-            // are bypassed by creating a new version only for this Album.
-            if let Some(latest) = self.linked_versions(album_id, &logical).await?.first()
-                && latest.kind == CacheKind::Transient
-                && Self::usable(latest, now)
-            {
+        let linked = self.linked_versions(album_id, &logical).await?;
+        if let Some(latest) = linked.first() {
+            if refresh {
+                // Refresh honors the current generation's active Retry-After but
+                // never falls back to an older success after that generation expires.
+                if latest.kind == CacheKind::Transient && Self::usable(latest, now) {
+                    return Self::cache_result(latest.clone(), now);
+                }
+            } else if Self::usable(latest, now) {
+                // Only the current linked generation represents this Album. An
+                // expired negative/transient generation must fetch, not resurrect v1.
                 return Self::cache_result(latest.clone(), now);
             }
-        } else {
-            // A linked version always wins over newer global versions, preserving
-            // this Album's offline result when another Album refreshes.
-            if let Some(cached) = self
-                .linked_versions(album_id, &logical)
-                .await?
-                .into_iter()
-                .find(|response| Self::usable(response, now))
+        } else if !refresh {
+            // A new Album may share only the latest global generation. Every kind,
+            // including transient, is linked before returning for attribution/purge.
+            if let Some(latest) = self.global_versions(&logical).await?.first()
+                && Self::usable(latest, now)
             {
-                return Self::cache_result(cached, now);
-            }
-            // New Albums may share a usable global version. Every kind, including
-            // transient, is linked before returning so attribution/purge is complete.
-            if let Some(cached) = self
-                .global_versions(&logical)
-                .await?
-                .into_iter()
-                .find(|response| Self::usable(response, now))
-            {
-                self.link_existing(album_id, &cached.key).await?;
-                return Self::cache_result(cached, now);
+                self.link_existing(album_id, &latest.key).await?;
+                return Self::cache_result(latest.clone(), now);
             }
         }
 
         for attempt in 0..2 {
+            if let Some(retry_after) = self.global_retry_delay().await {
+                return Err(FetchFailure::Transient {
+                    message: "MusicBrainz Retry-After is active across Albums and entities".into(),
+                    retry_after,
+                });
+            }
             let request = TransportRequest {
                 url: source_url.clone(),
                 user_agent: self.inner.user_agent.clone(),
@@ -891,6 +967,7 @@ impl MusicBrainzService {
                 }
                 Ok(response) if response.status == 429 || response.status >= 500 => {
                     let retry_after = retry_after(&response, now);
+                    self.record_global_retry(retry_after).await;
                     self.store_response(
                         album_id,
                         user_id,
@@ -922,13 +999,14 @@ impl MusicBrainzService {
                 }
                 Err(message) => {
                     let retry_after = Duration::from_secs(1);
+                    self.record_global_retry(retry_after).await;
                     self.store_response(
                         album_id,
                         user_id,
                         &logical,
                         CacheKind::Transient,
                         0,
-                        message.as_bytes().to_vec(),
+                        Vec::new(),
                         source_url.clone(),
                         source_url.clone(),
                         &variant,
@@ -2347,7 +2425,7 @@ impl MusicBrainzService {
         .bind(state)
         .bind(format_timestamp(self.now()))
         .bind(error)
-        .bind(retry.map(|duration| duration.as_secs() as i64))
+        .bind(retry.map(|duration| duration.as_secs_f64().ceil() as i64))
         .bind(run_id)
         .execute(self.pool())
         .await?;
