@@ -69,6 +69,7 @@ struct ExtractedMetadata {
     fidelity_rank: i64,
     content_sha256: String,
     identifier_observations: Vec<TagObservation>,
+    identifier_import_complete: bool,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -88,18 +89,31 @@ struct FileSnapshot {
 }
 
 fn read_file_snapshot(path: &Path) -> Result<FileSnapshot> {
-    // One open file description supplies both the bytes and their metadata.
-    // Path replacement cannot mix two different files in one extraction.
+    read_file_snapshot_with_hook(path, || {})
+}
+
+fn read_file_snapshot_with_hook(
+    path: &Path,
+    after_read: impl FnOnce(),
+) -> Result<FileSnapshot> {
+    // Metadata is captured on both sides of the read from the same open file
+    // description. Same-length in-place writes are rejected rather than mixing
+    // old bytes with new mtime or accepting torn content.
     let mut file = fs::File::open(path)?;
+    let before = file.metadata()?;
     let mut bytes = Vec::new();
     std::io::Read::read_to_end(&mut file, &mut bytes)?;
-    let metadata = file.metadata()?;
-    if metadata.len() != bytes.len() as u64 {
-        anyhow::bail!("Media File changed while it was being read");
+    after_read();
+    let after = file.metadata()?;
+    if modified_ns(&before) != modified_ns(&after)
+        || before.len() != after.len()
+        || after.len() != bytes.len() as u64
+    {
+        anyhow::bail!("Media File changed while it was being read; snapshot rejected");
     }
     Ok(FileSnapshot {
-        file_size: metadata.len() as i64,
-        modified_ns: modified_ns(&metadata),
+        file_size: after.len() as i64,
+        modified_ns: modified_ns(&after),
         bytes,
     })
 }
@@ -299,6 +313,23 @@ async fn pause_for_tests(delay: Duration) {
     }
 }
 
+async fn mark_identifier_incomplete(
+    pool: &SqlitePool,
+    media_file_id: Option<i64>,
+    message: &str,
+) -> Result<()> {
+    if let Some(media_file_id) = media_file_id {
+        sqlx::query(
+            "UPDATE media_files SET identifier_version = 2, identity_diagnostic = ? WHERE id = ?",
+        )
+        .bind(message)
+        .bind(media_file_id)
+        .execute(pool)
+        .await?;
+    }
+    Ok(())
+}
+
 async fn process_audio_file(
     pool: &SqlitePool,
     music_dir: &Path,
@@ -339,7 +370,7 @@ async fn process_audio_file(
         && *existing_size == file_size
         && *existing_modified == modified_ns
         && *genres_version > 0
-        && *identifier_version > 0
+        && *identifier_version == 1
     {
         summary.unchanged += 1;
         seen_paths.insert(relative);
@@ -356,8 +387,10 @@ async fn process_audio_file(
     {
         Ok(snapshot) => snapshot,
         Err(error) => {
+            let message = format!("{error:#}");
+            mark_identifier_incomplete(pool, existing.as_ref().map(|row| row.0), &message).await?;
             summary.skipped += 1;
-            batch.errors.push((relative, format!("{error:#}")));
+            batch.errors.push((relative, message));
             return Ok(());
         }
     };
@@ -379,11 +412,19 @@ async fn process_audio_file(
     {
         Ok(extracted) => extracted,
         Err(error) => {
+            let message = format!("{error:#}");
+            mark_identifier_incomplete(pool, existing.as_ref().map(|row| row.0), &message).await?;
             summary.skipped += 1;
-            batch.errors.push((relative, format!("{error:#}")));
+            batch.errors.push((relative, message));
             return Ok(());
         }
     };
+    if !extracted.identifier_import_complete {
+        batch.errors.push((
+            relative.clone(),
+            "identifier import incomplete; previous observations are preserved where present".into(),
+        ));
+    }
 
     batch.media_files.push(PendingMediaFile {
         relative_path: relative,

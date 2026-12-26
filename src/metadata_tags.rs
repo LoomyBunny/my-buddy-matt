@@ -93,26 +93,38 @@ pub struct TagObservation {
     pub validation_error: Option<String>,
 }
 
+pub struct TagImport {
+    pub observations: Vec<TagObservation>,
+    pub complete: bool,
+}
+
 pub fn extract_identifier_observations(
     bytes: &[u8],
     file_type: FileType,
     tagged_file: &TaggedFile,
-) -> Result<Vec<TagObservation>> {
+) -> Result<TagImport> {
     let mut observations = Vec::new();
+    let mut complete = true;
     let id3_offset = find_id3_header(bytes, file_type);
-    if let Some(offset) = id3_offset
-        && let Err(error) = parse_id3_tag(bytes, offset, &mut observations)
-    {
-        tracing::warn!(%error, "ID3 identifier import continued after a malformed frame");
+    if let Some(offset) = id3_offset {
+        match parse_id3_tag(bytes, offset, &mut observations) {
+            Ok(frame_complete) => complete &= frame_complete,
+            Err(error) => {
+                complete = false;
+                tracing::warn!(%error, "ID3 identifier import continued after a malformed frame");
+            }
+        }
     }
     match file_type {
         FileType::Flac => {
             if let Err(error) = collect_flac_comments(bytes, id3_offset, &mut observations) {
+                complete = false;
                 tracing::warn!(%error, "continuing after malformed FLAC Vorbis comments");
             }
         }
         FileType::Vorbis | FileType::Opus | FileType::Speex => {
             if let Err(error) = collect_ogg_comments(file_type, bytes, &mut observations) {
+                complete = false;
                 tracing::warn!(%error, "continuing after malformed Ogg Vorbis comments");
             }
         }
@@ -128,7 +140,10 @@ pub fn extract_identifier_observations(
             collect_generic(tag, &mut observations);
         }
     }
-    Ok(observations)
+    Ok(TagImport {
+        observations,
+        complete,
+    })
 }
 
 fn collect_flac_comments(
@@ -498,7 +513,8 @@ fn valid_id3_header(bytes: &[u8], offset: usize) -> bool {
     offset + 10 + syncsafe(&header[6..10]) as usize <= bytes.len()
 }
 
-fn parse_id3_tag(bytes: &[u8], offset: usize, output: &mut Vec<TagObservation>) -> Result<()> {
+fn parse_id3_tag(bytes: &[u8], offset: usize, output: &mut Vec<TagObservation>) -> Result<bool> {
+    let mut complete = true;
     let header = bytes
         .get(offset..offset + 10)
         .ok_or_else(|| anyhow!("truncated ID3 header"))?;
@@ -525,6 +541,7 @@ fn parse_id3_tag(bytes: &[u8], offset: usize, output: &mut Vec<TagObservation>) 
     while cursor < data.len() {
         let header_len = if major == 2 { 6 } else { 10 };
         if cursor + header_len > data.len() {
+            complete = false;
             break;
         }
         let frame_header = &data[cursor..cursor + header_len];
@@ -533,10 +550,12 @@ fn parse_id3_tag(bytes: &[u8], offset: usize, output: &mut Vec<TagObservation>) 
         }
         let id_len = if major == 2 { 3 } else { 4 };
         let Ok(id) = std::str::from_utf8(&frame_header[..id_len]) else {
+            complete = false;
             tracing::warn!("stopping ID3 import at a non-ASCII frame identifier");
             break;
         };
         if !id.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+            complete = false;
             break;
         }
         let size_at = cursor + id_len;
@@ -563,6 +582,7 @@ fn parse_id3_tag(bytes: &[u8], offset: usize, output: &mut Vec<TagObservation>) 
         let content = match prepare_frame_content(major, format_flags, content) {
             Ok(content) => content,
             Err(error) => {
+                complete = false;
                 let diagnostic = error.to_string();
                 push_unparsed(output, id, content, &diagnostic);
                 tracing::warn!(%error, frame = id, "preserving unsupported ID3 frame as a diagnostic");
@@ -580,11 +600,12 @@ fn parse_id3_tag(bytes: &[u8], offset: usize, output: &mut Vec<TagObservation>) 
             _ => Ok(()),
         };
         if let Err(error) = result {
+            complete = false;
             tracing::warn!(%error, frame = id, "continuing after malformed ID3 frame content");
         }
         cursor = frame_end;
     }
-    Ok(())
+    Ok(complete)
 }
 
 fn prepare_frame_content(major: u8, format_flags: u8, content: &[u8]) -> Result<Cow<'_, [u8]>> {
