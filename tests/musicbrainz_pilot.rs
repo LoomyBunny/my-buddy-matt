@@ -4307,7 +4307,7 @@ while [ "$#" -gt 0 ]; do
     *) shift;;
   esac
 done
-printf 'HTTP/1.1 200 OK\r\n\r\n' > "$header"
+printf 'HTTP/1.1 200 OK\r\nRetry-After: 0\r\n\r\n' > "$header"
 printf '{}' > "$body"
 printf 'not-a-status\nhttps://musicbrainz.test/invalid-status\n'
 exit 0
@@ -4317,9 +4317,14 @@ exit 0
     let mut permissions = std::fs::metadata(&invalid_script).unwrap().permissions();
     permissions.set_mode(0o700);
     std::fs::set_permissions(&invalid_script, permissions).unwrap();
-    let invalid = CurlTransport::new(invalid_script.to_string_lossy().into_owned())
-        .get(request)
-        .unwrap();
+    let invalid_transport = Arc::new(CurlTransport::new(
+        invalid_script.to_string_lossy().into_owned(),
+    ));
+    let invalid = invalid_transport.get(request).unwrap();
+    assert_eq!(
+        invalid.status, 200,
+        "available header status must survive invalid write-out metadata"
+    );
     assert!(
         invalid
             .transport_error
@@ -4327,5 +4332,41 @@ exit 0
             .unwrap_or_default()
             .contains("status"),
         "invalid curl status metadata was silently accepted: {invalid:?}"
+    );
+
+    let invalid_service = fixture.service(
+        invalid_transport,
+        Arc::new(FakeClock::new()),
+        Duration::ZERO,
+    );
+    let invalid_result = invalid_service
+        .cache_supplementary(
+            fixture.album_id,
+            fixture.host_id,
+            SupplementaryEntity::Release,
+            RELEASE,
+            false,
+        )
+        .await;
+    assert!(matches!(
+        invalid_result,
+        Err(MusicBrainzError::Transient { .. })
+    ));
+    let stored = sqlx::query_as::<_, (i64, String, String)>(
+        "SELECT http_status, response_kind, provenance_json \
+         FROM musicbrainz_raw_responses ORDER BY version DESC LIMIT 1",
+    )
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    assert_eq!(stored.0, 200, "stored response lost the available status");
+    assert_eq!(stored.1, "transient");
+    let stored_provenance: Value = serde_json::from_str(&stored.2).unwrap();
+    assert!(
+        stored_provenance["transport_error"]
+            .as_str()
+            .unwrap()
+            .contains("status"),
+        "{stored_provenance}"
     );
 }

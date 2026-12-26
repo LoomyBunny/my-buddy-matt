@@ -154,7 +154,7 @@ impl MusicBrainzTransport for CurlTransport {
         cleanup((|| {
             let metadata = String::from_utf8_lossy(&output.stdout);
             let mut lines = metadata.lines();
-            let status = match lines.next() {
+            let mut status = match lines.next() {
                 Some(value) => match value.parse::<u16>() {
                     Ok(status) if status != 0 => status,
                     Ok(_) => {
@@ -210,6 +210,20 @@ impl MusicBrainzTransport for CurlTransport {
                     Vec::new()
                 }
             };
+            let header_status = parse_curl_status(&raw_headers);
+            match (status, header_status) {
+                (0, Some(recovered)) => status = recovered,
+                (current, Some(recovered)) if current != recovered => {
+                    record_transport_error(
+                        &mut transport_error,
+                        format!(
+                            "curl status metadata mismatch: write-out {current}, header dump {recovered}"
+                        ),
+                    );
+                    status = recovered;
+                }
+                _ => {}
+            }
             let response_started = status != 0 || !raw_headers.is_empty() || !body.is_empty();
             if let Some(error) = transport_error.clone()
                 && !response_started
@@ -235,6 +249,24 @@ fn record_transport_error(slot: &mut Option<String>, message: String) {
     } else {
         *slot = Some(message);
     }
+}
+
+fn parse_curl_status(raw: &[u8]) -> Option<u16> {
+    String::from_utf8_lossy(raw)
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            let version = parts.next()?;
+            if !version.starts_with("HTTP/") {
+                return None;
+            }
+            parts
+                .next()?
+                .parse::<u16>()
+                .ok()
+                .filter(|status| *status != 0)
+        })
+        .next_back()
 }
 
 fn parse_curl_headers(raw: &str) -> Vec<(String, String)> {

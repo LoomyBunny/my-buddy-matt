@@ -1021,8 +1021,15 @@ async fn get_or_create_album(
 }
 
 fn read_directory(dir: &Path) -> std::io::Result<Vec<DirectoryItem>> {
+    Ok(collect_directory_entries(dir, fs::read_dir(dir)?))
+}
+
+fn collect_directory_entries(
+    dir: &Path,
+    entries: impl IntoIterator<Item = std::io::Result<fs::DirEntry>>,
+) -> Vec<DirectoryItem> {
     let mut items = Vec::new();
-    for entry in fs::read_dir(dir)? {
+    for entry in entries {
         let entry = match entry {
             Ok(entry) => entry,
             Err(error) => {
@@ -1044,7 +1051,7 @@ fn read_directory(dir: &Path) -> std::io::Result<Vec<DirectoryItem>> {
         }
     }
     items.sort_by(|left, right| left.path().cmp(right.path()));
-    Ok(items)
+    items
 }
 
 fn relative_path(root: &Path, path: &Path) -> String {
@@ -1331,6 +1338,53 @@ mod tests {
         tag.insert_text(ItemKey::MusicBrainzRecordingId, recording.to_string());
         tagged.insert_tag(tag);
         tagged.save_to_path(path, WriteOptions::default()).unwrap();
+    }
+
+    #[test]
+    fn directory_entry_not_found_retains_accumulated_and_later_siblings() {
+        let temp = tempfile::tempdir().unwrap();
+        let first = temp.path().join("a.flac");
+        let second = temp.path().join("b.flac");
+        fs::write(&first, b"first").unwrap();
+        fs::write(&second, b"second").unwrap();
+        let mut entries = fs::read_dir(temp.path())
+            .unwrap()
+            .collect::<std::io::Result<Vec<_>>>()
+            .unwrap();
+        entries.sort_by_key(|entry| entry.path());
+        assert_eq!(entries.len(), 2);
+        let second_entry = entries.pop().unwrap();
+        let first_entry = entries.pop().unwrap();
+
+        let items = collect_directory_entries(
+            temp.path(),
+            vec![
+                Ok(first_entry),
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "injected mid-iteration removal",
+                )),
+                Ok(second_entry),
+            ],
+        );
+        let audio: Vec<PathBuf> = items
+            .iter()
+            .filter_map(|item| match item {
+                DirectoryItem::AudioFile(path) => Some(path.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(audio, vec![first, second]);
+        let errors: Vec<_> = items
+            .iter()
+            .filter_map(|item| match item {
+                DirectoryItem::Error(path, error) => Some((path, error)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].0.as_path(), temp.path());
+        assert_eq!(errors[0].1.kind(), std::io::ErrorKind::NotFound);
     }
 
     #[test]
