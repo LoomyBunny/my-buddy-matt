@@ -6,7 +6,7 @@
 <section class="musicbrainz-pilot" data-album-id="{{ album_id }}">
   <h2>MusicBrainz / Picard pilot: {{ album.title }}</h2>
   <p>One explicitly selected Album per run. Embedded identifiers are <strong>declared advisory evidence</strong>, not Track Identity. Media Files are never modified. GET pages and the baseline API perform no network requests.</p>
-  {% if let Some(message) = notice %}<p role="status" class="notice">{{ message }}</p>{% endif %}
+  {% if let Some(message) = notice.as_ref() %}<p role="status" class="notice">{{ message }}</p>{% endif %}
 
   <h3>Offline baseline</h3>
   <dl>
@@ -60,8 +60,7 @@
     <button type="submit">Explicitly purge this Album's cached responses and verification</button>
   </form>
 
-  {% match baseline.verification %}
-  {% when Some with (verification) %}
+  {% if let Some(verification) = baseline.verification.as_ref() %}
   <section class="verification" data-state="{{ verification.state }}">
     <h4>Verification state: {{ verification.state }}</h4>
     <p>Release MBID: <code>{{ verification.release_mbid }}</code></p>
@@ -86,8 +85,8 @@
       </tr>{% endfor %}</tbody>
     </table>
   </section>
-  {% when None %}<p>No online verification has been confirmed. Local declarations remain advisory.</p>
-  {% endmatch %}
+  {% else %}<p>No online verification has been confirmed. Local declarations remain advisory.</p>
+  {% endif %}
 
   <h3>Explicit candidate alternative</h3>
   <form method="post" action="/albums/{{ album_id }}/musicbrainz/search">

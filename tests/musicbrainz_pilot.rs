@@ -7,9 +7,8 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 use my_buddy_matt::mixes::{MixCache, MixWeights};
 use my_buddy_matt::musicbrainz::{
-    CORE_LICENSE_CLASS, CORE_LICENSE_URL, Clock, MIN_REQUEST_INTERVAL, MusicBrainzError,
-    MusicBrainzService, MusicBrainzTransport, SupplementaryEntity, TransportRequest,
-    TransportResponse, USER_AGENT,
+    Clock, MIN_REQUEST_INTERVAL, MusicBrainzError, MusicBrainzService, MusicBrainzTransport,
+    SupplementaryEntity, TransportRequest, TransportResponse, USER_AGENT,
 };
 use my_buddy_matt::playback::{self, FullListenRequest};
 use my_buddy_matt::routes::{AppState, DailyArtistsCache};

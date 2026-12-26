@@ -2,8 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::process::Command;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
@@ -425,7 +425,7 @@ impl RawResponseRow {
                 "not_found" => CacheKind::NotFound,
                 "transient" => CacheKind::Transient,
                 "redirect" => CacheKind::Redirect,
-                other => bail("unknown raw cache response kind", other)?,
+                other => return Err(anyhow!("unknown raw cache response kind {other}")),
             },
             status: self.http_status as u16,
             body: self.raw_body,
@@ -444,10 +444,6 @@ impl RawResponseRow {
             modification: self.modification,
         })
     }
-}
-
-fn bail(context: &str, value: &str) -> anyhow::Error {
-    anyhow!("{context}: {value}")
 }
 
 #[derive(Debug, Clone)]
@@ -657,10 +653,25 @@ impl MusicBrainzService {
             CacheKind::Success => Ok(response),
             CacheKind::Redirect => Err(FetchFailure::Redirect(response)),
             CacheKind::NotFound => Err(FetchFailure::NotFound(response)),
-            CacheKind::Transient => Err(FetchFailure::Transient {
-                message: "MusicBrainz asked us to wait before retrying".into(),
-                retry_after: remaining_duration(response.expires_at, now),
-            }),
+            CacheKind::Transient => {
+                let message = if response.status == 0 {
+                    "MusicBrainz transport failed; wait before retrying".to_string()
+                } else {
+                    format!(
+                        "MusicBrainz returned HTTP {}; wait before retrying",
+                        response.status
+                    )
+                };
+                let retry_after = if response.expires_at.is_some() {
+                    remaining_duration(response.expires_at, now)
+                } else {
+                    Duration::from_secs(response.retry_after_seconds.unwrap_or(1).max(0) as u64)
+                };
+                Err(FetchFailure::Transient {
+                    message,
+                    retry_after,
+                })
+            }
         }
     }
 
@@ -1451,7 +1462,7 @@ impl MusicBrainzService {
             });
         }
         Ok(Baseline {
-            album_id,
+            album_id: album.id,
             generated_at: format_timestamp(self.now()),
             advisory_state: "declared",
             track_count: album.tracks.len() as i64,
@@ -2638,11 +2649,18 @@ impl MusicBrainzService {
                         ));
                     }
                     match serde_json::from_slice::<ArtistSummary>(&response.body) {
-                        Ok(artist) if artist.id.eq_ignore_ascii_case(&artist_id) => {}
-                        Ok(artist) => entity_issues.push(format!(
-                            "Artist entity mismatch: requested {artist_id}, received {}",
-                            artist.id
-                        )),
+                        Ok(artist) => {
+                            if !artist.id.eq_ignore_ascii_case(&artist_id) {
+                                entity_issues.push(format!(
+                                    "Artist entity mismatch: requested {artist_id}, received {}",
+                                    artist.id
+                                ));
+                            }
+                            if artist.name.trim().is_empty() {
+                                entity_issues
+                                    .push(format!("Artist {artist_id} has an empty core name"));
+                            }
+                        }
                         Err(error) => entity_issues
                             .push(format!("Could not parse Artist {artist_id}: {error}")),
                     }

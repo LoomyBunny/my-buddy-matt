@@ -307,7 +307,9 @@ fn find_id3_header(bytes: &[u8], file_type: FileType) -> Option<usize> {
     }
     bytes
         .windows(10)
-        .position(|window| window.starts_with(b"ID3") && valid_id3_header(window, 0))
+        .enumerate()
+        .find(|(offset, window)| window.starts_with(b"ID3") && valid_id3_header(bytes, *offset))
+        .map(|(offset, _)| offset)
 }
 
 fn valid_id3_header(bytes: &[u8], offset: usize) -> bool {
