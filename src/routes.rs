@@ -962,6 +962,7 @@ async fn verify_album_musicbrainz(
     headers: HeaderMap,
     Form(form): Form<VerifyMusicBrainzForm>,
 ) -> Result<Response, Response> {
+    require_explicit_musicbrainz_action(&headers)?;
     let host = load_host(&state.pool).await?;
     state
         .musicbrainz
@@ -982,6 +983,7 @@ async fn refresh_album_musicbrainz(
     Path(id): Path<i64>,
     headers: HeaderMap,
 ) -> Result<Response, Response> {
+    require_explicit_musicbrainz_action(&headers)?;
     let host = load_host(&state.pool).await?;
     let current = state
         .musicbrainz
@@ -1013,6 +1015,7 @@ async fn search_album_musicbrainz(
     headers: HeaderMap,
     Form(form): Form<SearchMusicBrainzForm>,
 ) -> Result<Response, Response> {
+    require_explicit_musicbrainz_action(&headers)?;
     let host = load_host(&state.pool).await?;
     state
         .musicbrainz
@@ -1034,6 +1037,7 @@ async fn confirm_album_musicbrainz(
     headers: HeaderMap,
     Form(form): Form<ConfirmMusicBrainzForm>,
 ) -> Result<Response, Response> {
+    require_explicit_musicbrainz_action(&headers)?;
     let host = load_host(&state.pool).await?;
     state
         .musicbrainz
@@ -1052,7 +1056,9 @@ async fn confirm_album_musicbrainz(
 async fn reject_album_musicbrainz_candidate(
     State(state): State<Arc<AppState>>,
     Path((id, mbid)): Path<(i64, String)>,
+    headers: HeaderMap,
 ) -> Result<Redirect, Response> {
+    require_explicit_musicbrainz_action(&headers)?;
     let host = load_host(&state.pool).await?;
     state
         .musicbrainz
@@ -1065,7 +1071,9 @@ async fn reject_album_musicbrainz_candidate(
 async fn purge_album_musicbrainz(
     State(state): State<Arc<AppState>>,
     Path(id): Path<i64>,
+    headers: HeaderMap,
 ) -> Result<Redirect, Response> {
+    require_explicit_musicbrainz_action(&headers)?;
     state
         .musicbrainz
         .purge(id)
@@ -1080,6 +1088,7 @@ async fn cache_album_musicbrainz_supplementary(
     headers: HeaderMap,
     Form(form): Form<SupplementaryMusicBrainzForm>,
 ) -> Result<Response, Response> {
+    require_explicit_musicbrainz_action(&headers)?;
     let host = load_host(&state.pool).await?;
     let entity = match form.entity_type.as_deref().unwrap_or("release") {
         "release" => musicbrainz::SupplementaryEntity::Release,
@@ -1107,6 +1116,66 @@ async fn credits_page(
     })
 }
 
+fn require_explicit_musicbrainz_action(headers: &HeaderMap) -> Result<(), Response> {
+    let same_origin = headers
+        .get("sec-fetch-site")
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.eq_ignore_ascii_case("same-origin"))
+        .unwrap_or(false);
+    let origin = headers
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok());
+    let host = headers
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok());
+    if !same_origin
+        || !origin
+            .zip(host)
+            .map(|(origin, host)| origin_matches_host(origin, host))
+            .unwrap_or(false)
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "explicit same-origin User action required",
+        )
+            .into_response());
+    }
+    Ok(())
+}
+
+fn origin_matches_host(origin: &str, host: &str) -> bool {
+    let Some((scheme, rest)) = origin.split_once("://") else {
+        return false;
+    };
+    if !matches!(scheme, "http" | "https")
+        || rest.contains('@')
+        || rest.chars().any(char::is_whitespace)
+    {
+        return false;
+    }
+    let mut parts = rest.splitn(2, '/');
+    let authority = parts.next().unwrap_or_default();
+    if parts.next().is_some_and(|path| !path.is_empty()) || authority.is_empty() {
+        return false;
+    }
+    normalize_authority(scheme, authority) == normalize_authority(scheme, host)
+}
+
+fn normalize_authority(scheme: &str, authority: &str) -> String {
+    let authority = authority.to_ascii_lowercase();
+    match scheme {
+        "http" => authority
+            .strip_suffix(":80")
+            .unwrap_or(&authority)
+            .to_string(),
+        "https" => authority
+            .strip_suffix(":443")
+            .unwrap_or(&authority)
+            .to_string(),
+        _ => authority,
+    }
+}
+
 fn musicbrainz_error_response(error: musicbrainz::MusicBrainzError) -> Response {
     match error {
         musicbrainz::MusicBrainzError::Invalid(message) => {
@@ -1125,8 +1194,10 @@ fn musicbrainz_error_response(error: musicbrainz::MusicBrainzError) -> Response 
             let mut response = (StatusCode::SERVICE_UNAVAILABLE, message).into_response();
             response.headers_mut().insert(
                 header::RETRY_AFTER,
-                header::HeaderValue::from_str(&retry_after.as_secs().max(1).to_string())
-                    .unwrap_or_else(|_| header::HeaderValue::from_static("1")),
+                header::HeaderValue::from_str(
+                    &(retry_after.as_secs_f64().ceil().max(1.0) as u64).to_string(),
+                )
+                .unwrap_or_else(|_| header::HeaderValue::from_static("1")),
             );
             response
         }

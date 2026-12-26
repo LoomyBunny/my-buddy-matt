@@ -37,6 +37,8 @@ const RAW_MODIFICATION: &str =
     "None; the raw response body is retained byte-for-byte in app-owned storage.";
 const SUPPLEMENTARY_MODIFICATION: &str = "None; raw response retained byte-for-byte. Supplementary fields are not extracted, displayed, or used in Mixes or recommendations.";
 const DERIVED_MODIFICATION: &str = "Core fields only were normalized for exact comparison. Raw responses and local Tags, Track Identity, Full Listens, Playback Sessions, Mix Plays, saved Mixes, and Media Files are unchanged.";
+const TRANSPORT_ERROR_MODIFICATION: &str = "No HTTP response was received. raw_body is empty; the locally generated error is recorded only in provenance_json.transport_error.";
+const SEARCH_SUPPLEMENTARY_MODIFICATION: &str = "Raw search response contains derived or supplementary fields and is retained under CC BY-NC-SA 3.0. Those fields are unused and undisplayed; only explicit core candidate fields are read.";
 
 pub trait MusicBrainzTransport: Send + Sync + 'static {
     fn get(&self, request: TransportRequest) -> std::result::Result<TransportResponse, String>;
@@ -181,6 +183,12 @@ struct ServiceInner {
     user_agent: String,
     serializer: RequestSerializer,
     run_lock: Mutex<()>,
+    retry_state: Mutex<RetryState>,
+}
+
+#[derive(Default)]
+struct RetryState {
+    next_attempt: Option<tokio::time::Instant>,
 }
 
 struct RequestSerializer {
@@ -252,6 +260,7 @@ impl MusicBrainzService {
                 user_agent,
                 serializer: RequestSerializer::new(interval),
                 run_lock: Mutex::new(()),
+                retry_state: Mutex::new(RetryState::default()),
             }),
         }
     }
@@ -261,6 +270,26 @@ impl MusicBrainzService {
     }
     fn pool(&self) -> &SqlitePool {
         &self.inner.pool
+    }
+
+    async fn global_retry_delay(&self) -> Option<Duration> {
+        let state = self.inner.retry_state.lock().await;
+        state.next_attempt.and_then(|next| {
+            let remaining = next.saturating_duration_since(tokio::time::Instant::now());
+            (!remaining.is_zero()).then_some(remaining)
+        })
+    }
+
+    async fn record_global_retry(&self, delay: Duration) {
+        let mut state = self.inner.retry_state.lock().await;
+        let candidate = tokio::time::Instant::now() + delay;
+        if state
+            .next_attempt
+            .map(|current| candidate > current)
+            .unwrap_or(true)
+        {
+            state.next_attempt = Some(candidate);
+        }
     }
 }
 
@@ -446,6 +475,13 @@ impl RawResponseRow {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ResponseLicense {
+    class: &'static str,
+    url: &'static str,
+    modification: &'static str,
+}
+
 #[derive(Debug, Clone)]
 struct RequestVariant {
     cache_key: String,
@@ -503,7 +539,9 @@ impl RequestVariant {
     }
 
     fn search(query: &str) -> Self {
-        let digest = Sha256::digest(normalize_component(query).as_bytes());
+        // Lucene operators and field values are case-sensitive. Never case-fold
+        // distinct searches into one raw-cache variant.
+        let digest = Sha256::digest(query.as_bytes());
         Self {
             cache_key: format!("release-search-v1:{digest:x}"),
             query: format!("query={}&fmt=json", percent_encode(query)),
@@ -511,6 +549,46 @@ impl RequestVariant {
             license_url: CORE_LICENSE_URL,
             modification: RAW_MODIFICATION,
         }
+    }
+
+    fn license_for_response(
+        &self,
+        key: &CacheKey,
+        body: &[u8],
+        transport_error: Option<&str>,
+    ) -> ResponseLicense {
+        let mut license = ResponseLicense {
+            class: self.license_class,
+            url: self.license_url,
+            modification: self.modification,
+        };
+        if key.entity_type == EntityType::ReleaseSearch.as_str() {
+            let supplementary = serde_json::from_slice::<Value>(body)
+                .map(|value| contains_supplementary_field(&value))
+                .unwrap_or(true);
+            if supplementary {
+                license.class = SUPPLEMENTARY_LICENSE_CLASS;
+                license.url = SUPPLEMENTARY_LICENSE_URL;
+                license.modification = SEARCH_SUPPLEMENTARY_MODIFICATION;
+            }
+        }
+        if transport_error.is_some() {
+            license.modification = TRANSPORT_ERROR_MODIFICATION;
+        }
+        license
+    }
+}
+
+fn contains_supplementary_field(value: &Value) -> bool {
+    match value {
+        Value::Object(object) => object.iter().any(|(key, value)| {
+            matches!(
+                key.as_str(),
+                "tags" | "genres" | "ratings" | "rating" | "annotation" | "annotations" | "score"
+            ) || contains_supplementary_field(value)
+        }),
+        Value::Array(values) => values.iter().any(contains_supplementary_field),
+        _ => false,
     }
 }
 
@@ -718,13 +796,14 @@ impl MusicBrainzService {
             ..logical.clone()
         };
         let redirected = final_url != source_url;
+        let license = variant.license_for_response(logical, &body, transport_error);
         let provenance = json!({
             "provider": PROVIDER, "entity_type": key.entity_type, "mbid": key.mbid,
             "request_variant": key.request_variant, "version": version,
             "source_url": source_url, "final_url": final_url,
-            "fetched_at": format_timestamp(fetched_at), "license_class": variant.license_class,
-            "license_url": variant.license_url, "redirected": redirected,
-            "modification": variant.modification, "user_id": user_id,
+            "fetched_at": format_timestamp(fetched_at), "license_class": license.class,
+            "license_url": license.url, "redirected": redirected,
+            "modification": license.modification, "user_id": user_id,
             "user_agent": self.inner.user_agent, "transport_error": transport_error,
             "supplementary_product_use": "unused-and-undisplayed",
         });
@@ -747,11 +826,11 @@ impl MusicBrainzService {
         .bind(&final_url)
         .bind(format_timestamp(fetched_at))
         .bind(expires_at.map(format_timestamp))
-        .bind(retry_after.map(|duration| duration.as_secs() as i64))
-        .bind(variant.license_class)
-        .bind(variant.license_url)
+        .bind(retry_after.map(|duration| duration.as_secs_f64().ceil() as i64))
+        .bind(license.class)
+        .bind(license.url)
         .bind(redirected)
-        .bind(variant.modification)
+        .bind(license.modification)
         .bind(provenance.to_string())
         .execute(&mut *tx)
         .await?;
@@ -766,11 +845,11 @@ impl MusicBrainzService {
             final_url,
             fetched_at,
             expires_at,
-            retry_after_seconds: retry_after.map(|duration| duration.as_secs() as i64),
-            license_class: variant.license_class.into(),
-            license_url: variant.license_url.into(),
+            retry_after_seconds: retry_after.map(|duration| duration.as_secs_f64().ceil() as i64),
+            license_class: license.class.into(),
+            license_url: license.url.into(),
             redirected,
-            modification: variant.modification.into(),
+            modification: license.modification.into(),
         })
     }
 
@@ -787,40 +866,37 @@ impl MusicBrainzService {
         let source_url = self.source_url(entity, &logical, &variant);
         let now = self.now();
 
-        if refresh {
-            // Honor an active Retry-After even on explicit refresh. Other kinds
-            // are bypassed by creating a new version only for this Album.
-            if let Some(latest) = self.linked_versions(album_id, &logical).await?.first()
-                && latest.kind == CacheKind::Transient
-                && Self::usable(latest, now)
-            {
+        let linked = self.linked_versions(album_id, &logical).await?;
+        if let Some(latest) = linked.first() {
+            if refresh {
+                // Refresh honors the current generation's active Retry-After but
+                // never falls back to an older success after that generation expires.
+                if latest.kind == CacheKind::Transient && Self::usable(latest, now) {
+                    return Self::cache_result(latest.clone(), now);
+                }
+            } else if Self::usable(latest, now) {
+                // Only the current linked generation represents this Album. An
+                // expired negative/transient generation must fetch, not resurrect v1.
                 return Self::cache_result(latest.clone(), now);
             }
-        } else {
-            // A linked version always wins over newer global versions, preserving
-            // this Album's offline result when another Album refreshes.
-            if let Some(cached) = self
-                .linked_versions(album_id, &logical)
-                .await?
-                .into_iter()
-                .find(|response| Self::usable(response, now))
+        } else if !refresh {
+            // A new Album may share only the latest global generation. Every kind,
+            // including transient, is linked before returning for attribution/purge.
+            if let Some(latest) = self.global_versions(&logical).await?.first()
+                && Self::usable(latest, now)
             {
-                return Self::cache_result(cached, now);
-            }
-            // New Albums may share a usable global version. Every kind, including
-            // transient, is linked before returning so attribution/purge is complete.
-            if let Some(cached) = self
-                .global_versions(&logical)
-                .await?
-                .into_iter()
-                .find(|response| Self::usable(response, now))
-            {
-                self.link_existing(album_id, &cached.key).await?;
-                return Self::cache_result(cached, now);
+                self.link_existing(album_id, &latest.key).await?;
+                return Self::cache_result(latest.clone(), now);
             }
         }
 
         for attempt in 0..2 {
+            if let Some(retry_after) = self.global_retry_delay().await {
+                return Err(FetchFailure::Transient {
+                    message: "MusicBrainz Retry-After is active across Albums and entities".into(),
+                    retry_after,
+                });
+            }
             let request = TransportRequest {
                 url: source_url.clone(),
                 user_agent: self.inner.user_agent.clone(),
@@ -891,6 +967,7 @@ impl MusicBrainzService {
                 }
                 Ok(response) if response.status == 429 || response.status >= 500 => {
                     let retry_after = retry_after(&response, now);
+                    self.record_global_retry(retry_after).await;
                     self.store_response(
                         album_id,
                         user_id,
@@ -922,13 +999,14 @@ impl MusicBrainzService {
                 }
                 Err(message) => {
                     let retry_after = Duration::from_secs(1);
+                    self.record_global_retry(retry_after).await;
                     self.store_response(
                         album_id,
                         user_id,
                         &logical,
                         CacheKind::Transient,
                         0,
-                        message.as_bytes().to_vec(),
+                        Vec::new(),
                         source_url.clone(),
                         source_url.clone(),
                         &variant,
@@ -1033,6 +1111,8 @@ pub struct Baseline {
     pub advisory_state: &'static str,
     pub track_count: i64,
     pub media_file_count: i64,
+    pub identifier_imported_file_count: i64,
+    pub identifier_pending_file_count: i64,
     pub tracks_with_full_listens: i64,
     pub full_listen_count: i64,
     pub playback_session_count: i64,
@@ -1057,7 +1137,8 @@ pub struct BaselineFile {
     pub file_size: i64,
     pub modified_ns: i64,
     pub content_sha256: Option<String>,
-    pub scanned_at: String,
+    pub identifier_version: i64,
+    pub scanned_at: Option<String>,
     pub track_full_listen_count: i64,
     pub observations: Vec<ObservationView>,
 }
@@ -1173,7 +1254,7 @@ struct ObservationRow {
 
 impl ObservationRow {
     fn kind(&self) -> Option<IdentifierKind> {
-        identifier_kind_from_str(&self.identifier_kind)
+        IdentifierKind::from_str(&self.identifier_kind)
     }
     fn view(&self) -> ObservationView {
         ObservationView {
@@ -1415,11 +1496,12 @@ impl MusicBrainzService {
                 i64,
                 i64,
                 Option<String>,
+                i64,
                 String,
             ),
         >(
             "SELECT mf.id, mf.track_id, mf.path, t.normalized_identity_key, mf.file_size, \
-                    mf.modified_ns, mf.content_sha256, mf.updated_at \
+                    mf.modified_ns, mf.content_sha256, mf.identifier_version, mf.updated_at \
              FROM media_files mf JOIN tracks t ON t.id = mf.track_id \
              WHERE t.album_id = ? ORDER BY mf.path, mf.id",
         )
@@ -1435,6 +1517,7 @@ impl MusicBrainzService {
             file_size,
             modified_ns,
             content_sha256,
+            identifier_version,
             updated_at,
         ) in file_rows
         {
@@ -1444,10 +1527,12 @@ impl MusicBrainzService {
                 .filter(|observation| observation.media_file_id == media_file_id)
                 .cloned()
                 .collect();
-            let scanned_at = observations
-                .first()
-                .map(|o| o.scanned_at.clone())
-                .unwrap_or(updated_at);
+            let scanned_at = (identifier_version > 0).then(|| {
+                observations
+                    .first()
+                    .map(|o| o.scanned_at.clone())
+                    .unwrap_or(updated_at)
+            });
             observations.sort_by_key(|observation| observation.value_order);
             files.push(BaselineFile {
                 media_file_id,
@@ -1457,17 +1542,25 @@ impl MusicBrainzService {
                 file_size,
                 modified_ns,
                 content_sha256,
+                identifier_version,
                 scanned_at,
                 track_full_listen_count: listen_counts.get(&track_id).copied().unwrap_or(0),
                 observations: observations.iter().map(ObservationRow::view).collect(),
             });
         }
+        let identifier_imported_file_count = files
+            .iter()
+            .filter(|file| file.identifier_version > 0)
+            .count() as i64;
+        let identifier_pending_file_count = files.len() as i64 - identifier_imported_file_count;
         Ok(Baseline {
             album_id: album.id,
             generated_at: format_timestamp(self.now()),
             advisory_state: "declared",
             track_count: album.tracks.len() as i64,
             media_file_count: files.len() as i64,
+            identifier_imported_file_count,
+            identifier_pending_file_count,
             tracks_with_full_listens,
             full_listen_count,
             playback_session_count,
@@ -1630,24 +1723,6 @@ fn parse_core_fields(value: &str) -> Vec<CoreFieldView> {
         .unwrap_or_default()
 }
 
-fn identifier_kind_from_str(value: &str) -> Option<IdentifierKind> {
-    Some(match value {
-        "recording" => IdentifierKind::Recording,
-        "release_track" => IdentifierKind::ReleaseTrack,
-        "release" => IdentifierKind::Release,
-        "release_group" => IdentifierKind::ReleaseGroup,
-        "artist" => IdentifierKind::Artist,
-        "release_artist" => IdentifierKind::ReleaseArtist,
-        "work" => IdentifierKind::Work,
-        "isrc" => IdentifierKind::Isrc,
-        "barcode" => IdentifierKind::Barcode,
-        "acoustid" => IdentifierKind::AcoustId,
-        "acoustid_fingerprint" => IdentifierKind::AcoustIdFingerprint,
-        "catalog_number" => IdentifierKind::CatalogNumber,
-        _ => return None,
-    })
-}
-
 fn coverage_count(album: &LocalAlbum, predicate: impl Fn(IdentifierKind) -> bool) -> i64 {
     album
         .observations
@@ -1666,10 +1741,14 @@ fn observation_values(observations: &[ObservationRow], kind: IdentifierKind) -> 
         .iter()
         .filter(|observation| observation.is_valid && observation.kind() == Some(kind))
     {
-        let duplicate = if kind.is_mbid() {
+        let duplicate = if kind.is_mbid() || kind == IdentifierKind::AcoustId {
             values
                 .iter()
                 .any(|existing| existing.eq_ignore_ascii_case(&observation.value))
+        } else if kind == IdentifierKind::Isrc {
+            values
+                .iter()
+                .any(|existing| normalized_isrc(existing) == normalized_isrc(&observation.value))
         } else {
             values.contains(&observation.value)
         };
@@ -1681,24 +1760,28 @@ fn observation_values(observations: &[ObservationRow], kind: IdentifierKind) -> 
 }
 
 fn ordered_sequences(observations: &[ObservationRow], kind: IdentifierKind) -> Vec<Vec<String>> {
-    let mut by_file: BTreeMap<i64, Vec<(i64, String)>> = BTreeMap::new();
+    let mut by_namespace: BTreeMap<(i64, String, String), Vec<(i64, String)>> = BTreeMap::new();
     for observation in observations
         .iter()
         .filter(|observation| observation.is_valid && observation.kind() == Some(kind))
     {
-        by_file
-            .entry(observation.media_file_id)
+        by_namespace
+            .entry((
+                observation.media_file_id,
+                observation.tag_format.clone(),
+                observation.namespace.clone(),
+            ))
             .or_default()
             .push((observation.value_order, observation.value.clone()));
     }
-    by_file
+    by_namespace
         .into_values()
         .map(|mut values| {
             values.sort_by_key(|(order, _)| *order);
             values
                 .into_iter()
                 .map(|(_, value)| {
-                    if kind.is_mbid() {
+                    if kind.is_mbid() || kind == IdentifierKind::AcoustId {
                         value.to_ascii_lowercase()
                     } else {
                         value
@@ -1731,11 +1814,18 @@ fn track_declaration_conflicts(track: &LocalTrack) -> Vec<String> {
         IdentifierKind::Recording,
         IdentifierKind::ReleaseTrack,
         IdentifierKind::Release,
+        IdentifierKind::ReleaseGroup,
+        IdentifierKind::Work,
+        IdentifierKind::Isrc,
+        IdentifierKind::Barcode,
+        IdentifierKind::AcoustId,
+        IdentifierKind::AcoustIdFingerprint,
+        IdentifierKind::CatalogNumber,
     ] {
         let values = observation_values(&track.observations, kind);
         if values.len() > 1 {
             conflicts.push(format!(
-                "local Track {} declares conflicting {} MBIDs: {}",
+                "local Track {} declares conflicting {} identifiers: {}",
                 track.id,
                 kind.as_str(),
                 values.join(", ")
@@ -1760,6 +1850,16 @@ fn declaration_conflicts(album: &LocalAlbum) -> Vec<String> {
             "Album declares conflicting Release MBIDs: {}",
             releases.join(", ")
         ));
+    }
+    for kind in [IdentifierKind::Barcode, IdentifierKind::ReleaseGroup] {
+        let values = observation_values(&album.observations, kind);
+        if values.len() > 1 {
+            conflicts.push(format!(
+                "Album declares conflicting {} identifiers: {}",
+                kind.as_str(),
+                values.join(", ")
+            ));
+        }
     }
     let artists = ordered_sequences(&album.observations, IdentifierKind::ReleaseArtist);
     if artists.windows(2).any(|pair| pair[0] != pair[1]) {
@@ -1902,14 +2002,80 @@ fn remote_tracks(release: &Release) -> Vec<(i64, &ReleaseTrack)> {
     let mut tracks = Vec::new();
     for medium in &release.media {
         for track in &medium.tracks {
-            tracks.push((medium.position.unwrap_or(1), track));
+            tracks.push((medium.position.unwrap_or(0), track));
         }
     }
     tracks
 }
 
+fn credit_evidence_issues(credits: &[ArtistCredit], context: &str) -> Vec<String> {
+    let mut issues = Vec::new();
+    for credit in credits {
+        if let Err(error) = validate_mbid(&credit.artist.id) {
+            issues.push(format!("{context} has invalid Artist MBID: {error}"));
+        }
+    }
+    issues
+}
+
+fn recording_evidence_issues(recording: &Recording, context: &str) -> Vec<String> {
+    let mut issues = Vec::new();
+    if let Err(error) = validate_mbid(&recording.id) {
+        issues.push(format!("{context} has invalid Recording MBID: {error}"));
+    }
+    issues.extend(credit_evidence_issues(&recording.artist_credit, context));
+    for isrc in &recording.isrcs {
+        if let Err(error) = crate::metadata_tags::validate_identifier(IdentifierKind::Isrc, isrc) {
+            issues.push(format!("{context} has invalid ISRC: {error}"));
+        }
+    }
+    issues
+}
+
+fn release_evidence_issues(release: &Release) -> Vec<String> {
+    let mut issues = Vec::new();
+    if let Err(error) = validate_mbid(&release.id) {
+        issues.push(format!("Release has invalid MBID: {error}"));
+    }
+    issues.extend(credit_evidence_issues(&release.artist_credit, "Release"));
+    if let Some(barcode) = &release.barcode
+        && let Err(error) =
+            crate::metadata_tags::validate_identifier(IdentifierKind::Barcode, barcode)
+    {
+        issues.push(format!("Release has invalid barcode: {error}"));
+    }
+    let mut track_ids = HashSet::new();
+    let mut positions = HashSet::new();
+    for medium in &release.media {
+        let Some(disc) = medium.position else {
+            issues.push("Release medium is missing position evidence".into());
+            continue;
+        };
+        for track in &medium.tracks {
+            let context = format!("Release Track {}", track.id);
+            if let Err(error) = validate_mbid(&track.id) {
+                issues.push(format!("{context} has invalid MBID: {error}"));
+            }
+            if !track_ids.insert(track.id.to_ascii_lowercase()) {
+                issues.push(format!("duplicate Release Track MBID {}", track.id));
+            }
+            let Some(position) = track.position else {
+                issues.push(format!("{context} is missing position evidence"));
+                continue;
+            };
+            if !positions.insert((disc, position)) {
+                issues.push(format!("duplicate Release position {disc}/{position}"));
+            }
+            issues.extend(recording_evidence_issues(&track.recording, &context));
+            issues.extend(credit_evidence_issues(&track.artist_credit, &context));
+        }
+    }
+    issues
+}
+
 fn validate_exact_album(
     local: &LocalAlbum,
+    fetched_recordings: &HashMap<String, Recording>,
     release: &Release,
     requested_mbid: &str,
     redirected: bool,
@@ -1964,20 +2130,28 @@ fn validate_exact_album(
             barcodes.join(", ")
         ));
     }
-    if let (Some(declared), Some(remote)) = (barcodes.first(), release.barcode.as_deref())
-        && declared != remote
-    {
-        conflict = true;
-        evidence.push(format!(
-            "barcode mismatch: declared {declared}, Release has {remote}"
-        ));
+    if let Some(declared) = barcodes.first() {
+        match release.barcode.as_deref() {
+            Some(remote) if declared == remote => {}
+            Some(remote) => {
+                conflict = true;
+                evidence.push(format!(
+                    "barcode mismatch: declared {declared}, Release has {remote}"
+                ));
+            }
+            None => {
+                conflict = true;
+                evidence.push(format!(
+                    "barcode {declared} is declared locally but missing from the exact Release"
+                ));
+            }
+        }
     }
-    if let Some(declared) =
-        ordered_sequences(&local.observations, IdentifierKind::ReleaseArtist).first()
-        && *declared != credit_ids(&release.artist_credit)
-    {
-        conflict = true;
-        evidence.push("ordered Release Artist MBIDs do not match Release credits".into());
+    for declared in ordered_sequences(&local.observations, IdentifierKind::ReleaseArtist) {
+        if declared != credit_ids(&release.artist_credit) {
+            conflict = true;
+            evidence.push("ordered Release Artist MBIDs do not match Release credits".into());
+        }
     }
 
     let remote = remote_tracks(release);
@@ -1985,6 +2159,9 @@ fn validate_exact_album(
     let mut selected_by_track: HashMap<i64, Option<usize>> = HashMap::new();
     for track in &local.tracks {
         let mut issues = track_declaration_conflicts(track);
+        if track.disc_number.is_none() || track.track_number.is_none() {
+            issues.push("local Track is missing disc/track position evidence".into());
+        }
         let declared_tracks = observation_values(&track.observations, IdentifierKind::ReleaseTrack);
         let declared_recordings =
             observation_values(&track.observations, IdentifierKind::Recording);
@@ -2015,7 +2192,7 @@ fn validate_exact_album(
                 ));
             }
         } else {
-            let disc = track.disc_number.unwrap_or(1);
+            let disc = track.disc_number.unwrap_or(0);
             let matches: Vec<usize> = remote
                 .iter()
                 .enumerate()
@@ -2038,7 +2215,7 @@ fn validate_exact_album(
         selected_by_track.insert(track.id, selected);
         if let Some(index) = selected {
             let (disc, candidate) = remote[index];
-            if candidate.position != track.track_number || disc != track.disc_number.unwrap_or(1) {
+            if candidate.position != track.track_number || disc != track.disc_number.unwrap_or(0) {
                 issues.push(format!(
                     "position mismatch: local {:?}/{:?}, Release {}/{}",
                     track.disc_number,
@@ -2085,25 +2262,34 @@ fn validate_exact_album(
                     credit_names(credits)
                 ));
             }
-            if let Some(declared) =
-                ordered_sequences(&track.observations, IdentifierKind::Artist).first()
-                && *declared != credit_ids(credits)
-            {
-                issues.push("ordered Artist MBIDs do not match exact Release Track credits".into());
+            for declared in ordered_sequences(&track.observations, IdentifierKind::Artist) {
+                if declared != credit_ids(credits) {
+                    issues.push(
+                        "ordered Artist MBIDs do not match exact Release Track credits".into(),
+                    );
+                }
             }
             for declared in observation_values(&track.observations, IdentifierKind::Isrc) {
-                if !candidate
-                    .recording
-                    .isrcs
-                    .iter()
-                    .any(|remote| normalized_isrc(remote) == normalized_isrc(&declared))
-                {
+                let matches = fetched_recordings
+                    .get(&candidate.recording.id.to_ascii_lowercase())
+                    .map(|recording| {
+                        recording
+                            .isrcs
+                            .iter()
+                            .any(|remote| normalized_isrc(remote) == normalized_isrc(&declared))
+                    })
+                    .unwrap_or(false);
+                if !matches {
                     issues.push(format!(
-                        "ISRC {declared} is absent from Recording {}",
+                        "ISRC {declared} is absent from the fetched Recording {} or its ISRC evidence is missing",
                         candidate.recording.id
                     ));
                 }
             }
+            let exact_isrcs = fetched_recordings
+                .get(&candidate.recording.id.to_ascii_lowercase())
+                .map(|recording| recording.isrcs.clone())
+                .unwrap_or_else(|| candidate.recording.isrcs.clone());
             validated.push(ValidatedTrack {
                 track_id: track.id,
                 release_track_mbid: Some(candidate.id.clone()),
@@ -2119,7 +2305,7 @@ fn validate_exact_album(
                     "recording_mbid": &candidate.recording.id, "title": &candidate.title,
                     "disc": disc, "position": candidate.position, "duration_ms": remote_duration,
                     "artist_credits": credit_display(credits), "artist_mbids": credit_ids(credits),
-                    "isrcs": &candidate.recording.isrcs,
+                    "isrcs": exact_isrcs,
                 }),
             });
         } else {
@@ -2347,7 +2533,7 @@ impl MusicBrainzService {
         .bind(state)
         .bind(format_timestamp(self.now()))
         .bind(error)
-        .bind(retry.map(|duration| duration.as_secs() as i64))
+        .bind(retry.map(|duration| duration.as_secs_f64().ceil() as i64))
         .bind(run_id)
         .execute(self.pool())
         .await?;
@@ -2456,6 +2642,15 @@ impl MusicBrainzService {
             .load_album(album_id)
             .await?
             .ok_or_else(|| MusicBrainzError::NotFound("Album not found".into()))?;
+        let local_issues = declaration_conflicts(&album);
+        if !local_issues.is_empty() {
+            // Malformed or conflicting local evidence remains an offline conflict;
+            // never discard it and fetch a sole valid-looking survivor instead.
+            let result = validation_without_release(&album, "conflict", local_issues.join("; "));
+            self.store_verification(album_id, user_id, release_mbid.unwrap_or(""), &result, None)
+                .await?;
+            return self.load_required_verification(album_id).await;
+        }
         let declared = observation_values(&album.observations, IdentifierKind::Release);
         let existing = if release_mbid.is_none() && refresh {
             self.load_verification(album_id)
@@ -2557,7 +2752,7 @@ impl MusicBrainzService {
             }
         };
 
-        let mut entity_issues = Vec::new();
+        let mut entity_issues = release_evidence_issues(&release);
         let remote = remote_tracks(&release);
         let mut recording_ids: BTreeSet<String> = remote
             .iter()
@@ -2593,7 +2788,13 @@ impl MusicBrainzService {
                             if !recording.id.eq_ignore_ascii_case(&recording_id) {
                                 entity_issues.push(format!("Recording entity mismatch: requested {recording_id}, received {}", recording.id));
                             }
-                            if let Some((_, embedded)) = remote.iter().find(|(_, track)| {
+                            entity_issues.extend(recording_evidence_issues(
+                                &recording,
+                                &format!("Fetched Recording {recording_id}"),
+                            ));
+                            // A Recording may appear on several Release Tracks. Every
+                            // appearance must agree with the exact fetched entity.
+                            for (_, embedded) in remote.iter().filter(|(_, track)| {
                                 track.recording.id.eq_ignore_ascii_case(&recording_id)
                             }) {
                                 entity_issues
@@ -2676,6 +2877,7 @@ impl MusicBrainzService {
 
         let result = validate_exact_album(
             &album,
+            &fetched_recordings,
             &release,
             &selected,
             release_response.redirected,
@@ -3108,5 +3310,59 @@ mod tests {
         assert_eq!(MIN_REQUEST_INTERVAL, Duration::from_secs(1));
         assert!(USER_AGENT.starts_with("MyBuddyMatt/"));
         assert!(USER_AGENT.ends_with("(https://github.com/LoomyBunny/my-buddy-matt)"));
+    }
+
+    fn artist_observation(namespace: &str, order: i64, value: &str) -> ObservationRow {
+        ObservationRow {
+            media_file_id: 1,
+            track_id: 1,
+            value_order: order,
+            tag_format: namespace.into(),
+            namespace: namespace.into(),
+            key: "MUSICBRAINZ_ARTISTID".into(),
+            value: value.into(),
+            value_hex: String::new(),
+            identifier_kind: "artist".into(),
+            is_valid: true,
+            validation_error: None,
+            file_size: 1,
+            modified_ns: 1,
+            content_sha256: "hash".into(),
+            scanned_at: "2026-12-26T12:00:00.000Z".into(),
+        }
+    }
+
+    #[test]
+    fn artist_sequences_are_independent_per_namespace() {
+        const A: &str = "44444444-4444-4444-8444-444444444444";
+        const B: &str = "55555555-5555-4555-8555-555555555555";
+        let observations = vec![
+            artist_observation("ID3v2", 0, A),
+            artist_observation("ID3v2", 1, B),
+            artist_observation("VorbisComments", 0, A),
+            artist_observation("VorbisComments", 1, B),
+        ];
+        let sequences = ordered_sequences(&observations, IdentifierKind::Artist);
+        assert_eq!(sequences.len(), 2);
+        assert!(sequences.iter().all(|sequence| sequence.len() == 2));
+        let track = LocalTrack {
+            id: 1,
+            title: "Song".into(),
+            normalized_identity_key: Some("identity".into()),
+            disc_number: Some(1),
+            track_number: Some(1),
+            duration_ms: 1000,
+            artist_names: vec![A.into(), B.into()],
+            observations: observations.clone(),
+        };
+        assert!(track_declaration_conflicts(&track).is_empty());
+        let mut reordered = observations;
+        reordered[2].value = B.into();
+        reordered[3].value = A.into();
+        let conflicting = LocalTrack {
+            observations: reordered,
+            ..track
+        };
+        assert!(!track_declaration_conflicts(&conflicting).is_empty());
     }
 }

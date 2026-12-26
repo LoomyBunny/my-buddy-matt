@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs;
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
@@ -78,6 +79,29 @@ pub struct ScanSummary {
     pub unchanged: usize,
     pub skipped: usize,
     pub removed: usize,
+}
+
+struct FileSnapshot {
+    bytes: Vec<u8>,
+    file_size: i64,
+    modified_ns: i64,
+}
+
+fn read_file_snapshot(path: &Path) -> Result<FileSnapshot> {
+    // One open file description supplies both the bytes and their metadata.
+    // Path replacement cannot mix two different files in one extraction.
+    let mut file = fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut file, &mut bytes)?;
+    let metadata = file.metadata()?;
+    if metadata.len() != bytes.len() as u64 {
+        anyhow::bail!("Media File changed while it was being read");
+    }
+    Ok(FileSnapshot {
+        file_size: metadata.len() as i64,
+        modified_ns: modified_ns(&metadata),
+        bytes,
+    })
 }
 
 struct PendingMediaFile {
@@ -322,21 +346,45 @@ async fn process_audio_file(
         return Ok(());
     }
 
-    let path_for_extraction = path.to_path_buf();
-    let extracted =
-        match tokio::task::spawn_blocking(move || extract_metadata(&path_for_extraction))
-            .await
-            .context("metadata extraction task failed")?
-        {
-            Ok(extracted) => extracted,
-            Err(error) => {
-                summary.skipped += 1;
-                batch.errors.push((relative, format!("{error:#}")));
-                return Ok(());
-            }
-        };
-
+    // Mark the path seen before any fallible snapshot/parser work. A malformed
+    // secondary frame must never delete an existing Library row or valid evidence.
     seen_paths.insert(relative.clone());
+    let path_for_snapshot = path.to_path_buf();
+    let snapshot = match tokio::task::spawn_blocking(move || read_file_snapshot(&path_for_snapshot))
+        .await
+        .context("file snapshot task failed")?
+    {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            summary.skipped += 1;
+            batch.errors.push((relative, format!("{error:#}")));
+            return Ok(());
+        }
+    };
+    let file_size = snapshot.file_size;
+    let modified_ns = snapshot.modified_ns;
+    let path_for_extraction = path.to_path_buf();
+    let extracted = match tokio::task::spawn_blocking(move || {
+        let file_type =
+            lofty::file::FileType::from_path(&path_for_extraction).with_context(|| {
+                format!(
+                    "unsupported Media File type {}",
+                    path_for_extraction.display()
+                )
+            })?;
+        extract_metadata(&path_for_extraction, &snapshot.bytes, file_type)
+    })
+    .await
+    .context("metadata extraction task failed")?
+    {
+        Ok(extracted) => extracted,
+        Err(error) => {
+            summary.skipped += 1;
+            batch.errors.push((relative, format!("{error:#}")));
+            return Ok(());
+        }
+    };
+
     batch.media_files.push(PendingMediaFile {
         relative_path: relative,
         file_size,
@@ -991,21 +1039,17 @@ fn fidelity_rank(path: &Path, properties: &lofty::properties::FileProperties) ->
     (if lossless { 1_000_000_000 } else { 0 }) + quality
 }
 
-fn extract_metadata(path: &Path) -> Result<ExtractedMetadata> {
-    let tagged_file = lofty::read_from_path(path)
+fn extract_metadata(
+    path: &Path,
+    bytes: &[u8],
+    file_type: lofty::file::FileType,
+) -> Result<ExtractedMetadata> {
+    let tagged_file = lofty::probe::Probe::with_file_type(Cursor::new(bytes), file_type)
+        .read()
         .with_context(|| format!("could not read audio tags from {}", path.display()))?;
-    let content_sha256 = format!(
-        "{:x}",
-        Sha256::digest(
-            fs::read(path)
-                .with_context(|| { format!("could not hash Media File {}", path.display()) })?
-        )
-    );
-    let identifier_observations = crate::metadata_tags::extract_identifier_observations(
-        path,
-        tagged_file.file_type(),
-        &tagged_file,
-    )?;
+    let content_sha256 = format!("{:x}", Sha256::digest(bytes));
+    let identifier_observations =
+        crate::metadata_tags::extract_identifier_observations(bytes, file_type, &tagged_file)?;
     let properties = tagged_file.properties();
     let duration_ms = properties.duration().as_millis() as i64;
     let fidelity_rank = fidelity_rank(path, properties);
@@ -1116,7 +1160,7 @@ fn collect_tag_values(tag: &Tag, keys: &[ItemKey]) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{make_identity_key, normalize_component};
+    use super::*;
 
     #[test]
     fn identity_normalization_is_conservative_and_ordered() {
@@ -1147,5 +1191,57 @@ mod tests {
         let diagnostic = diagnostic.unwrap();
         assert!(diagnostic.contains("title"));
         assert!(diagnostic.contains("artist"));
+    }
+
+    fn write_snapshot_identity(path: &Path, title: &str, recording: &str) {
+        use lofty::config::WriteOptions;
+        use lofty::file::{AudioFile, TaggedFileExt};
+        use lofty::tag::{ItemKey, Tag, TagType};
+
+        let mut tagged = lofty::read_from_path(path).unwrap();
+        tagged.clear();
+        let mut tag = Tag::new(TagType::VorbisComments);
+        tag.insert_text(ItemKey::TrackTitle, title.to_string());
+        tag.insert_text(ItemKey::TrackArtist, "Artist".to_string());
+        tag.insert_text(ItemKey::AlbumTitle, "Album".to_string());
+        tag.insert_text(ItemKey::MusicBrainzRecordingId, recording.to_string());
+        tagged.insert_tag(tag);
+        tagged.save_to_path(path, WriteOptions::default()).unwrap();
+    }
+
+    #[test]
+    fn hash_tags_and_size_come_from_one_snapshot_after_path_rewrite() {
+        const ORIGINAL_ID: &str = "22222222-2222-4222-8222-222222222222";
+        const CHANGED_ID: &str = "99999999-9999-4999-8999-999999999999";
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("song.flac");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/track.flac");
+        fs::copy(fixture, &path).unwrap();
+        write_snapshot_identity(&path, "Original", ORIGINAL_ID);
+        let snapshot = read_file_snapshot(&path).unwrap();
+        write_snapshot_identity(&path, "Changed", CHANGED_ID);
+
+        let extracted =
+            extract_metadata(&path, &snapshot.bytes, lofty::file::FileType::Flac).unwrap();
+        assert_eq!(extracted.title, "Original");
+        assert_eq!(
+            extracted.content_sha256,
+            format!("{:x}", Sha256::digest(&snapshot.bytes))
+        );
+        assert_eq!(snapshot.file_size, snapshot.bytes.len() as i64);
+        assert!(
+            extracted
+                .identifier_observations
+                .iter()
+                .any(|observation| observation.value == ORIGINAL_ID)
+        );
+        assert!(
+            !extracted
+                .identifier_observations
+                .iter()
+                .any(|observation| observation.value == CHANGED_ID)
+        );
+        let current_hash = format!("{:x}", Sha256::digest(fs::read(&path).unwrap()));
+        assert_ne!(current_hash, extracted.content_sha256);
     }
 }
