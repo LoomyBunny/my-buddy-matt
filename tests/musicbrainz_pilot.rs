@@ -28,9 +28,11 @@ const OTHER_ARTIST: &str = "55555555-5555-4555-8555-555555555555";
 const ISRC: &str = "USRC12345678";
 const BARCODE: &str = "123456789012";
 
+type MockHandler = dyn Fn(&TransportRequest) -> Result<TransportResponse, String> + Send + Sync;
+
 struct MockTransport {
     requests: Mutex<Vec<TransportRequest>>,
-    handler: Box<dyn Fn(&TransportRequest) -> Result<TransportResponse, String> + Send + Sync>,
+    handler: Box<MockHandler>,
 }
 impl MockTransport {
     fn new(
@@ -85,6 +87,7 @@ fn response(request: &TransportRequest, status: u16, body: String) -> TransportR
 fn credit(id: &str, name: &str) -> Value {
     json!({"name": name, "joinphrase": "", "artist": {"id": id, "name": name}})
 }
+#[allow(clippy::too_many_arguments)] // Keep each exact-entity fixture field explicit.
 fn release_json(
     release_id: &str,
     track_id: &str,
