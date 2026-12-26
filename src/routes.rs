@@ -1773,17 +1773,14 @@ async fn recent_page(
     headers: HeaderMap,
 ) -> Result<Html<String>, Response> {
     let host = load_host(&state.pool).await?;
-    let page = playback::recent_sessions(
-        &state.pool,
-        host.id,
-        query.limit(),
-        query.cursor.as_deref(),
-    )
-    .await
-    .map_err(playback::error_response)?;
-    let next_url = page.next_cursor.as_ref().map(|cursor| {
-        format!("/recent?limit={}&cursor={cursor}", page.limit)
-    });
+    let page =
+        playback::recent_sessions(&state.pool, host.id, query.limit(), query.cursor.as_deref())
+            .await
+            .map_err(playback::error_response)?;
+    let next_url = page
+        .next_cursor
+        .as_ref()
+        .map(|cursor| format!("/recent?limit={}&cursor={cursor}", page.limit));
     let newest_url = query
         .cursor
         .as_ref()

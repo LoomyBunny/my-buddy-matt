@@ -321,7 +321,7 @@ class Browser:
 
 def recent_cards(browser, root="#content"):
     return browser.execute(
-        """
+        r"""
         const root = document.querySelector(arguments[0]);
         if (!root) return [];
         return Array.from(root.querySelectorAll('.recent-session')).map((session) => ({
