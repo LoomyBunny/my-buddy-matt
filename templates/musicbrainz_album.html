@@ -24,6 +24,11 @@
     <ul>{% for conflict in baseline.conflicts %}<li>{{ conflict }}</li>{% endfor %}</ul>
   </section>
   {% endif %}
+  {% if !baseline.diagnostics.is_empty() %}
+  <section class="import-diagnostics"><h4>Import diagnostics</h4>
+    <ul>{% for diagnostic in baseline.diagnostics %}<li>{{ diagnostic }}</li>{% endfor %}</ul>
+  </section>
+  {% endif %}
 
   <h3>Read-only Tag observations</h3>
   {% for file in baseline.files %}
@@ -42,7 +47,7 @@
     <table><thead><tr><th>Order</th><th>Format / namespace / raw key</th><th>Raw value</th><th>Kind / state</th><th>Validation</th></tr></thead>
       <tbody>{% for observation in file.observations %}<tr>
         <td>{{ observation.value_order }}</td><td>{{ observation.tag_format }} / {{ observation.namespace }} / {{ observation.key }}</td>
-        <td><code>{{ observation.value }}</code></td><td>{{ observation.identifier_kind }} / {{ observation.state }}</td>
+        <td><code>{{ observation.value }}</code></td><td>{{ observation.identifier_kind }} / {{ observation.state }} / v{{ observation.identifier_version }}</td>
         <td>{% if observation.is_valid %}valid declaration{% else %}{{ observation.validation_error.as_deref().unwrap_or("invalid") }}{% endif %}</td>
       </tr>{% endfor %}</tbody>
     </table>

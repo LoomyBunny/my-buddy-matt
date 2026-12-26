@@ -70,6 +70,7 @@ struct ExtractedMetadata {
     content_sha256: String,
     identifier_observations: Vec<TagObservation>,
     identifier_import_complete: bool,
+    identifier_diagnostics: Vec<String>,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -1113,6 +1114,7 @@ fn extract_metadata(
     let crate::metadata_tags::TagImport {
         observations: identifier_observations,
         complete: identifier_import_complete,
+        diagnostics: identifier_diagnostics,
     } = crate::metadata_tags::extract_identifier_observations(bytes, file_type, &tagged_file)?;
     let properties = tagged_file.properties();
     let duration_ms = properties.duration().as_millis() as i64;

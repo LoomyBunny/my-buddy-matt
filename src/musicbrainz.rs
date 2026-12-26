@@ -1326,6 +1326,7 @@ pub struct Baseline {
     pub ambiguous_track_count: i64,
     pub malformed_identifier_count: i64,
     pub conflicts: Vec<String>,
+    pub diagnostics: Vec<String>,
     pub files: Vec<BaselineFile>,
     pub verification: Option<VerificationView>,
 }
@@ -1361,6 +1362,7 @@ pub struct ObservationView {
     pub modified_ns: i64,
     pub content_sha256: String,
     pub scanned_at: String,
+    pub identifier_version: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1452,6 +1454,7 @@ struct ObservationRow {
     modified_ns: i64,
     content_sha256: String,
     scanned_at: String,
+    identifier_version: i64,
 }
 
 impl ObservationRow {
@@ -1467,7 +1470,16 @@ impl ObservationRow {
             value: self.value.clone(),
             value_hex: self.value_hex.clone(),
             identifier_kind: self.identifier_kind.clone(),
-            state: if self.kind() == Some(IdentifierKind::Unparsed) {
+            state: if self.identifier_version != 1 {
+                "quarantined"
+            } else if self.kind() == Some(IdentifierKind::Unparsed)
+                && crate::metadata_tags::is_supported_identifier_namespace(
+                    &self.namespace,
+                    &self.key,
+                )
+            {
+                "conflict"
+            } else if self.kind() == Some(IdentifierKind::Unparsed) {
                 "diagnostic"
             } else {
                 "declared"
@@ -1478,6 +1490,7 @@ impl ObservationRow {
             modified_ns: self.modified_ns,
             content_sha256: self.content_sha256.clone(),
             scanned_at: self.scanned_at.clone(),
+            identifier_version: self.identifier_version,
         }
     }
 }
@@ -1499,6 +1512,7 @@ struct ObservationDbRow {
     modified_ns: i64,
     content_sha256: String,
     scanned_at: String,
+    identifier_version: i64,
 }
 
 impl From<ObservationDbRow> for ObservationRow {
@@ -1519,6 +1533,7 @@ impl From<ObservationDbRow> for ObservationRow {
             modified_ns: row.modified_ns,
             content_sha256: row.content_sha256,
             scanned_at: row.scanned_at,
+            identifier_version: row.identifier_version,
         }
     }
 }
@@ -1555,7 +1570,11 @@ struct LocalTrackRow {
 }
 
 impl MusicBrainzService {
-    async fn load_album(&self, album_id: i64) -> Result<Option<LocalAlbum>> {
+    async fn load_album(
+        &self,
+        album_id: i64,
+        include_incomplete: bool,
+    ) -> Result<Option<LocalAlbum>> {
         let Some((title, album_artist)) = sqlx::query_as::<_, (String, String)>(
             "SELECT a.title, ar.name FROM albums a JOIN artists ar ON ar.id = a.album_artist_id \
              WHERE a.id = ?",
@@ -1585,7 +1604,9 @@ impl MusicBrainzService {
         for (track_id, name) in artist_rows {
             artists.entry(track_id).or_default().push(name);
         }
-        let observations = self.load_observations(album_id).await?;
+        let observations = self
+            .load_observations(album_id, include_incomplete)
+            .await?;
         let mut by_track: HashMap<i64, Vec<ObservationRow>> = HashMap::new();
         for observation in &observations {
             by_track
@@ -1615,25 +1636,36 @@ impl MusicBrainzService {
         }))
     }
 
-    async fn load_observations(&self, album_id: i64) -> Result<Vec<ObservationRow>> {
-        let rows = sqlx::query_as::<_, ObservationDbRow>(
+    async fn load_observations(
+        &self,
+        album_id: i64,
+        include_incomplete: bool,
+    ) -> Result<Vec<ObservationRow>> {
+        let version_filter = if include_incomplete {
+            ""
+        } else {
+            "AND mf.identifier_version = 1"
+        };
+        let sql = format!(
             "SELECT o.media_file_id, mf.track_id, o.value_order, o.tag_format, o.namespace, \
                     o.key, o.value, o.value_hex, o.identifier_kind, o.is_valid, \
-                    o.validation_error, o.file_size, o.modified_ns, o.content_sha256, o.scanned_at \
+                    o.validation_error, o.file_size, o.modified_ns, o.content_sha256, o.scanned_at, \
+                    mf.identifier_version \
              FROM media_file_identifier_observations o \
              JOIN media_files mf ON mf.id = o.media_file_id JOIN tracks t ON t.id = mf.track_id \
-             WHERE t.album_id = ? ORDER BY mf.id, o.value_order",
-        )
-        .bind(album_id)
-        .fetch_all(self.pool())
-        .await?;
+             WHERE t.album_id = ? {version_filter} ORDER BY mf.id, o.value_order"
+        );
+        let rows = sqlx::query_as::<_, ObservationDbRow>(&sql)
+            .bind(album_id)
+            .fetch_all(self.pool())
+            .await?;
         Ok(rows.into_iter().map(ObservationRow::from).collect())
     }
 
     /// Offline only. There is no transport path in this method.
     pub async fn baseline(&self, album_id: i64, user_id: i64) -> MbResult<Baseline> {
         let album = self
-            .load_album(album_id)
+            .load_album(album_id, true)
             .await?
             .ok_or_else(|| MusicBrainzError::NotFound("Album not found".into()))?;
         let conflicts = declaration_conflicts(&album);
@@ -1733,7 +1765,7 @@ impl MusicBrainzService {
                 .filter(|observation| observation.media_file_id == media_file_id)
                 .cloned()
                 .collect();
-            let scanned_at = (identifier_version > 0).then(|| {
+            let scanned_at = (identifier_version == 1).then(|| {
                 observations
                     .first()
                     .map(|o| o.scanned_at.clone())
@@ -1766,6 +1798,15 @@ impl MusicBrainzService {
             .iter()
             .filter(|file| file.identifier_version >= 2)
             .count() as i64;
+        let diagnostics = sqlx::query_as::<_, (String,)>(
+            "SELECT se.message FROM scan_errors se \
+             JOIN media_files mf ON mf.path = se.path \
+             JOIN tracks t ON t.id = mf.track_id \
+             WHERE t.album_id = ? ORDER BY se.rowid",
+        )
+        .bind(album_id)
+        .fetch_all(self.pool())
+        .await?;
         Ok(Baseline {
             album_id: album.id,
             generated_at: format_timestamp(self.now()),
@@ -1791,6 +1832,7 @@ impl MusicBrainzService {
             ambiguous_track_count,
             malformed_identifier_count,
             conflicts,
+            diagnostics: diagnostics.into_iter().map(|row| row.0).collect(),
             files,
             verification: self.load_verification(album_id).await?,
         })
@@ -2009,7 +2051,12 @@ fn ordered_sequences(observations: &[ObservationRow], kind: IdentifierKind) -> V
 fn track_declaration_conflicts(track: &LocalTrack) -> Vec<String> {
     let mut conflicts = Vec::new();
     for observation in track.observations.iter().filter(|observation| {
-        !observation.is_valid && observation.kind() != Some(IdentifierKind::Unparsed)
+        !observation.is_valid
+            && (observation.kind() != Some(IdentifierKind::Unparsed)
+                || crate::metadata_tags::is_supported_identifier_namespace(
+                    &observation.namespace,
+                    &observation.key,
+                ))
     }) {
         conflicts.push(format!(
             "Media File {} has malformed {} value {:?}: {}",
@@ -3018,7 +3065,7 @@ impl MusicBrainzService {
         refresh: bool,
     ) -> MbResult<VerificationView> {
         let album = self
-            .load_album(album_id)
+            .load_album(album_id, false)
             .await?
             .ok_or_else(|| MusicBrainzError::NotFound("Album not found".into()))?;
         let local_issues = declaration_conflicts(&album);
@@ -3638,7 +3685,7 @@ impl MusicBrainzService {
 
     pub async fn purge(&self, album_id: i64) -> MbResult<()> {
         let _guard = self.inner.run_lock.lock().await;
-        if self.load_album(album_id).await?.is_none() {
+        if self.load_album(album_id, true).await?.is_none() {
             return Err(MusicBrainzError::NotFound("Album not found".into()));
         }
         let mut tx = self.pool().begin().await?;
