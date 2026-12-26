@@ -524,7 +524,7 @@ try {
   assert.equal(state.sessionId, originalSession);
   assert.notEqual(state.playbackId, originalPlayback);
   assert.equal(state.queueIndex, 1);
-  assert.equal(state.queueIds[1], state.queueIds[1]);
+  assert.ok(state.src.endsWith(`/tracks/${initialQueue[1]}/audio`), state.src);
   await click("#player-skip");
   state = await waitForPlaying("unrecorded Track Skip");
   assert.equal(state.sessionId, originalSession);
@@ -611,7 +611,11 @@ try {
     audio.currentTime = Math.max(0, audio.duration - 0.15);
     return true;
   `);
-  state = await waitForPlaying("Album natural-end advancement");
+  await waitForScript(`
+    return document.getElementById("player").getAttribute("data-queue-index") === "2" &&
+      document.getElementById("player").getAttribute("data-playback-state") === "playing";
+  `, "Album natural-end advancement");
+  state = await playerState();
   assert.equal(state.sessionId, albumSession);
   assert.equal(state.queueIndex, 2);
   assert.deepEqual(state.queueIds, albumQueue);
