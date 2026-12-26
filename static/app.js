@@ -391,6 +391,7 @@
   var playbackGeneration = 0;
   var sessionGeneration = 0;
   var ignoreNextPause = false;
+  var unloadFinalized = false;
   var mixCandidateSaves = Object.create(null);
 
   function hasTrack() {
@@ -620,13 +621,19 @@
     });
   }
 
-  function sampleAccumulator(finalSample) {
+  function sampleAccumulator(finalSample, positionOverride) {
     var playback = currentTrackPlayback;
     if (!playback) {
       return;
     }
-    var position = currentPositionMs();
-    var canSample = playback.accumulating && !seeking && !audio.seeking && !playback.buffering;
+    var hasBoundaryPosition = Number.isFinite(positionOverride);
+    var position = hasBoundaryPosition
+      ? Math.max(0, Math.round(positionOverride))
+      : currentPositionMs();
+    // An explicit boundary position is captured before a seek/reset. Normal
+    // samples still require continuous, unbuffered, advancing playback.
+    var canSample = playback.accumulating && !playback.buffering &&
+      (hasBoundaryPosition || (!seeking && !audio.seeking));
     var delta = 0;
     if (canSample && (finalSample || (!audio.paused && !audio.ended))) {
       delta = position - playback.lastPositionMs;
@@ -644,9 +651,70 @@
     }
     if (delta > 0) {
       syncSessionData();
+    }
+    if (delta > 0 || finalSample) {
       captureFullListen();
     }
   }
+
+  function finishContentSample(positionOverride) {
+    var playback = currentTrackPlayback;
+    if (!playback) {
+      return;
+    }
+    var position = Number.isFinite(positionOverride)
+      ? positionOverride
+      : (seeking || audio.seeking ? playback.lastPositionMs : currentPositionMs());
+    if (playback.accumulating && !playback.buffering) {
+      // Capture the old, valid media position before clearing the boundary.
+      // During a native seek, lastPositionMs is the latest pre-seek frame;
+      // the destination reported by audio.currentTime is never sampled.
+      sampleAccumulator(true, position);
+    }
+    playback.accumulating = false;
+    // Also flush evidence that crossed on an earlier sample but could not yet
+    // be submitted (for example, while duration metadata was unavailable).
+    captureFullListen();
+  }
+
+  function installCurrentTimeBoundary() {
+    if (typeof HTMLMediaElement === "undefined") {
+      return;
+    }
+    var descriptor = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, "currentTime");
+    if (!descriptor || !descriptor.get || !descriptor.set) {
+      return;
+    }
+    try {
+      Object.defineProperty(audio, "currentTime", {
+        configurable: true,
+        enumerable: descriptor.enumerable,
+        get: function () {
+          return descriptor.get.call(audio);
+        },
+        set: function (value) {
+          // The native setter changes the official playback position before
+          // firing seeking. Sample the old position first so a threshold
+          // crossed since the last timer/frame is not lost or replaced by the
+          // seek destination. All player and script-initiated seeks use this
+          // boundary; native seeking below retains the latest pre-seek frame.
+          if (!seeking && !audio.seeking) {
+            finishContentSample(currentPositionMs());
+          }
+          if (currentTrackPlayback) {
+            currentTrackPlayback.accumulating = false;
+          }
+          seeking = true;
+          descriptor.set.call(audio, value);
+        },
+      });
+    } catch (error) {
+      // Browsers that do not allow an instance override still use the explicit
+      // slider/reset/unload boundaries and pre-seek animation-frame sample.
+    }
+  }
+
+  installCurrentTimeBoundary();
 
   function formatTime(value) {
     if (!Number.isFinite(value) || value < 0) {
@@ -729,10 +797,10 @@
   }
 
   function showError(message) {
-    seeking = false;
     if (currentTrackPlayback) {
-      currentTrackPlayback.accumulating = false;
+      finishContentSample(currentTrackPlayback.lastPositionMs);
     }
+    seeking = false;
     if (errorLabel) {
       errorLabel.textContent = message;
       errorLabel.hidden = false;
@@ -962,9 +1030,7 @@
   }
 
   function finishSession(queueState) {
-    if (currentTrackPlayback) {
-      currentTrackPlayback.accumulating = false;
-    }
+    finishContentSample();
     if (activeSession) {
       activeSession.active = false;
       activeSession.queue = [];
@@ -1027,10 +1093,7 @@
     if (!session || !session.active) {
       return;
     }
-    if (currentTrackPlayback) {
-      sampleAccumulator(true);
-      currentTrackPlayback.accumulating = false;
-    }
+    finishContentSample();
     var nextIndex = session.index + 1;
     if (nextIndex < session.queue.length) {
       if (!audio.paused) {
@@ -1055,10 +1118,7 @@
       return;
     }
 
-    if (currentTrackPlayback && !seeking) {
-      sampleAccumulator(true);
-      currentTrackPlayback.accumulating = false;
-    }
+    finishContentSample();
     if (activeSession) {
       activeSession.active = false;
       activeSession.queue = [];
@@ -1236,6 +1296,9 @@
       if (seek.disabled) {
         return;
       }
+      // Capture content up to the old position before applying the slider's
+      // destination. The native currentTime boundary also covers script seeks.
+      finishContentSample(currentPositionMs());
       seeking = true;
       if (currentTrackPlayback) {
         currentTrackPlayback.accumulating = false;
@@ -1262,7 +1325,7 @@
 
   audio.addEventListener("loadstart", function () {
     if (currentTrackPlayback) {
-      currentTrackPlayback.accumulating = false;
+      finishContentSample(currentTrackPlayback.lastPositionMs);
       currentTrackPlayback.buffering = true;
       currentTrackPlayback.lastPositionMs = currentPositionMs();
       setPlaybackState("loading");
@@ -1296,8 +1359,7 @@
       return;
     }
     if (currentTrackPlayback) {
-      sampleAccumulator(true);
-      currentTrackPlayback.accumulating = false;
+      finishContentSample();
       currentTrackPlayback.lastPositionMs = currentPositionMs();
     }
     if (hasTrack() && audio.paused && !audio.ended && playbackState !== "error") {
@@ -1309,15 +1371,12 @@
     if (!audio.ended || !currentTrackPlayback) {
       return;
     }
-    sampleAccumulator(true);
-    currentTrackPlayback.accumulating = false;
     advanceQueue();
   });
   audio.addEventListener("waiting", function () {
     if (currentTrackPlayback && !audio.paused && !audio.ended && !audio.error) {
-      sampleAccumulator(true);
+      finishContentSample();
       currentTrackPlayback.buffering = true;
-      currentTrackPlayback.accumulating = false;
       currentTrackPlayback.lastPositionMs = currentPositionMs();
       setPlaybackState("loading");
       syncControls();
@@ -1349,21 +1408,23 @@
     sampleAccumulator(false);
   });
   audio.addEventListener("seeking", function () {
-    seeking = true;
     if (currentTrackPlayback) {
-      // Do not sample across this boundary: currentTime may already contain
-      // the seek destination, which is not listening evidence.
-      currentTrackPlayback.accumulating = false;
+      // Script seeks were already sampled by the currentTime setter. For a
+      // native seek, retain only the latest pre-seek frame; currentTime may
+      // already be the destination and must never become listening evidence.
+      finishContentSample(currentTrackPlayback.lastPositionMs);
       currentTrackPlayback.lastPositionMs = currentPositionMs();
       updateProgress();
     }
+    seeking = true;
   });
   audio.addEventListener("seeked", function () {
     seeking = false;
     if (currentTrackPlayback) {
       currentTrackPlayback.lastPositionMs = currentPositionMs();
       currentTrackPlayback.buffering = audio.readyState < 3;
-      currentTrackPlayback.accumulating = !audio.paused && !audio.ended &&
+      currentTrackPlayback.accumulating = Boolean(activeSession && activeSession.active &&
+        activeSession.queueState === "ready") && !audio.paused && !audio.ended &&
         !currentTrackPlayback.buffering;
     }
     syncControls();
@@ -1376,23 +1437,39 @@
     syncControls();
   });
 
-  // Timers only sample the media position; they never add wall-clock listening
-  // time. This also catches threshold crossings between coarse timeupdate events.
+  // Animation frames provide a recent pre-boundary position; the timer is a
+  // background-tab fallback. Neither adds wall time—both sample media position.
+  function sampleAnimationFrame() {
+    if (currentTrackPlayback && currentTrackPlayback.accumulating) {
+      sampleAccumulator(false);
+    }
+    window.requestAnimationFrame(sampleAnimationFrame);
+  }
+  if (typeof window.requestAnimationFrame === "function") {
+    window.requestAnimationFrame(sampleAnimationFrame);
+  }
   window.setInterval(function () {
     if (currentTrackPlayback && currentTrackPlayback.accumulating) {
       sampleAccumulator(false);
     }
   }, 100);
 
-  window.addEventListener("beforeunload", function () {
-    if (currentTrackPlayback) {
-      currentTrackPlayback.accumulating = false;
+  function finalizeForUnload() {
+    if (unloadFinalized) {
+      return;
     }
+    unloadFinalized = true;
+    // Submit any newly crossed threshold before ending the Session. The Full
+    // Listen request uses fetch keepalive and retains its idempotency payload.
+    finishContentSample();
+    playbackGeneration += 1;
     if (activeSession) {
       activeSession.active = false;
       activeSession.queue = [];
     }
-  });
+  }
+  window.addEventListener("beforeunload", finalizeForUnload);
+  window.addEventListener("pagehide", finalizeForUnload);
 
   syncControls();
 })();

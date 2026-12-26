@@ -230,6 +230,38 @@ async function setVolume(value) {
   `);
 }
 
+async function stopPeriodicSamplingForBoundary() {
+  return execute(`
+    if (!window.__boundaryStopTimeupdate) {
+      window.__boundaryStopTimeupdate = function (event) {
+        event.stopImmediatePropagation();
+      };
+      window.addEventListener("timeupdate", window.__boundaryStopTimeupdate, true);
+    }
+    for (let id = 0; id < 10000; id += 1) {
+      window.clearInterval(id);
+      if (typeof window.cancelAnimationFrame === "function") {
+        window.cancelAnimationFrame(id);
+      }
+    }
+    const audio = document.getElementById("player-audio");
+    const player = document.getElementById("player");
+    audio.playbackRate = 16;
+    const listened = Number(player.getAttribute("data-listened-ms"));
+    window.__boundaryTarget = audio.currentTime + Math.max(0, 4000 - listened) / 1000 + 0.08;
+    return { before: listened, target: window.__boundaryTarget };
+  `);
+}
+
+async function waitForBoundaryTarget() {
+  await waitForScript(`
+    const audio = document.getElementById("player-audio");
+    const player = document.getElementById("player");
+    return audio.currentTime >= window.__boundaryTarget &&
+      Number(player.getAttribute("data-listened-ms")) < 4000;
+  `, "real media crossing before the boundary sample", 15000);
+}
+
 function matchingRequests(prefix) {
   return requests.filter((request) => request.path.startsWith(prefix));
 }
@@ -790,7 +822,108 @@ try {
   assert.ok(state.currentTime < 1, "Replay must not resume the skipped Track Playback");
   await pausePlayback();
 
-  console.log("Focused Full Listen browser verification passed: accumulation, seeks/pause/buffering/rates, retry idempotency, fixed Album/Mix/Track Queues, skips, exhaustion, HTMX/reload, Candidate saving, and exact-zero volume.");
+  // Suppress periodic/timeupdate sampling while real media advances across the
+  // threshold, then seek. The currentTime boundary must sample the old position
+  // before applying the seek destination.
+  state = await playerState();
+  const directBoundarySession = state.sessionId;
+  const directBoundaryPlayback = state.playbackId;
+  const directBoundaryTrack = Number(state.src.match(/\/tracks\/(\d+)\/audio/)[1]);
+  const directRequestCount = fullListenRequests().length;
+  await click("#player-toggle");
+  await waitForPlaying("playback before direct-seek threshold boundary");
+  await stopPeriodicSamplingForBoundary();
+  await waitForBoundaryTarget();
+  const directBoundary = await execute(`
+    const audio = document.getElementById("player-audio");
+    const player = document.getElementById("player");
+    const before = Number(player.getAttribute("data-listened-ms"));
+    const position = audio.currentTime;
+    audio.currentTime = 0;
+    return {
+      before: before,
+      after: Number(player.getAttribute("data-listened-ms")),
+      position: position,
+      target: window.__boundaryTarget
+    };
+  `);
+  assert.ok(directBoundary.before < 4000, JSON.stringify(directBoundary));
+  assert.ok(directBoundary.position >= directBoundary.target - 0.1, JSON.stringify(directBoundary));
+  assert.ok(directBoundary.after >= 4000, JSON.stringify(directBoundary));
+  await waitForScript(`return document.getElementById("player").getAttribute("data-full-listen-state") === "recorded";`, "direct-seek boundary Full Listen");
+  await pausePlayback();
+  assert.equal(fullListenRequests().length, directRequestCount + 1);
+  const directRequest = fullListenRequests()[fullListenRequests().length - 1];
+  const directPayload = jsonBody(directRequest);
+  assert.equal(directRequest.upstreamStatus, 201);
+  assert.equal(directRequest.path, `/api/playback-sessions/${directBoundarySession}/track-playbacks/${directBoundaryPlayback}/full-listen`);
+  assert.equal(directPayload.session.starting_track_playback_id, directBoundaryPlayback);
+  assert.equal(directPayload.track_id, directBoundaryTrack);
+  assert.ok(directPayload.listened_ms >= 4000, JSON.stringify(directPayload));
+  assert.ok(directPayload.position_ms >= Math.round(directBoundary.position * 1000) - 100, JSON.stringify(directPayload));
+  assert.equal((await api("/api/full-listens?limit=100")).full_listens.length, 2);
+
+  // Restore the player's normal sampling before the independent unload case.
+  await driver("POST", `/session/${sessionId}/refresh`, {});
+  await waitForScript(`return document.readyState === "complete" && Boolean(document.querySelector(".track-detail [data-play-track]"));`, "player reset after direct-seek boundary");
+
+  // The same deterministic crossing immediately before unload must be flushed
+  // with keepalive before the Session ends, then stored across a real reload.
+  await click(".track-detail [data-play-track]");
+  state = await waitForPlaying("playback before unload threshold boundary");
+  const unloadSession = state.sessionId;
+  const unloadPlayback = state.playbackId;
+  const unloadRequestCount = fullListenRequests().length;
+  await execute(`
+    window.__boundaryOriginalFetch = window.fetch;
+    window.fetch = function (input, options) {
+      if (String(input).includes("/full-listen")) {
+        window.__boundaryKeepalive = Boolean(options && options.keepalive);
+      }
+      return window.__boundaryOriginalFetch(input, options);
+    };
+    return true;
+  `);
+  await stopPeriodicSamplingForBoundary();
+  await waitForBoundaryTarget();
+  const unloadBoundary = await execute(`
+    const audio = document.getElementById("player-audio");
+    const player = document.getElementById("player");
+    const before = Number(player.getAttribute("data-listened-ms"));
+    const position = audio.currentTime;
+    window.dispatchEvent(new Event("beforeunload"));
+    return {
+      before: before,
+      after: Number(player.getAttribute("data-listened-ms")),
+      position: position,
+      target: window.__boundaryTarget,
+      keepalive: Boolean(window.__boundaryKeepalive)
+    };
+  `);
+  assert.ok(unloadBoundary.before < 4000, JSON.stringify(unloadBoundary));
+  assert.ok(unloadBoundary.position >= unloadBoundary.target - 0.1, JSON.stringify(unloadBoundary));
+  assert.ok(unloadBoundary.after >= 4000, JSON.stringify(unloadBoundary));
+  assert.equal(unloadBoundary.keepalive, true, "final Full Listen must use fetch keepalive");
+  await driver("POST", `/session/${sessionId}/refresh`, {});
+  await waitForScript(`return document.readyState === "complete" && Boolean(document.getElementById("player"));`, "reload after final listening sample");
+  state = await playerState();
+  assert.equal(state.state, "idle");
+  assert.equal(state.sessionId, "");
+  assert.equal(state.queueState, "idle");
+  assert.equal(state.src, "");
+  await waitForNode(() => fullListenRequests().length === unloadRequestCount + 1 &&
+    fullListenRequests()[fullListenRequests().length - 1].upstreamStatus === 201,
+  "keepalive Full Listen stored across reload");
+  const unloadRequest = fullListenRequests()[fullListenRequests().length - 1];
+  const unloadPayload = jsonBody(unloadRequest);
+  assert.equal(unloadRequest.path, `/api/playback-sessions/${unloadSession}/track-playbacks/${unloadPlayback}/full-listen`);
+  assert.equal(unloadPayload.session.starting_track_playback_id, unloadPlayback);
+  assert.ok(unloadPayload.listened_ms >= 4000, JSON.stringify(unloadPayload));
+  assert.ok(unloadPayload.position_ms >= Math.round(unloadBoundary.position * 1000) - 100, JSON.stringify(unloadPayload));
+  assert.equal((await api("/api/full-listens?limit=100")).full_listens.length, 3);
+  assert.equal(matchingRequests("/api/play-events").length, 0);
+
+  console.log("Focused Full Listen browser verification passed: accumulation, threshold seek/unload boundaries, retry idempotency, fixed Album/Mix/Track Queues, skips, exhaustion, HTMX/reload, Candidate saving, and exact-zero volume.");
 } catch (error) {
   console.error(error.stack || error);
   if (appLog) console.error(`App output:\n${appLog}`);
