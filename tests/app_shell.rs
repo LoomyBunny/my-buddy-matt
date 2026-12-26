@@ -1351,3 +1351,47 @@ fn manual_rescan_htmx_returns_updated_library_fragment() {
     assert!(response.body.contains("Rescan Library"));
     app.wait_until_scan_completed();
 }
+
+#[test]
+fn player_volume_controls_are_available_before_selection_and_outside_htmx_swaps() {
+    let fixture = TestFixture::new();
+    let app = TestApp::start(&fixture.data_dir, &fixture.music_dir);
+    app.wait_until_scan_completed();
+
+    let page = app.get("/");
+    assert_eq!(page.status, 200);
+    assert!(page.body.contains("for=\"player-volume\">Volume</label>"));
+    assert!(page.body.contains(
+        "id=\"player-volume\" type=\"range\" min=\"0\" max=\"100\" value=\"100\" step=\"1\""
+    ));
+    assert!(page.body.contains("id=\"player-volume-value\""));
+    assert!(page.body.contains(">100%</output>"));
+    assert!(
+        page.body
+            .contains("id=\"player-mute\" type=\"button\" aria-pressed=\"false\"")
+    );
+    assert!(page.body.contains(">Mute</button>"));
+
+    let volume_start = page
+        .body
+        .find("<input id=\"player-volume\"")
+        .expect("volume slider should be rendered");
+    let volume_end = page.body[volume_start..]
+        .find('>')
+        .map(|offset| volume_start + offset)
+        .unwrap();
+    assert!(!page.body[volume_start..=volume_end].contains("disabled"));
+
+    let main_end = page.body.find("</main>").unwrap();
+    let player_start = page.body.find("<footer id=\"player\"").unwrap();
+    assert!(
+        main_end < player_start,
+        "the persistent player must remain outside the HTMX-swapped main element"
+    );
+
+    let fragment = app.get("/library/fragment");
+    assert_eq!(fragment.status, 200);
+    assert!(!fragment.body.contains("id=\"player-volume\""));
+    assert!(!fragment.body.contains("<footer id=\"player\""));
+    assert_eq!(app.get("/static/app.js").status, 200);
+}

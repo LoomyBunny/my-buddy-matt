@@ -31,6 +31,12 @@
         <label for="player-seek">Seek</label>
         <input id="player-seek" type="range" min="0" max="100" value="0" step="0.1" disabled>
       </div>
+      <div class="player-volume">
+        <label for="player-volume">Volume</label>
+        <input id="player-volume" type="range" min="0" max="100" value="100" step="1" aria-valuetext="100 percent">
+        <output id="player-volume-value" for="player-volume">100%</output>
+        <button id="player-mute" type="button" aria-pressed="false" aria-label="Mute">Mute</button>
+      </div>
       <p id="player-error" class="player-error" role="alert" hidden></p>
     </footer>
   </body>
