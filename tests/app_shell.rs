@@ -1440,6 +1440,67 @@ fn manual_rescan_htmx_returns_updated_library_fragment() {
 }
 
 #[test]
+fn player_volume_controls_are_available_before_selection_and_outside_htmx_swaps() {
+    let fixture = TestFixture::new();
+    let app = TestApp::start(&fixture.data_dir, &fixture.music_dir);
+    app.wait_until_scan_completed();
+
+    let page = app.get("/");
+    assert_eq!(page.status, 200);
+    assert!(page.body.contains("for=\"player-volume\">Volume</label>"));
+    assert!(page.body.contains(
+        "id=\"player-volume\" type=\"range\" min=\"0\" max=\"100\" value=\"100\" step=\"1\""
+    ));
+    assert!(
+        page.body
+            .contains("id=\"player-volume-value\" for=\"player-volume\"")
+    );
+    assert!(page.body.contains(">100%</output>"));
+    assert!(
+        page.body.contains(
+            "id=\"player-mute\" type=\"button\" aria-pressed=\"false\" aria-label=\"Mute\""
+        )
+    );
+    assert!(page.body.contains(">Mute</button>"));
+
+    let volume_start = page
+        .body
+        .find("<input id=\"player-volume\"")
+        .expect("volume slider should be rendered");
+    let volume_end = page.body[volume_start..]
+        .find('>')
+        .map(|offset| volume_start + offset)
+        .unwrap();
+    assert!(!page.body[volume_start..=volume_end].contains("disabled"));
+
+    let main_end = page.body.find("</main>").unwrap();
+    let player_start = page.body.find("<footer id=\"player\"").unwrap();
+    assert!(
+        main_end < player_start,
+        "the persistent player must remain outside the HTMX-swapped main element"
+    );
+
+    let fragment = app.get("/library/fragment");
+    assert_eq!(fragment.status, 200);
+    assert!(!fragment.body.contains("id=\"player-volume\""));
+    assert!(!fragment.body.contains("<footer id=\"player\""));
+
+    for path in ["/mixes", "/recent"] {
+        let full_page = app.get(path);
+        assert_eq!(full_page.status, 200);
+        assert!(full_page.body.contains("<footer id=\"player\""));
+        assert!(full_page.body.contains("id=\"player-volume\""));
+
+        let htmx_fragment = http_get_hx(app.port, path).unwrap();
+        assert_eq!(htmx_fragment.status, 200);
+        assert!(!htmx_fragment.body.contains("<footer id=\"player\""));
+        assert!(!htmx_fragment.body.contains("id=\"player-volume\""));
+    }
+    assert_eq!(app.get("/static/app.js").status, 200);
+    assert_eq!(app.get("/static/styles.css").status, 200);
+}
+
+#[test]
 fn normalized_metadata_deduplicates_media_files() {
     let fixture = TestFixture::new();
     fs::create_dir_all(fixture.music_dir.join("nested")).unwrap();

@@ -98,3 +98,19 @@ To test an already-pulled image instead of rebuilding:
 ```sh
 SKIP_BUILD=1 IMAGE=ghcr.io/loomybunny/my-buddy-matt:latest ./scripts/container-smoke-test.sh
 ```
+
+### Browser smoke test
+
+With Firefox and geckodriver installed, this boots the real app and checks the
+persistent volume/mute controls in headless Firefox. It covers active Mix
+playback and Play Events, keyboard input, native volume events, narrow layouts,
+HTMX navigation and reload persistence, invalid or blocked browser storage, and
+verification that volume changes do not request the audio again or modify Media
+Files. The debug binary is rebuilt automatically so embedded assets are current;
+set `SKIP_BUILD=1` to reuse an existing build.
+
+```sh
+python3 scripts/browser-smoke-test.py
+```
+
+Set `BIN=/path/to/my-buddy-matt` to test a different binary.

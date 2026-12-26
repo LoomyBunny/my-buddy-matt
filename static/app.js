@@ -11,6 +11,9 @@
   var seek = document.getElementById("player-seek");
   var statusLabel = document.getElementById("player-status");
   var errorLabel = document.getElementById("player-error");
+  var volumeSlider = document.getElementById("player-volume");
+  var volumeValue = document.getElementById("player-volume-value");
+  var muteToggle = document.getElementById("player-mute");
 
   var scanDetailsOpen = false;
   var scanDismissed = false;
@@ -58,6 +61,160 @@
   if (!audio || !toggle) {
     return;
   }
+
+  var volumeStorageKey = "my-buddy-matt:volume";
+  var lastNonZeroVolume = 100;
+
+  function clampVolume(value) {
+    return Math.min(100, Math.max(0, Math.round(value)));
+  }
+
+  function normalizeVolume(value) {
+    return Math.min(100, Math.max(0, value));
+  }
+
+  function formatVolume(value) {
+    var rounded = Math.round(value * 100) / 100;
+    return value > 0 && rounded === 0 ? "<0.01" : String(rounded);
+  }
+
+  function readVolumePreference() {
+    try {
+      var stored = window.localStorage.getItem(volumeStorageKey);
+      if (stored === null) {
+        return null;
+      }
+      var parsed = JSON.parse(stored);
+      if (
+        !parsed ||
+        typeof parsed.volume !== "number" ||
+        !Number.isFinite(parsed.volume) ||
+        typeof parsed.muted !== "boolean" ||
+        (parsed.lastNonZeroVolume !== undefined &&
+          (typeof parsed.lastNonZeroVolume !== "number" ||
+            !Number.isFinite(parsed.lastNonZeroVolume)))
+      ) {
+        return null;
+      }
+      var lastNonZero =
+        parsed.lastNonZeroVolume === undefined
+          ? normalizeVolume(parsed.volume)
+          : normalizeVolume(parsed.lastNonZeroVolume);
+      return {
+        volume: normalizeVolume(parsed.volume),
+        muted: parsed.muted,
+        lastNonZeroVolume: lastNonZero > 0 ? lastNonZero : 100,
+      };
+    } catch (error) {
+      return null;
+    }
+  }
+
+  function persistVolumePreference() {
+    try {
+      window.localStorage.setItem(
+        volumeStorageKey,
+        JSON.stringify({
+          volume: normalizeVolume(audio.volume * 100),
+          muted: audio.muted,
+          lastNonZeroVolume: lastNonZeroVolume,
+        })
+      );
+    } catch (error) {
+      // Storage can be unavailable in private or restricted browsing contexts.
+    }
+  }
+
+  function syncVolumeControls() {
+    var exactVolume = normalizeVolume(audio.volume * 100);
+    var sliderVolume = clampVolume(exactVolume);
+    var displayedVolume = formatVolume(exactVolume);
+    var muted = audio.muted || audio.volume === 0;
+    if (audio.volume > 0) {
+      lastNonZeroVolume = exactVolume;
+    }
+    if (volumeSlider) {
+      volumeSlider.value = String(sliderVolume);
+      volumeSlider.setAttribute(
+        "aria-valuetext",
+        displayedVolume + " percent" + (muted ? ", muted" : "")
+      );
+    }
+    if (volumeValue) {
+      volumeValue.textContent =
+        displayedVolume + "%" + (muted ? " (muted)" : "");
+    }
+    if (muteToggle) {
+      // A toggle keeps a stable name; aria-pressed communicates its state.
+      muteToggle.textContent = "Mute";
+      muteToggle.setAttribute("aria-pressed", muted ? "true" : "false");
+      muteToggle.setAttribute("aria-label", "Mute");
+      muteToggle.title = muted ? "Unmute" : "Mute";
+    }
+  }
+
+  function restoreVolumePreference() {
+    var preference = readVolumePreference() || {
+      volume: 100,
+      muted: false,
+      lastNonZeroVolume: 100,
+    };
+    audio.volume = preference.volume / 100;
+    audio.muted = preference.muted || preference.volume === 0;
+    lastNonZeroVolume = preference.lastNonZeroVolume;
+    syncVolumeControls();
+  }
+
+  if (volumeSlider) {
+    volumeSlider.addEventListener("input", function () {
+      var next = Number(volumeSlider.value);
+      if (!Number.isFinite(next)) {
+        return;
+      }
+      next = clampVolume(next);
+      var current = normalizeVolume(audio.volume * 100);
+      if (current > 0) {
+        lastNonZeroVolume = current;
+      }
+      audio.volume = next / 100;
+      audio.muted = next === 0 ? true : false;
+      if (next > 0) {
+        lastNonZeroVolume = next;
+      }
+      syncVolumeControls();
+      persistVolumePreference();
+    });
+  }
+
+  if (muteToggle) {
+    muteToggle.addEventListener("click", function () {
+      var current = normalizeVolume(audio.volume * 100);
+      if (audio.muted || audio.volume === 0) {
+        var restored = lastNonZeroVolume > 0 ? lastNonZeroVolume : 100;
+        audio.volume = restored / 100;
+        audio.muted = false;
+        lastNonZeroVolume = restored;
+      } else {
+        if (current > 0) {
+          lastNonZeroVolume = current;
+        }
+        audio.muted = true;
+      }
+      syncVolumeControls();
+      persistVolumePreference();
+    });
+  }
+
+  audio.addEventListener("volumechange", function () {
+    if (audio.volume === 0 && !audio.muted) {
+      audio.muted = true;
+      return;
+    }
+    syncVolumeControls();
+    persistVolumePreference();
+  });
+
+  restoreVolumePreference();
 
   var currentTrack = null;
   var playbackState = "idle";
