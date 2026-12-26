@@ -39,7 +39,6 @@ const SUPPLEMENTARY_MODIFICATION: &str = "None; raw response retained byte-for-b
 const DERIVED_MODIFICATION: &str = "Core fields only were normalized for exact comparison. Raw responses and local Tags, Track Identity, Full Listens, Playback Sessions, Mix Plays, saved Mixes, and Media Files are unchanged.";
 const TRANSPORT_ERROR_MODIFICATION: &str = "No HTTP response was received. raw_body is empty; the locally generated error is recorded only in provenance_json.transport_error.";
 const NO_RESPONSE_LICENSE_CLASS: &str = "NO-HTTP-RESPONSE";
-const PARTIAL_RESPONSE_LICENSE_CLASS: &str = "PARTIAL-HTTP-RESPONSE";
 const PARTIAL_RESPONSE_MODIFICATION: &str = "A response began but the transfer failed. Partial status, headers, and body are retained; the body may be incomplete. The local transport error is recorded in provenance_json.transport_error.";
 const SEARCH_SUPPLEMENTARY_MODIFICATION: &str = "Raw search response, search-index envelope, and derived data are conservatively retained under CC BY-NC-SA 3.0. Supplementary fields are unused and undisplayed; only explicit core candidate fields are read.";
 
@@ -146,7 +145,7 @@ impl MusicBrainzTransport for CurlTransport {
             Ok(output) => output,
             Err(error) => return cleanup(Err(format!("could not execute curl: {error}"))),
         };
-        let curl_error = (!output.status.success()).then(|| {
+        let mut transport_error = (!output.status.success()).then(|| {
             format!(
                 "curl failed: {}",
                 String::from_utf8_lossy(&output.stderr).trim()
@@ -155,15 +154,64 @@ impl MusicBrainzTransport for CurlTransport {
         cleanup((|| {
             let metadata = String::from_utf8_lossy(&output.stdout);
             let mut lines = metadata.lines();
-            let status = lines
-                .next()
-                .and_then(|value| value.parse::<u16>().ok())
-                .unwrap_or(0);
-            let final_url = lines.next().unwrap_or(&request.url).to_string();
-            let body = std::fs::read(&body_path).unwrap_or_default();
-            let raw_headers = std::fs::read(&headers_path).unwrap_or_default();
+            let status = match lines.next() {
+                Some(value) => match value.parse::<u16>() {
+                    Ok(status) if status != 0 => status,
+                    Ok(_) => {
+                        record_transport_error(
+                            &mut transport_error,
+                            "curl returned invalid HTTP status metadata: status was zero".into(),
+                        );
+                        0
+                    }
+                    Err(error) => {
+                        record_transport_error(
+                            &mut transport_error,
+                            format!("curl returned invalid HTTP status metadata: {error}"),
+                        );
+                        0
+                    }
+                },
+                None => {
+                    record_transport_error(
+                        &mut transport_error,
+                        "curl returned no HTTP status metadata".into(),
+                    );
+                    0
+                }
+            };
+            let final_url = match lines.next() {
+                Some(url) if !url.trim().is_empty() => url.to_string(),
+                _ => {
+                    record_transport_error(
+                        &mut transport_error,
+                        "curl returned no effective URL metadata".into(),
+                    );
+                    request.url.clone()
+                }
+            };
+            let body = match std::fs::read(&body_path) {
+                Ok(body) => body,
+                Err(error) => {
+                    record_transport_error(
+                        &mut transport_error,
+                        format!("could not read curl body dump: {error}"),
+                    );
+                    Vec::new()
+                }
+            };
+            let raw_headers = match std::fs::read(&headers_path) {
+                Ok(headers) => headers,
+                Err(error) => {
+                    record_transport_error(
+                        &mut transport_error,
+                        format!("could not read curl header dump: {error}"),
+                    );
+                    Vec::new()
+                }
+            };
             let response_started = status != 0 || !raw_headers.is_empty() || !body.is_empty();
-            if let Some(error) = curl_error.clone()
+            if let Some(error) = transport_error.clone()
                 && !response_started
             {
                 return Err(error);
@@ -173,10 +221,19 @@ impl MusicBrainzTransport for CurlTransport {
                 body,
                 final_url,
                 headers: parse_curl_headers(&String::from_utf8_lossy(&raw_headers)),
-                transport_error: curl_error,
+                transport_error,
                 response_started,
             })
         })())
+    }
+}
+
+fn record_transport_error(slot: &mut Option<String>, message: String) {
+    if let Some(existing) = slot {
+        existing.push_str("; ");
+        existing.push_str(&message);
+    } else {
+        *slot = Some(message);
     }
 }
 
@@ -312,7 +369,7 @@ impl MusicBrainzService {
             // Reconstruct the durable global delay after a process restart. The
             // latest persisted transient expiry applies across every Album/entity.
             let provider_retry = sqlx::query_scalar::<_, Option<String>>(
-                "SELECT retry_after_at FROM provider_retry_state WHERE provider = ?",
+                "SELECT retry_after_at FROM musicbrainz_provider_retry_state WHERE provider = ?",
             )
             .bind(PROVIDER)
             .fetch_optional(self.pool())
@@ -351,10 +408,10 @@ impl MusicBrainzService {
     async fn record_global_retry(&self, delay: Duration) -> Result<()> {
         let retry_after_at = self.now() + chrono::Duration::from_std(delay)?;
         sqlx::query(
-            "INSERT INTO provider_retry_state (provider, retry_after_at, updated_at) \
+            "INSERT INTO musicbrainz_provider_retry_state (provider, retry_after_at, updated_at) \
              VALUES (?, ?, ?) ON CONFLICT(provider) DO UPDATE SET \
                retry_after_at = excluded.retry_after_at, updated_at = excluded.updated_at \
-             WHERE excluded.retry_after_at > provider_retry_state.retry_after_at",
+             WHERE excluded.retry_after_at > musicbrainz_provider_retry_state.retry_after_at",
         )
         .bind(PROVIDER)
         .bind(format_timestamp(retry_after_at))
@@ -647,9 +704,14 @@ impl RequestVariant {
     ) -> ResponseLicense {
         if let Some(error) = transport_error {
             return if error.response_started {
+                let (class, url) = if key.entity_type == EntityType::ReleaseSearch.as_str() {
+                    (SUPPLEMENTARY_LICENSE_CLASS, SUPPLEMENTARY_LICENSE_URL)
+                } else {
+                    (self.license_class, self.license_url)
+                };
                 ResponseLicense {
-                    class: PARTIAL_RESPONSE_LICENSE_CLASS,
-                    url: "",
+                    class,
+                    url,
                     modification: PARTIAL_RESPONSE_MODIFICATION,
                 }
             } else {
@@ -847,6 +909,7 @@ impl MusicBrainzService {
         kind: CacheKind,
         status: u16,
         body: Vec<u8>,
+        headers: Vec<(String, String)>,
         source_url: String,
         final_url: String,
         variant: &RequestVariant,
@@ -885,7 +948,7 @@ impl MusicBrainzService {
         let provenance = json!({
             "provider": PROVIDER, "entity_type": key.entity_type, "mbid": key.mbid,
             "request_variant": key.request_variant, "version": version,
-            "source_url": source_url, "final_url": final_url,
+            "source_url": source_url, "final_url": final_url, "headers": headers,
             "fetched_at": format_timestamp(fetched_at), "license_class": license.class,
             "license_url": license.url, "redirected": redirected,
             "modification": license.modification, "user_id": user_id,
@@ -1005,6 +1068,7 @@ impl MusicBrainzService {
                         CacheKind::Transient,
                         response.status,
                         response.body,
+                        response.headers,
                         source_url.clone(),
                         response.final_url,
                         &variant,
@@ -1033,6 +1097,7 @@ impl MusicBrainzService {
                             CacheKind::Success,
                             response.status,
                             response.body,
+                            response.headers,
                             source_url,
                             response.final_url,
                             &variant,
@@ -1055,6 +1120,7 @@ impl MusicBrainzService {
                             CacheKind::Redirect,
                             response.status,
                             response.body,
+                            response.headers,
                             source_url,
                             final_url,
                             &variant,
@@ -1073,6 +1139,7 @@ impl MusicBrainzService {
                             CacheKind::NotFound,
                             response.status,
                             response.body,
+                            response.headers,
                             source_url,
                             response.final_url,
                             &variant,
@@ -1092,6 +1159,7 @@ impl MusicBrainzService {
                         CacheKind::Transient,
                         response.status,
                         response.body,
+                        response.headers,
                         source_url.clone(),
                         response.final_url,
                         &variant,
@@ -1123,6 +1191,7 @@ impl MusicBrainzService {
                         &logical,
                         CacheKind::Transient,
                         0,
+                        Vec::new(),
                         Vec::new(),
                         source_url.clone(),
                         source_url.clone(),
@@ -3865,6 +3934,37 @@ mod tests {
         );
         assert_eq!(retry_delay_seconds(Duration::from_millis(1900)), 2);
         assert_eq!(retry_delay_seconds(Duration::ZERO), 1);
+    }
+
+    #[test]
+    fn partial_response_license_follows_request_variant() {
+        let key = |entity_type: &str| CacheKey {
+            provider: PROVIDER.into(),
+            entity_type: entity_type.into(),
+            mbid: "11111111-1111-4111-8111-111111111111".into(),
+            request_variant: "test".into(),
+            version: 1,
+        };
+        let error = Some(TransportError {
+            message: "partial",
+            response_started: true,
+        });
+        let core = RequestVariant::core(EntityType::Release).license_for_response(
+            &key(EntityType::Release.as_str()),
+            b"{}",
+            error,
+        );
+        assert_eq!(core.class, CORE_LICENSE_CLASS);
+        assert_eq!(core.url, CORE_LICENSE_URL);
+        assert!(core.modification.contains("response began"));
+
+        let search = RequestVariant::search("Album").license_for_response(
+            &key(EntityType::ReleaseSearch.as_str()),
+            b"{}",
+            error,
+        );
+        assert_eq!(search.class, SUPPLEMENTARY_LICENSE_CLASS);
+        assert_eq!(search.url, SUPPLEMENTARY_LICENSE_URL);
     }
 
     #[test]

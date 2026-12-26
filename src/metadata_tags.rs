@@ -783,9 +783,11 @@ fn parse_id3_tag(
                 continue;
             }
             FrameClass::UnknownEncoded => {
-                complete = false;
+                // Product policy for app-owned Libraries: log an unclassifiable
+                // unreadable field, withhold its unknown bytes, and ignore it for
+                // verification rather than blocking the entire Album.
                 diagnostics.push(format!(
-                    "encoded {id} frame could not be classified; raw bytes withheld"
+                    "encoded {id} frame could not be classified; raw bytes withheld and field ignored for verification"
                 ));
                 cursor = frame_end;
                 continue;
@@ -1034,6 +1036,15 @@ fn parse_ufid(content: &[u8], output: &mut Vec<TagObservation>) -> ImportReport 
         };
     }
     if &content[..end] != UFID_OWNER.as_bytes() {
+        if content.starts_with(UFID_OWNER.as_bytes()) {
+            let message = "malformed MusicBrainz UFID owner; original frame preserved in value_hex"
+                .to_string();
+            push_unparsed(output, "ID3v2", "UFID", UFID_OWNER, content, &message);
+            return ImportReport {
+                complete: false,
+                diagnostics: vec![message],
+            };
+        }
         return ImportReport {
             complete: true,
             diagnostics: Vec::new(),
@@ -1646,16 +1657,35 @@ mod tests {
     #[test]
     fn odd_utf16_and_unterminated_ufid_are_diagnostics() {
         const ID: &str = "44444444-4444-4444-8444-444444444444";
-        let mut content = vec![1];
-        content.extend_from_slice(&utf16le("MusicBrainz Artist Id", true));
-        content.extend_from_slice(&[0, 0]);
-        content.extend_from_slice(&utf16le(ID, false));
-        content.push(0x41);
-        let bytes = test_tag(vec![test_frame("TXXX", &content)]);
-        let mut observations = Vec::new();
-        parse_id3_tag(&bytes, 0, &mut observations).unwrap();
-        assert!(!observations[0].is_valid);
-        assert!(observations[0].value.contains(char::REPLACEMENT_CHARACTER));
+        for (description, value) in [("MusicBrainz Artist Id", ID), ("CATALOGNUMBER", "CAT-123")] {
+            let mut content = vec![1];
+            content.extend_from_slice(&utf16le(description, true));
+            content.extend_from_slice(&[0, 0]);
+            content.extend_from_slice(&utf16le(value, false));
+            content.push(0x41);
+            let bytes = test_tag(vec![test_frame("TXXX", &content)]);
+            let mut observations = Vec::new();
+            let report = parse_id3_tag(&bytes, 0, &mut observations).unwrap();
+            assert!(
+                !report.complete,
+                "odd UTF-16 import completed for {description}"
+            );
+            assert!(
+                report.diagnostics.join("\n").contains("odd-length UTF-16"),
+                "{description}: {:?}",
+                report.diagnostics
+            );
+            assert_eq!(observations.len(), 1);
+            assert_eq!(observations[0].identifier_kind, IdentifierKind::Unparsed);
+            assert!(!observations[0].is_valid);
+            assert!(
+                observations[0]
+                    .validation_error
+                    .as_deref()
+                    .unwrap()
+                    .contains("odd-length UTF-16")
+            );
+        }
 
         let mut observations = Vec::new();
         parse_ufid(format!("{UFID_OWNER}{ID}").as_bytes(), &mut observations);
@@ -1668,6 +1698,29 @@ mod tests {
                 .unwrap()
                 .contains("terminator")
         );
+    }
+
+    #[test]
+    fn malformed_musicbrainz_ufid_owner_is_quarantined() {
+        const ID: &str = "22222222-2222-4222-8222-222222222222";
+        let mut content = UFID_OWNER.as_bytes().to_vec();
+        content.push(0xff);
+        content.push(0);
+        content.extend_from_slice(ID.as_bytes());
+        let bytes = test_tag(vec![test_frame("UFID", &content)]);
+        let mut observations = Vec::new();
+        let report = parse_id3_tag(&bytes, 0, &mut observations).unwrap();
+        assert!(!report.complete, "malformed owner was treated as unrelated");
+        assert!(
+            report.diagnostics.join("\n").contains("UFID owner"),
+            "{:?}",
+            report.diagnostics
+        );
+        assert_eq!(observations.len(), 1);
+        assert_eq!(observations[0].identifier_kind, IdentifierKind::Unparsed);
+        assert_eq!(observations[0].namespace, "UFID");
+        assert_eq!(observations[0].value_hex, hex(&content));
+        assert!(!observations[0].is_valid);
     }
 
     #[test]

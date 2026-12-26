@@ -269,16 +269,10 @@ async fn scan_library(
                 DirectoryItem::Directory(path) => subdirectories.push(path),
                 DirectoryItem::Error(path, error) => {
                     let message = error.to_string();
-                    if error.kind() != std::io::ErrorKind::NotFound {
-                        preserve_path_on_io_error(
-                            pool,
-                            music_dir,
-                            &path,
-                            &mut seen_paths,
-                            &message,
-                        )
+                    // An entry-level NotFound does not confirm that siblings or
+                    // unvisited entries were removed. Preserve the affected path.
+                    preserve_path_on_io_error(pool, music_dir, &path, &mut seen_paths, &message)
                         .await?;
-                    }
                     batch
                         .errors
                         .push((relative_path(music_dir, &path), message));
@@ -468,14 +462,15 @@ async fn process_audio_file(
             return Ok(());
         }
     };
-    if !extracted.identifier_import_complete {
-        let diagnostic = if extracted.identifier_diagnostics.is_empty() {
+    for diagnostic in &extracted.identifier_diagnostics {
+        batch.errors.push((relative.clone(), diagnostic.clone()));
+    }
+    if !extracted.identifier_import_complete && extracted.identifier_diagnostics.is_empty() {
+        batch.errors.push((
+            relative.clone(),
             "identifier import incomplete; previous observations are preserved where present"
-                .to_string()
-        } else {
-            extracted.identifier_diagnostics.join("; ")
-        };
-        batch.errors.push((relative.clone(), diagnostic));
+                .into(),
+        ));
     }
 
     batch.media_files.push(PendingMediaFile {
@@ -1028,7 +1023,16 @@ async fn get_or_create_album(
 fn read_directory(dir: &Path) -> std::io::Result<Vec<DirectoryItem>> {
     let mut items = Vec::new();
     for entry in fs::read_dir(dir)? {
-        let entry = entry?;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                // Keep entries already collected and quarantine the directory;
+                // the failing entry's path is unknown, so this is not proof that
+                // any sibling was removed.
+                items.push(DirectoryItem::Error(dir.to_path_buf(), error));
+                continue;
+            }
+        };
         let path = entry.path();
         match entry.file_type() {
             Ok(file_type) if file_type.is_dir() => items.push(DirectoryItem::Directory(path)),

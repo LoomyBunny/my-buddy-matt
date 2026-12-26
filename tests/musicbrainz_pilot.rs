@@ -2532,6 +2532,27 @@ async fn baseline_marks_pending_imports_and_separates_acoustid_coverage() {
     assert!(page.body.contains("pending identifier import"));
     assert!(!page.body.contains("No supported identifier Tags declared"));
 
+    let failed = PilotFixture::new(false).await;
+    sqlx::query(
+        "UPDATE media_files SET identifier_version = 2, updated_at = '2020-01-01T00:00:00.000Z' \
+         WHERE id = ?",
+    )
+    .bind(failed.media_file_id)
+    .execute(&failed.pool)
+    .await
+    .unwrap();
+    let failed_service = failed.service(core_mock(), Arc::new(FakeClock::new()), Duration::ZERO);
+    let failed_baseline = failed_service
+        .baseline(failed.album_id, failed.host_id)
+        .await
+        .unwrap();
+    assert_eq!(failed_baseline.identifier_incomplete_file_count, 1);
+    assert!(failed_baseline.files[0].observations.is_empty());
+    assert!(
+        failed_baseline.files[0].scanned_at.is_none(),
+        "failed first import must not inherit the old Library update time"
+    );
+
     let acoustid = PilotFixture::new(false).await;
     acoustid
         .add_observation(acoustid.media_file_id, 0, "acoustid", ARTIST, true)
@@ -2671,6 +2692,115 @@ fn fixture_vorbis_comment(key: &str, value: &[u8]) -> Vec<u8> {
     comment.push(b'=');
     comment.extend_from_slice(value);
     comment
+}
+
+#[tokio::test]
+async fn unclassifiable_tag_is_logged_and_ignored_for_verification() {
+    let temp = tempfile::tempdir().unwrap();
+    let music_dir = temp.path().join("music");
+    let data_dir = temp.path().join("data");
+    std::fs::create_dir_all(&music_dir).unwrap();
+    let original = std::fs::read(fixture_path("track.mp3")).unwrap();
+    let mut ufid = b"http://musicbrainz.org\0".to_vec();
+    ufid.extend_from_slice(RECORDING.as_bytes());
+    let unknown_content = [3, b'u', b'n', b'r', b'e', b'l', b'a', b't', b'e', b'd'];
+    let unknown = fixture_frame("TXXX", &unknown_content);
+    let mut tag = fixture_tag(vec![
+        fixture_text("TIT2", "Song"),
+        fixture_text("TPE1", "Artist"),
+        fixture_text("TALB", "Album"),
+        fixture_text("TRCK", "1"),
+        fixture_text("TPOS", "1"),
+        fixture_txxx("MusicBrainz Album Id", RELEASE.as_bytes()),
+        fixture_txxx("MusicBrainz Release Track Id", RELEASE_TRACK.as_bytes()),
+        fixture_frame("UFID", &ufid),
+        fixture_txxx("MusicBrainz Artist Id", ARTIST.as_bytes()),
+        fixture_txxx("MusicBrainz Album Artist Id", ARTIST.as_bytes()),
+        fixture_text("TSRC", ISRC),
+        fixture_txxx("BARCODE", BARCODE.as_bytes()),
+        unknown,
+    ]);
+    tag.extend_from_slice(strip_fixture_id3(&original));
+    std::fs::write(music_dir.join("owned.mp3"), tag).unwrap();
+    let pool = db::open(&data_dir).await.unwrap();
+    library::begin_scan(&pool).await.unwrap();
+    library::run_scan(
+        pool.clone(),
+        music_dir,
+        library::ScanOptions {
+            batch_size: 25,
+            batch_delay: Duration::ZERO,
+        },
+    )
+    .await;
+
+    let diagnostics = sqlx::query_scalar::<_, String>("SELECT message FROM scan_errors")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    let version = sqlx::query_scalar::<_, i64>("SELECT identifier_version FROM media_files")
+        .fetch_optional(&pool)
+        .await
+        .unwrap();
+    assert!(
+        version.is_some(),
+        "scan produced no Media File row; scan diagnostics: {diagnostics:?}"
+    );
+    assert_eq!(
+        version,
+        Some(1),
+        "unclassifiable tag must be logged and ignored"
+    );
+    assert!(
+        diagnostics.join("\n").contains("could not be classified"),
+        "unreadable tag must be written to the app error log: {diagnostics:?}"
+    );
+    let raw_observations =
+        sqlx::query_scalar::<_, String>("SELECT value_hex FROM media_file_identifier_observations")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    let unknown_hex = unknown_content
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    assert!(!raw_observations.contains(&unknown_hex));
+
+    let host_id = sqlx::query_scalar::<_, i64>("SELECT id FROM users WHERE role = 'host'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let album_id = sqlx::query_scalar::<_, i64>("SELECT album_id FROM tracks LIMIT 1")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let transport = core_mock();
+    let service = MusicBrainzService::with_options(
+        pool,
+        transport.clone(),
+        Arc::new(FakeClock::new()),
+        "https://musicbrainz.test/ws/2".into(),
+        USER_AGENT.into(),
+        Duration::ZERO,
+    );
+    let baseline = service.baseline(album_id, host_id).await.unwrap();
+    assert_eq!(baseline.identifier_imported_file_count, 1);
+    assert!(
+        baseline
+            .diagnostics
+            .join("\n")
+            .contains("could not be classified"),
+        "the app error log must remain visible in the offline baseline"
+    );
+    let verified = service
+        .verify(album_id, host_id, None, false)
+        .await
+        .unwrap();
+    assert!(
+        transport.count() > 0,
+        "ignored unclassifiable tag must not block explicit verification"
+    );
+    assert!(!verified.evidence.join("\n").contains("quarantined"));
 }
 
 #[cfg(unix)]
@@ -3983,10 +4113,11 @@ async fn provider_cooldown_survives_purge_and_restart() {
         2,
         "purge/restart cannot reset provider cooldown"
     );
-    let durable = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM provider_retry_state")
-        .fetch_one(&fixture.pool)
-        .await
-        .unwrap();
+    let durable =
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM musicbrainz_provider_retry_state")
+            .fetch_one(&fixture.pool)
+            .await
+            .unwrap();
     assert_eq!(durable, 1);
 }
 
@@ -4052,15 +4183,149 @@ exit 28
     .unwrap();
     assert_eq!(row.0, 200);
     assert_eq!(row.1, br#"{"id":"partial""#);
-    assert_eq!(row.2, "PARTIAL-HTTP-RESPONSE");
+    assert_eq!(row.2, "CC-BY-NC-SA-3.0");
     assert!(row.3.contains("response began"));
     assert_eq!(row.5, "transient");
+    let license_url = sqlx::query_scalar::<_, String>(
+        "SELECT license_url FROM musicbrainz_raw_responses ORDER BY version DESC LIMIT 1",
+    )
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        license_url,
+        "https://creativecommons.org/licenses/by-nc-sa/3.0/"
+    );
     let provenance: Value = serde_json::from_str(&row.4).unwrap();
     assert_eq!(provenance["response_started"], true);
+    assert!(
+        provenance["headers"]
+            .as_array()
+            .is_some_and(|headers| headers.contains(&json!(["Retry-After", "2"]))),
+        "partial response headers must persist: {provenance}"
+    );
     assert!(
         provenance["transport_error"]
             .as_str()
             .unwrap()
             .contains("curl failed")
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn curl_dump_and_metadata_failures_are_never_successful_responses() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let script = temp.path().join("missing-body-curl.sh");
+    std::fs::write(
+        &script,
+        r#"#!/bin/sh
+header=
+body=
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --dump-header) header=$2; shift 2;;
+    --output) body=$2; shift 2;;
+    *) shift;;
+  esac
+done
+printf 'HTTP/1.1 200 OK\r\nRetry-After: 0\r\n\r\n' > "$header"
+printf '200\nhttps://musicbrainz.test/missing-body\n'
+exit 0
+"#,
+    )
+    .unwrap();
+    let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+    permissions.set_mode(0o700);
+    std::fs::set_permissions(&script, permissions).unwrap();
+    let transport = Arc::new(CurlTransport::new(script.to_string_lossy().into_owned()));
+    let fixture = PilotFixture::new(false).await;
+    let service = fixture.service(
+        transport.clone(),
+        Arc::new(FakeClock::new()),
+        Duration::ZERO,
+    );
+    let result = service
+        .cache_supplementary(
+            fixture.album_id,
+            fixture.host_id,
+            SupplementaryEntity::Release,
+            RELEASE,
+            false,
+        )
+        .await;
+    assert!(
+        matches!(result, Err(MusicBrainzError::Transient { .. })),
+        "an unreadable body dump became a successful response: {result:?}"
+    );
+    let row = sqlx::query_as::<_, (i64, String, String, String, String)>(
+        "SELECT http_status, response_kind, license_class, license_url, provenance_json \
+         FROM musicbrainz_raw_responses ORDER BY version DESC LIMIT 1",
+    )
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    assert_eq!(row.0, 200);
+    assert_eq!(row.1, "transient");
+    assert_eq!(row.2, "CC-BY-NC-SA-3.0");
+    assert_eq!(row.3, "https://creativecommons.org/licenses/by-nc-sa/3.0/");
+    let provenance: Value = serde_json::from_str(&row.4).unwrap();
+    assert!(
+        provenance["transport_error"]
+            .as_str()
+            .unwrap()
+            .contains("body"),
+        "{provenance}"
+    );
+
+    let request = TransportRequest {
+        url: "https://musicbrainz.test/missing-body".into(),
+        user_agent: USER_AGENT.into(),
+    };
+    let direct = transport.get(request.clone()).unwrap();
+    assert!(direct.response_started);
+    assert!(
+        direct
+            .transport_error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("body")
+    );
+
+    let invalid_script = temp.path().join("invalid-status-curl.sh");
+    std::fs::write(
+        &invalid_script,
+        r#"#!/bin/sh
+header=
+body=
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --dump-header) header=$2; shift 2;;
+    --output) body=$2; shift 2;;
+    *) shift;;
+  esac
+done
+printf 'HTTP/1.1 200 OK\r\n\r\n' > "$header"
+printf '{}' > "$body"
+printf 'not-a-status\nhttps://musicbrainz.test/invalid-status\n'
+exit 0
+"#,
+    )
+    .unwrap();
+    let mut permissions = std::fs::metadata(&invalid_script).unwrap().permissions();
+    permissions.set_mode(0o700);
+    std::fs::set_permissions(&invalid_script, permissions).unwrap();
+    let invalid = CurlTransport::new(invalid_script.to_string_lossy().into_owned())
+        .get(request)
+        .unwrap();
+    assert!(
+        invalid
+            .transport_error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("status"),
+        "invalid curl status metadata was silently accepted: {invalid:?}"
     );
 }
