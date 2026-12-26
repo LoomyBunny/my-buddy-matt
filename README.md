@@ -70,6 +70,10 @@ cargo test
 Integration tests in `tests/app_shell.rs` boot the real binary against temporary
 music and data directories and exercise it through HTTP.
 
+See [Container build caching](docs/container-builds.md) for fast incremental
+Docker builds, optional BuildKit cache mounts, and the repeatable cache
+verification workflow.
+
 ### Container smoke test
 
 Builds the image and verifies the empty-library page, the read-only music mount,
