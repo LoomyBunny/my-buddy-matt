@@ -23,6 +23,8 @@ pub enum IdentifierKind {
     AcoustId,
     AcoustIdFingerprint,
     CatalogNumber,
+    /// Diagnostic only: encoded frame bytes whose identifier could not be decoded safely.
+    Unparsed,
 }
 
 impl IdentifierKind {
@@ -40,6 +42,7 @@ impl IdentifierKind {
             Self::AcoustId => "acoustid",
             Self::AcoustIdFingerprint => "acoustid_fingerprint",
             Self::CatalogNumber => "catalog_number",
+            Self::Unparsed => "unparsed",
         }
     }
 
@@ -58,6 +61,7 @@ impl IdentifierKind {
             "acoustid" => Self::AcoustId,
             "acoustid_fingerprint" => Self::AcoustIdFingerprint,
             "catalog_number" => Self::CatalogNumber,
+            "unparsed" => Self::Unparsed,
             _ => return None,
         })
     }
@@ -398,6 +402,20 @@ fn push(
     });
 }
 
+fn push_unparsed(output: &mut Vec<TagObservation>, frame: &str, raw: &[u8], error: &str) {
+    output.push(TagObservation {
+        tag_format: "ID3v2".into(),
+        namespace: frame.into(),
+        key: frame.into(),
+        value: String::from_utf8_lossy(raw).into_owned(),
+        value_hex: hex(raw),
+        identifier_kind: IdentifierKind::Unparsed,
+        value_order: output.len(),
+        is_valid: false,
+        validation_error: Some(error.to_string()),
+    });
+}
+
 pub fn validate_identifier(kind: IdentifierKind, value: &str) -> Result<(), String> {
     if kind.is_mbid() {
         return validate_uuid(value);
@@ -431,6 +449,7 @@ pub fn validate_identifier(kind: IdentifierKind, value: &str) -> Result<(), Stri
                 Ok(())
             }
         }
+        IdentifierKind::Unparsed => Err("encoded frame requires an unparsed diagnostic".into()),
         _ => validate_uuid(value),
     }
 }
@@ -544,7 +563,9 @@ fn parse_id3_tag(bytes: &[u8], offset: usize, output: &mut Vec<TagObservation>) 
         let content = match prepare_frame_content(major, format_flags, content) {
             Ok(content) => content,
             Err(error) => {
-                tracing::warn!(%error, frame = id, "skipping unsupported ID3 frame encoding");
+                let diagnostic = error.to_string();
+                push_unparsed(output, id, content, &diagnostic);
+                tracing::warn!(%error, frame = id, "preserving unsupported ID3 frame as a diagnostic");
                 cursor = frame_end;
                 continue;
             }
@@ -1002,5 +1023,36 @@ mod tests {
                 .unwrap()
                 .contains("non-UTF-8")
         );
+    }
+
+    #[test]
+    fn unsupported_frame_encoding_preserves_raw_diagnostic_and_later_evidence() {
+        const TRACK: &str = "33333333-3333-4333-8333-333333333333";
+        let mut compressed = test_txxx("MusicBrainz Album Id", "encoded");
+        compressed[9] = 0x08; // ID3v2.4 compression flag.
+        let raw_content = compressed[10..].to_vec();
+        let bytes = test_tag(vec![
+            compressed,
+            test_txxx("MusicBrainz Release Track Id", TRACK),
+        ]);
+        let mut observations = Vec::new();
+        parse_id3_tag(&bytes, 0, &mut observations).unwrap();
+        assert_eq!(observations.len(), 2);
+        assert_eq!(observations[0].identifier_kind, IdentifierKind::Unparsed);
+        assert!(!observations[0].is_valid);
+        assert_eq!(observations[0].value_hex, hex(&raw_content));
+        assert!(
+            observations[0]
+                .validation_error
+                .as_deref()
+                .unwrap()
+                .contains("compressed or encrypted")
+        );
+        assert_eq!(
+            observations[1].identifier_kind,
+            IdentifierKind::ReleaseTrack
+        );
+        assert_eq!(observations[1].value, TRACK);
+        assert!(observations[1].is_valid);
     }
 }
