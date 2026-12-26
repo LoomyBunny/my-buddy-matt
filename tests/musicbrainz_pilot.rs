@@ -2228,3 +2228,368 @@ async fn every_repeated_recording_appearance_is_compared() {
             .any(|issue| issue.contains("Recording length differs between lookups"))
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn baseline_marks_pending_imports_and_separates_acoustid_coverage() {
+    let pending = PilotFixture::new(false).await;
+    sqlx::query("UPDATE media_files SET identifier_version = 0 WHERE id = ?")
+        .bind(pending.media_file_id)
+        .execute(&pending.pool)
+        .await
+        .unwrap();
+    let pending_service = pending.service(core_mock(), Arc::new(FakeClock::new()), Duration::ZERO);
+    let baseline = pending_service
+        .baseline(pending.album_id, pending.host_id)
+        .await
+        .unwrap();
+    assert_eq!(baseline.identifier_pending_file_count, 1);
+    assert_eq!(baseline.identifier_imported_file_count, 0);
+    assert!(baseline.files[0].scanned_at.is_none());
+    let app = start_app(&pending, pending_service).await;
+    let page = get(&app, &format!("/albums/{}/musicbrainz", pending.album_id));
+    assert!(page.body.contains("pending identifier import"));
+    assert!(!page.body.contains("No supported identifier Tags declared"));
+
+    let acoustid = PilotFixture::new(false).await;
+    acoustid
+        .add_observation(acoustid.media_file_id, 0, "acoustid", ARTIST, true)
+        .await;
+    let service = acoustid.service(core_mock(), Arc::new(FakeClock::new()), Duration::ZERO);
+    let baseline = service
+        .baseline(acoustid.album_id, acoustid.host_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        baseline.mbid_file_coverage, 0,
+        "AcoustID is not a MusicBrainz MBID"
+    );
+    assert_eq!(baseline.acoustid_file_coverage, 1);
+}
+
+#[tokio::test]
+async fn offline_conflicts_cover_all_identifier_families() {
+    let fixture = PilotFixture::new(true).await;
+    for (order, kind, value) in [
+        (7, "isrc", "GBABC1234567"),
+        (8, "barcode", "987654321098"),
+        (9, "acoustid", ARTIST),
+        (10, "acoustid", OTHER_ARTIST),
+        (11, "release_group", RELEASE),
+        (12, "release_group", OTHER_RELEASE),
+        (13, "work", ARTIST),
+        (14, "work", OTHER_ARTIST),
+    ] {
+        fixture
+            .add_observation(fixture.media_file_id, order, kind, value, true)
+            .await;
+    }
+    let service = fixture.service(core_mock(), Arc::new(FakeClock::new()), Duration::ZERO);
+    let baseline = service
+        .baseline(fixture.album_id, fixture.host_id)
+        .await
+        .unwrap();
+    let conflicts = baseline.conflicts.join("\n");
+    for kind in ["isrc", "barcode", "acoustid", "release_group", "work"] {
+        assert!(
+            conflicts.contains(kind),
+            "missing offline {kind} conflict: {conflicts}"
+        );
+    }
+}
+
+fn fixture_frame(id: &str, content: &[u8]) -> Vec<u8> {
+    let mut frame = Vec::new();
+    frame.extend_from_slice(id.as_bytes());
+    let size = content.len() as u32;
+    frame.extend_from_slice(&[
+        ((size >> 21) & 0x7f) as u8,
+        ((size >> 14) & 0x7f) as u8,
+        ((size >> 7) & 0x7f) as u8,
+        (size & 0x7f) as u8,
+        0,
+        0,
+    ]);
+    frame.extend_from_slice(content);
+    frame
+}
+
+fn fixture_text(id: &str, value: &str) -> Vec<u8> {
+    let mut content = vec![3];
+    content.extend_from_slice(value.as_bytes());
+    fixture_frame(id, &content)
+}
+
+fn fixture_txxx(description: &str, value: &[u8]) -> Vec<u8> {
+    let mut content = vec![3];
+    content.extend_from_slice(description.as_bytes());
+    content.push(0);
+    content.extend_from_slice(value);
+    fixture_frame("TXXX", &content)
+}
+
+fn fixture_tag(frames: Vec<Vec<u8>>) -> Vec<u8> {
+    let content: Vec<u8> = frames.into_iter().flatten().collect();
+    let size = content.len() as u32;
+    let mut tag = vec![b'I', b'D', b'3', 4, 0, 0];
+    tag.extend_from_slice(&[
+        ((size >> 21) & 0x7f) as u8,
+        ((size >> 14) & 0x7f) as u8,
+        ((size >> 7) & 0x7f) as u8,
+        (size & 0x7f) as u8,
+    ]);
+    tag.extend_from_slice(&content);
+    tag
+}
+
+fn strip_fixture_id3(bytes: &[u8]) -> &[u8] {
+    if bytes.starts_with(b"ID3") && bytes.len() >= 10 {
+        let size = bytes[6..10]
+            .iter()
+            .fold(0usize, |value, byte| (value << 7) | (byte & 0x7f) as usize);
+        return &bytes[10 + size..];
+    }
+    bytes
+}
+
+fn fixturize_flac_comments(bytes: &[u8], comments: &[Vec<u8>]) -> Vec<u8> {
+    let start = bytes
+        .windows(4)
+        .position(|window| window == b"fLaC")
+        .unwrap();
+    let mut cursor = start + 4;
+    loop {
+        let header = &bytes[cursor..cursor + 4];
+        let block_type = header[0] & 0x7f;
+        let length = header[1..4]
+            .iter()
+            .fold(0usize, |value, byte| (value << 8) | *byte as usize);
+        let end = cursor + 4 + length;
+        if block_type == 4 {
+            let mut payload = Vec::new();
+            payload.extend_from_slice(&0u32.to_le_bytes());
+            payload.extend_from_slice(&(comments.len() as u32).to_le_bytes());
+            for comment in comments {
+                payload.extend_from_slice(&(comment.len() as u32).to_le_bytes());
+                payload.extend_from_slice(comment);
+            }
+            let mut output = bytes[..cursor].to_vec();
+            output.push(header[0]);
+            let size = payload.len() as u32;
+            output.extend_from_slice(&[(size >> 16) as u8, (size >> 8) as u8, size as u8]);
+            output.extend_from_slice(&payload);
+            output.extend_from_slice(&bytes[end..]);
+            return output;
+        }
+        cursor = end;
+    }
+}
+
+fn fixture_vorbis_comment(key: &str, value: &[u8]) -> Vec<u8> {
+    let mut comment = key.as_bytes().to_vec();
+    comment.push(b'=');
+    comment.extend_from_slice(value);
+    comment
+}
+
+#[tokio::test]
+async fn malformed_id3_fixture_preserves_valid_evidence_and_existing_rows() {
+    let temp = tempfile::tempdir().unwrap();
+    let music_dir = temp.path().join("music");
+    let data_dir = temp.path().join("data");
+    std::fs::create_dir_all(&music_dir).unwrap();
+    let original = std::fs::read(fixture_path("track.mp3")).unwrap();
+    let mut ufid = b"http://musicbrainz.org\0".to_vec();
+    ufid.extend_from_slice(RECORDING.as_bytes());
+    let mut tag = fixture_tag(vec![
+        fixture_text("TIT2", "Malformed ID3"),
+        fixture_text("TPE1", "Artist"),
+        fixture_text("TALB", "Album"),
+        fixture_text("TRCK", "1"),
+        fixture_text("TPOS", "1"),
+        fixture_txxx("MusicBrainz Artist Id", ARTIST.as_bytes()),
+        fixture_txxx("MusicBrainz Artist Id", OTHER_ARTIST.as_bytes()),
+        fixture_txxx("MusicBrainz Album Id", b"not-a-uuid"),
+        fixture_txxx("MusicBrainz Album Id", OTHER_RELEASE.as_bytes()),
+        fixture_frame(
+            "TXXX",
+            &[3, b'u', b'n', b'r', b'e', b'l', b'a', b't', b'e', b'd'],
+        ),
+        fixture_frame("UFID", &ufid),
+        fixture_txxx("MusicBrainz Release Track Id", RELEASE_TRACK.as_bytes()),
+        fixture_txxx("MusicBrainz Album Id", RELEASE.as_bytes()),
+    ]);
+    tag.extend_from_slice(strip_fixture_id3(&original));
+    let path = music_dir.join("malformed.mp3");
+    std::fs::write(&path, &tag).unwrap();
+    let pool = db::open(&data_dir).await.unwrap();
+    library::begin_scan(&pool).await.unwrap();
+    library::run_scan(
+        pool.clone(),
+        music_dir.clone(),
+        library::ScanOptions {
+            batch_size: 25,
+            batch_delay: Duration::ZERO,
+        },
+    )
+    .await;
+    let state = sqlx::query_scalar::<_, String>("SELECT state FROM scan_status WHERE id = 1")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(state, "completed");
+    let (media_file_id, preferred): (i64, Option<i64>) = sqlx::query_as(
+        "SELECT mf.id, t.preferred_media_file_id FROM media_files mf JOIN tracks t ON t.id = mf.track_id",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(preferred.is_some());
+    let observations = sqlx::query_as::<_, (String, String, i64, String)>(
+        "SELECT identifier_kind, value, is_valid, value_hex FROM media_file_identifier_observations \
+         WHERE media_file_id = ? ORDER BY value_order",
+    )
+    .bind(media_file_id)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert!(
+        observations
+            .iter()
+            .any(|row| row.0 == "recording" && row.1 == RECORDING)
+    );
+    assert!(
+        observations
+            .iter()
+            .any(|row| row.0 == "release_track" && row.1 == RELEASE_TRACK)
+    );
+    assert!(
+        observations
+            .iter()
+            .any(|row| row.0 == "release" && row.1 == "not-a-uuid" && row.2 == 0)
+    );
+    let artists: Vec<&str> = observations
+        .iter()
+        .filter(|row| row.0 == "artist")
+        .map(|row| row.1.as_str())
+        .collect();
+    assert_eq!(artists, vec![ARTIST, OTHER_ARTIST]);
+
+    // A catastrophic tag-size error must not delete the existing row/evidence.
+    std::thread::sleep(Duration::from_millis(20));
+    let mut corrupted = std::fs::read(&path).unwrap();
+    corrupted[6..10].fill(0x7f);
+    std::fs::write(&path, corrupted).unwrap();
+    library::begin_scan(&pool).await.unwrap();
+    library::run_scan(
+        pool.clone(),
+        music_dir.clone(),
+        library::ScanOptions {
+            batch_size: 25,
+            batch_delay: Duration::ZERO,
+        },
+    )
+    .await;
+    let (preserved_id, preserved_preferred): (i64, Option<i64>) = sqlx::query_as(
+        "SELECT mf.id, t.preferred_media_file_id FROM media_files mf JOIN tracks t ON t.id = mf.track_id",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(preserved_id, media_file_id);
+    assert!(preserved_preferred.is_some());
+    let valid = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM media_file_identifier_observations \
+         WHERE media_file_id = ? AND identifier_kind = 'recording' AND value = ? AND is_valid = 1",
+    )
+    .bind(media_file_id)
+    .bind(RECORDING)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        valid, 1,
+        "valid evidence remains visible after malformed rescan"
+    );
+}
+
+#[tokio::test]
+async fn malformed_vorbis_fixture_preserves_non_utf8_and_conflicts() {
+    let temp = tempfile::tempdir().unwrap();
+    let music_dir = temp.path().join("music");
+    let data_dir = temp.path().join("data");
+    std::fs::create_dir_all(&music_dir).unwrap();
+    let original = std::fs::read(fixture_path("track.flac")).unwrap();
+    let comments = vec![
+        fixture_vorbis_comment("TITLE", b"Malformed Vorbis"),
+        fixture_vorbis_comment("ARTIST", b"Artist"),
+        fixture_vorbis_comment("ALBUM", b"Album"),
+        fixture_vorbis_comment("TRACKNUMBER", b"1"),
+        fixture_vorbis_comment("DISCNUMBER", b"1"),
+        fixture_vorbis_comment("MUSICBRAINZ_TRACKID", RECORDING.as_bytes()),
+        fixture_vorbis_comment("MUSICBRAINZ_RELEASETRACKID", RELEASE_TRACK.as_bytes()),
+        fixture_vorbis_comment("MUSICBRAINZ_ARTISTID", ARTIST.as_bytes()),
+        fixture_vorbis_comment("MUSICBRAINZ_ARTISTID", OTHER_ARTIST.as_bytes()),
+        fixture_vorbis_comment("MUSICBRAINZ_ALBUMID", RELEASE.as_bytes()),
+        fixture_vorbis_comment("MUSICBRAINZ_ALBUMID", OTHER_RELEASE.as_bytes()),
+        fixture_vorbis_comment("MUSICBRAINZ_ALBUMID", b"not-a-uuid"),
+        fixture_vorbis_comment("MUSICBRAINZ_WORKID", OTHER_ARTIST.as_bytes()),
+        fixture_vorbis_comment("MUSICBRAINZ_WORKID", b"bad\xff"),
+    ];
+    let path = music_dir.join("malformed.flac");
+    std::fs::write(&path, fixturize_flac_comments(&original, &comments)).unwrap();
+    let pool = db::open(&data_dir).await.unwrap();
+    library::begin_scan(&pool).await.unwrap();
+    library::run_scan(
+        pool.clone(),
+        music_dir.clone(),
+        library::ScanOptions {
+            batch_size: 25,
+            batch_delay: Duration::ZERO,
+        },
+    )
+    .await;
+    let observations = sqlx::query_as::<_, (String, String, i64, String, String)>(
+        "SELECT identifier_kind, value, is_valid, value_hex, validation_error \
+         FROM media_file_identifier_observations ORDER BY value_order",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert!(
+        observations
+            .iter()
+            .any(|row| row.0 == "recording" && row.1 == RECORDING && row.2 == 1)
+    );
+    let malformed = observations
+        .iter()
+        .find(|row| row.0 == "work" && row.3.ends_with("ff"))
+        .expect("non-UTF-8 raw observation");
+    assert_eq!(malformed.2, 0);
+    assert!(malformed.4.contains("non-UTF-8"));
+    let host_id = sqlx::query_scalar::<_, i64>("SELECT id FROM users WHERE role = 'host'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let album_id = sqlx::query_scalar::<_, i64>("SELECT album_id FROM tracks LIMIT 1")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let service = MusicBrainzService::with_options(
+        pool.clone(),
+        core_mock(),
+        Arc::new(FakeClock::new()),
+        "https://musicbrainz.test/ws/2".into(),
+        USER_AGENT.into(),
+        Duration::ZERO,
+    );
+    let baseline = service.baseline(album_id, host_id).await.unwrap();
+    let conflicts = baseline.conflicts.join("\n");
+    assert!(conflicts.contains("release"));
+    assert!(conflicts.contains("malformed"));
+}
+
+fn fixture_path(name: &str) -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name)
+}

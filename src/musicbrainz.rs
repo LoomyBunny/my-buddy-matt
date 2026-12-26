@@ -1111,6 +1111,8 @@ pub struct Baseline {
     pub advisory_state: &'static str,
     pub track_count: i64,
     pub media_file_count: i64,
+    pub identifier_imported_file_count: i64,
+    pub identifier_pending_file_count: i64,
     pub tracks_with_full_listens: i64,
     pub full_listen_count: i64,
     pub playback_session_count: i64,
@@ -1135,7 +1137,8 @@ pub struct BaselineFile {
     pub file_size: i64,
     pub modified_ns: i64,
     pub content_sha256: Option<String>,
-    pub scanned_at: String,
+    pub identifier_version: i64,
+    pub scanned_at: Option<String>,
     pub track_full_listen_count: i64,
     pub observations: Vec<ObservationView>,
 }
@@ -1251,7 +1254,7 @@ struct ObservationRow {
 
 impl ObservationRow {
     fn kind(&self) -> Option<IdentifierKind> {
-        identifier_kind_from_str(&self.identifier_kind)
+        IdentifierKind::from_str(&self.identifier_kind)
     }
     fn view(&self) -> ObservationView {
         ObservationView {
@@ -1493,11 +1496,12 @@ impl MusicBrainzService {
                 i64,
                 i64,
                 Option<String>,
+                i64,
                 String,
             ),
         >(
             "SELECT mf.id, mf.track_id, mf.path, t.normalized_identity_key, mf.file_size, \
-                    mf.modified_ns, mf.content_sha256, mf.updated_at \
+                    mf.modified_ns, mf.content_sha256, mf.identifier_version, mf.updated_at \
              FROM media_files mf JOIN tracks t ON t.id = mf.track_id \
              WHERE t.album_id = ? ORDER BY mf.path, mf.id",
         )
@@ -1513,6 +1517,7 @@ impl MusicBrainzService {
             file_size,
             modified_ns,
             content_sha256,
+            identifier_version,
             updated_at,
         ) in file_rows
         {
@@ -1522,10 +1527,12 @@ impl MusicBrainzService {
                 .filter(|observation| observation.media_file_id == media_file_id)
                 .cloned()
                 .collect();
-            let scanned_at = observations
-                .first()
-                .map(|o| o.scanned_at.clone())
-                .unwrap_or(updated_at);
+            let scanned_at = (identifier_version > 0).then(|| {
+                observations
+                    .first()
+                    .map(|o| o.scanned_at.clone())
+                    .unwrap_or(updated_at)
+            });
             observations.sort_by_key(|observation| observation.value_order);
             files.push(BaselineFile {
                 media_file_id,
@@ -1535,17 +1542,25 @@ impl MusicBrainzService {
                 file_size,
                 modified_ns,
                 content_sha256,
+                identifier_version,
                 scanned_at,
                 track_full_listen_count: listen_counts.get(&track_id).copied().unwrap_or(0),
                 observations: observations.iter().map(ObservationRow::view).collect(),
             });
         }
+        let identifier_imported_file_count = files
+            .iter()
+            .filter(|file| file.identifier_version > 0)
+            .count() as i64;
+        let identifier_pending_file_count = files.len() as i64 - identifier_imported_file_count;
         Ok(Baseline {
             album_id: album.id,
             generated_at: format_timestamp(self.now()),
             advisory_state: "declared",
             track_count: album.tracks.len() as i64,
             media_file_count: files.len() as i64,
+            identifier_imported_file_count,
+            identifier_pending_file_count,
             tracks_with_full_listens,
             full_listen_count,
             playback_session_count,
@@ -1706,24 +1721,6 @@ fn parse_core_fields(value: &str) -> Vec<CoreFieldView> {
                 .collect()
         })
         .unwrap_or_default()
-}
-
-fn identifier_kind_from_str(value: &str) -> Option<IdentifierKind> {
-    Some(match value {
-        "recording" => IdentifierKind::Recording,
-        "release_track" => IdentifierKind::ReleaseTrack,
-        "release" => IdentifierKind::Release,
-        "release_group" => IdentifierKind::ReleaseGroup,
-        "artist" => IdentifierKind::Artist,
-        "release_artist" => IdentifierKind::ReleaseArtist,
-        "work" => IdentifierKind::Work,
-        "isrc" => IdentifierKind::Isrc,
-        "barcode" => IdentifierKind::Barcode,
-        "acoustid" => IdentifierKind::AcoustId,
-        "acoustid_fingerprint" => IdentifierKind::AcoustIdFingerprint,
-        "catalog_number" => IdentifierKind::CatalogNumber,
-        _ => return None,
-    })
 }
 
 fn coverage_count(album: &LocalAlbum, predicate: impl Fn(IdentifierKind) -> bool) -> i64 {
@@ -3313,5 +3310,59 @@ mod tests {
         assert_eq!(MIN_REQUEST_INTERVAL, Duration::from_secs(1));
         assert!(USER_AGENT.starts_with("MyBuddyMatt/"));
         assert!(USER_AGENT.ends_with("(https://github.com/LoomyBunny/my-buddy-matt)"));
+    }
+
+    fn artist_observation(namespace: &str, order: i64, value: &str) -> ObservationRow {
+        ObservationRow {
+            media_file_id: 1,
+            track_id: 1,
+            value_order: order,
+            tag_format: namespace.into(),
+            namespace: namespace.into(),
+            key: "MUSICBRAINZ_ARTISTID".into(),
+            value: value.into(),
+            value_hex: String::new(),
+            identifier_kind: "artist".into(),
+            is_valid: true,
+            validation_error: None,
+            file_size: 1,
+            modified_ns: 1,
+            content_sha256: "hash".into(),
+            scanned_at: "2026-12-26T12:00:00.000Z".into(),
+        }
+    }
+
+    #[test]
+    fn artist_sequences_are_independent_per_namespace() {
+        const A: &str = "44444444-4444-4444-8444-444444444444";
+        const B: &str = "55555555-5555-4555-8555-555555555555";
+        let observations = vec![
+            artist_observation("ID3v2", 0, A),
+            artist_observation("ID3v2", 1, B),
+            artist_observation("VorbisComments", 0, A),
+            artist_observation("VorbisComments", 1, B),
+        ];
+        let sequences = ordered_sequences(&observations, IdentifierKind::Artist);
+        assert_eq!(sequences.len(), 2);
+        assert!(sequences.iter().all(|sequence| sequence.len() == 2));
+        let track = LocalTrack {
+            id: 1,
+            title: "Song".into(),
+            normalized_identity_key: Some("identity".into()),
+            disc_number: Some(1),
+            track_number: Some(1),
+            duration_ms: 1000,
+            artist_names: vec![A.into(), B.into()],
+            observations: observations.clone(),
+        };
+        assert!(track_declaration_conflicts(&track).is_empty());
+        let mut reordered = observations;
+        reordered[2].value = B.into();
+        reordered[3].value = A.into();
+        let conflicting = LocalTrack {
+            observations: reordered,
+            ..track
+        };
+        assert!(!track_declaration_conflicts(&conflicting).is_empty());
     }
 }

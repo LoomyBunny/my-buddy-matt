@@ -11,6 +11,7 @@
   <h3>Offline baseline</h3>
   <dl>
     <dt>Tracks / Media Files</dt><dd>{{ baseline.track_count }} / {{ baseline.media_file_count }}</dd>
+    <dt>Identifier import completed / pending</dt><dd>{{ baseline.identifier_imported_file_count }} / {{ baseline.identifier_pending_file_count }}</dd>
     <dt>Tracks with Full Listens</dt><dd>{{ baseline.tracks_with_full_listens }}</dd>
     <dt>Full Listens / Playback Sessions / Mix Plays</dt><dd>{{ baseline.full_listen_count }} / {{ baseline.playback_session_count }} / {{ baseline.mix_play_count }}</dd>
     <dt>Media Files with MBID / ISRC / barcode / AcoustID</dt><dd>{{ baseline.mbid_file_coverage }} / {{ baseline.isrc_file_coverage }} / {{ baseline.barcode_file_coverage }} / {{ baseline.acoustid_file_coverage }}</dd>
@@ -32,9 +33,10 @@
       <dt>Normalized identity key</dt><dd>{{ file.normalized_identity_key.as_deref().unwrap_or("missing") }}</dd>
       <dt>File size / modified ns</dt><dd>{{ file.file_size }} / {{ file.modified_ns }}</dd>
       <dt>SHA-256</dt><dd>{{ file.content_sha256.as_deref().unwrap_or("unavailable") }}</dd>
-      <dt>Scan time</dt><dd>{{ file.scanned_at }}</dd>
+      <dt>Identifier scan time</dt><dd>{{ file.scanned_at.as_deref().unwrap_or("pending identifier import") }}</dd>
     </dl>
-    {% if file.observations.is_empty() %}<p>No supported identifier Tags declared.</p>{% endif %}
+    {% if file.identifier_version == 0 %}<p>Identifier import is pending; no Tag coverage is inferred from the old Library row.</p>{% endif %}
+    {% if file.identifier_version > 0 && file.observations.is_empty() %}<p>Identifier import completed; no supported identifier Tags declared.</p>{% endif %}
     {% if !file.observations.is_empty() %}
     <table><thead><tr><th>Order</th><th>Format / namespace / raw key</th><th>Raw value</th><th>Kind / state</th><th>Validation</th></tr></thead>
       <tbody>{% for observation in file.observations %}<tr>
