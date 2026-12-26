@@ -504,7 +504,9 @@ async fn replace_identifier_observations(
         .bind(&pending.extracted.content_sha256)
         .execute(&mut **tx)
         .await
-        .with_context(|| format!("failed to store identifier observation for Media File {media_file_id}"))?;
+        .with_context(|| {
+            format!("failed to store identifier observation for Media File {media_file_id}")
+        })?;
     }
     Ok(())
 }
@@ -994,9 +996,10 @@ fn extract_metadata(path: &Path) -> Result<ExtractedMetadata> {
         .with_context(|| format!("could not read audio tags from {}", path.display()))?;
     let content_sha256 = format!(
         "{:x}",
-        Sha256::digest(fs::read(path).with_context(|| {
-            format!("could not hash Media File {}", path.display())
-        })?)
+        Sha256::digest(
+            fs::read(path)
+                .with_context(|| { format!("could not hash Media File {}", path.display()) })?
+        )
     );
     let identifier_observations = crate::metadata_tags::extract_identifier_observations(
         path,
