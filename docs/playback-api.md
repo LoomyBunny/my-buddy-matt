@@ -4,6 +4,8 @@ This is the contract consumed by the player (#15) and Recent/dashboard (#16). Th
 
 All routes currently act as the default Host User. Timestamps in requests are RFC 3339; the API normalizes them to UTC with millisecond precision (for example, `2026-12-25T10:00:00.000Z`). Client-generated Session and Track Playback IDs must contain 1–128 ASCII letters, digits, `-`, `_`, `.`, or `:`.
 
+Track Playback IDs occupy one per-User namespace across Session starting playbacks (including skipped starts) and Full Listen path IDs. Reusing an ID in another Session or for another Track returns `409`. Later Full Listens in the same Session may and must repeat its original `starting_track_playback_id`.
+
 ## Persistence and migration
 
 Migration `0007_playback_sessions.sql` drops `play_events` and creates:

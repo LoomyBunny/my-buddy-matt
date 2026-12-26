@@ -363,6 +363,77 @@ struct ExistingSession {
     metadata_hash: String,
 }
 
+#[derive(FromRow)]
+struct SessionPlaybackIdentity {
+    session_id: String,
+    starting_track_playback_id: String,
+    starting_track_id: i64,
+}
+
+/// Track Playback IDs share one per-User namespace across Session starting
+/// playbacks (including skipped starts) and stored Full Listens. Repeating the
+/// starting ID on later Full Listens in the same Session is valid; reusing an
+/// ID in another Session or for another Track is not.
+async fn validate_playback_id_reuse(
+    transaction: &mut Transaction<'_, Sqlite>,
+    user_id: i64,
+    session_id: &str,
+    track_playback_id: &str,
+    request: &FullListenRequest,
+) -> Result<(), PlaybackError> {
+    let starting_playback_id = &request.session.starting_track_playback_id;
+    let session_identities = sqlx::query_as::<_, SessionPlaybackIdentity>(
+        "SELECT id AS session_id, starting_track_playback_id, starting_track_id \
+         FROM playback_sessions \
+         WHERE user_id = ? AND starting_track_playback_id IN (?, ?)",
+    )
+    .bind(user_id)
+    .bind(track_playback_id)
+    .bind(starting_playback_id)
+    .fetch_all(&mut **transaction)
+    .await
+    .map_err(|error| internal(error, "failed to validate Track Playback ID reuse"))?;
+
+    for identity in session_identities {
+        if identity.starting_track_playback_id == track_playback_id
+            && (identity.session_id != session_id || identity.starting_track_id != request.track_id)
+        {
+            return Err(PlaybackError::Conflict(
+                "track_playback_id is already assigned to a different Track Playback".to_string(),
+            ));
+        }
+        if identity.starting_track_playback_id == starting_playback_id.as_str()
+            && (identity.session_id != session_id
+                || identity.starting_track_id != request.session.starting_track_id)
+        {
+            return Err(PlaybackError::Conflict(
+                "starting_track_playback_id is already assigned to a different Track Playback"
+                    .to_string(),
+            ));
+        }
+    }
+
+    let existing_starting_listen = sqlx::query_as::<_, (String, i64)>(
+        "SELECT session_id, track_id FROM track_full_listens \
+         WHERE user_id = ? AND track_playback_id = ?",
+    )
+    .bind(user_id)
+    .bind(starting_playback_id)
+    .fetch_optional(&mut **transaction)
+    .await
+    .map_err(|error| internal(error, "failed to validate starting Track Playback ID reuse"))?;
+    if let Some((existing_session_id, existing_track_id)) = existing_starting_listen
+        && (existing_session_id != session_id
+            || existing_track_id != request.session.starting_track_id)
+    {
+        return Err(PlaybackError::Conflict(
+            "starting_track_playback_id is already assigned to a different Track Playback"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
 struct ResolvedSession {
     selection_title: String,
     starting_track: TrackIdentity,
@@ -489,6 +560,14 @@ pub async fn record_full_listen(
             "the starting Track Playback ID must identify the Session's starting Track".to_string(),
         ));
     }
+    validate_playback_id_reuse(
+        &mut transaction,
+        user_id,
+        session_id,
+        track_playback_id,
+        &request,
+    )
+    .await?;
 
     let (duration_ms, duration_source) = if track.duration_ms > 0 {
         (track.duration_ms, "library")
@@ -618,10 +697,12 @@ const SESSION_SELECT: &str = "SELECT ps.id, ps.selection_kind, ps.selected_track
     ps.selected_album_id, ps.selected_mix_id, ps.selection_title, ps.starting_track_id, \
     ps.starting_track_playback_id, ps.starting_track_title, ps.starting_track_artist_names, \
     ps.started_at, ps.created_at, \
-    (SELECT MAX(fl.crossed_at) FROM track_full_listens fl \
-      WHERE fl.user_id = ps.user_id AND fl.session_id = ps.id) AS latest_full_listen_at, \
-    (SELECT MAX(fl.id) FROM track_full_listens fl \
-      WHERE fl.user_id = ps.user_id AND fl.session_id = ps.id) AS latest_full_listen_id, \
+    (SELECT fl.crossed_at FROM track_full_listens fl \
+      WHERE fl.user_id = ps.user_id AND fl.session_id = ps.id \
+      ORDER BY fl.crossed_at DESC, fl.id DESC LIMIT 1) AS latest_full_listen_at, \
+    (SELECT fl.id FROM track_full_listens fl \
+      WHERE fl.user_id = ps.user_id AND fl.session_id = ps.id \
+      ORDER BY fl.crossed_at DESC, fl.id DESC LIMIT 1) AS latest_full_listen_id, \
     (SELECT COUNT(*) FROM track_full_listens fl \
       WHERE fl.user_id = ps.user_id AND fl.session_id = ps.id) AS full_listen_count, \
     (SELECT COUNT(*) FROM track_full_listens fl \

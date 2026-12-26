@@ -4004,3 +4004,283 @@ async fn recent_queries_use_explicit_cursor_pagination_beyond_one_hundred() {
     }
     pool.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn track_playback_ids_cannot_be_reused_across_sessions() {
+    let fixture = TestFixture::new();
+    for (file, title) in [("first.flac", "First"), ("second.flac", "Second")] {
+        write_tagged_flac(
+            &fixture.music_dir.join(file),
+            title,
+            &["Artist"],
+            Some("Album"),
+            None,
+            Some(1),
+            Some(1),
+            Some(2026),
+            Some("Rock"),
+        );
+    }
+    let app = TestApp::start(&fixture.data_dir, &fixture.music_dir);
+    app.wait_until_scan_completed();
+    let pool = app_database(&fixture.data_dir).await;
+    let first_id = track_id_by_title(&pool, "First").await;
+    let second_id = track_id_by_title(&pool, "Second").await;
+    let first_duration =
+        sqlx::query_scalar::<_, i64>("SELECT duration_ms FROM tracks WHERE id = ?")
+            .bind(first_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let second_duration =
+        sqlx::query_scalar::<_, i64>("SELECT duration_ms FROM tracks WHERE id = ?")
+            .bind(second_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+    // The starting Track is skipped, while an auto-played Track creates the
+    // Session. Both the skipped starting ID and the Full Listen path ID now
+    // belong to this Session's per-User Track Playback namespace.
+    let original = full_listen_body(
+        second_id,
+        "track",
+        first_id,
+        first_id,
+        "skipped-start-id",
+        "2026-12-25T08:00:00Z",
+        "2026-12-25T09:00:00Z",
+        second_duration,
+        second_duration,
+    );
+    assert_eq!(
+        put_full_listen(app.port, "original-session", "original-auto-id", &original,)
+            .unwrap()
+            .status,
+        201
+    );
+
+    let reuse_skipped_start = full_listen_body(
+        first_id,
+        "track",
+        first_id,
+        first_id,
+        "skipped-start-id",
+        "2026-12-25T08:30:00Z",
+        "2026-12-25T10:00:00Z",
+        first_duration,
+        first_duration,
+    );
+    let skipped_reuse = put_full_listen(
+        app.port,
+        "reuse-skipped-session",
+        "new-session-path-1",
+        &reuse_skipped_start,
+    )
+    .unwrap();
+    assert_eq!(skipped_reuse.status, 409, "{}", skipped_reuse.body);
+
+    let reuse_skipped_as_path = full_listen_body(
+        first_id,
+        "track",
+        first_id,
+        first_id,
+        "fresh-start-id",
+        "2026-12-25T08:30:00Z",
+        "2026-12-25T10:00:00Z",
+        first_duration,
+        first_duration,
+    );
+    let skipped_path_reuse = put_full_listen(
+        app.port,
+        "reuse-skipped-path-session",
+        "skipped-start-id",
+        &reuse_skipped_as_path,
+    )
+    .unwrap();
+    assert_eq!(
+        skipped_path_reuse.status, 409,
+        "{}",
+        skipped_path_reuse.body
+    );
+
+    let reuse_full_listen = full_listen_body(
+        second_id,
+        "track",
+        second_id,
+        second_id,
+        "original-auto-id",
+        "2026-12-25T08:30:00Z",
+        "2026-12-25T10:00:00Z",
+        second_duration,
+        second_duration,
+    );
+    let full_listen_reuse = put_full_listen(
+        app.port,
+        "reuse-full-listen-session",
+        "new-session-path-2",
+        &reuse_full_listen,
+    )
+    .unwrap();
+    assert_eq!(full_listen_reuse.status, 409, "{}", full_listen_reuse.body);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM playback_sessions")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM track_full_listens")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        1
+    );
+
+    // Reusing the original starting ID within that same Session remains valid.
+    let same_session = full_listen_body(
+        first_id,
+        "track",
+        first_id,
+        first_id,
+        "skipped-start-id",
+        "2026-12-25T08:00:00Z",
+        "2026-12-25T10:00:00Z",
+        first_duration,
+        first_duration,
+    );
+    assert_eq!(
+        put_full_listen(
+            app.port,
+            "original-session",
+            "original-auto-2",
+            &same_session
+        )
+        .unwrap()
+        .status,
+        201
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM playback_sessions")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM track_full_listens")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        2
+    );
+    pool.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recent_cursor_uses_the_same_latest_full_listen_row_for_ordering() {
+    let fixture = TestFixture::new();
+    copy_fixture(&fixture.music_dir, "track.flac", "song.flac");
+    let app = TestApp::start(&fixture.data_dir, &fixture.music_dir);
+    app.wait_until_scan_completed();
+    let pool = app_database(&fixture.data_dir).await;
+    let track_id = track_id_by_title(&pool, "Title flac").await;
+    let duration = sqlx::query_scalar::<_, i64>("SELECT duration_ms FROM tracks WHERE id = ?")
+        .bind(track_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+    let newer = full_listen_body(
+        track_id,
+        "track",
+        track_id,
+        track_id,
+        "out-of-order-start",
+        "2026-12-25T08:00:00Z",
+        "2026-12-25T12:00:00Z",
+        duration,
+        duration,
+    );
+    let newer_response =
+        put_full_listen(app.port, "out-of-order-session", "newer-crossing", &newer).unwrap();
+    assert_eq!(newer_response.status, 201, "{}", newer_response.body);
+    let newer_id = serde_json::from_str::<serde_json::Value>(&newer_response.body).unwrap()["id"]
+        .as_i64()
+        .unwrap();
+
+    // This row has a greater ID but an older crossing timestamp. It must not
+    // replace the actual latest row used for Session ordering and cursors.
+    let older = full_listen_body(
+        track_id,
+        "track",
+        track_id,
+        track_id,
+        "out-of-order-start",
+        "2026-12-25T08:00:00Z",
+        "2026-12-25T09:00:00Z",
+        duration,
+        duration,
+    );
+    let older_response = put_full_listen(
+        app.port,
+        "out-of-order-session",
+        "older-crossing-higher-id",
+        &older,
+    )
+    .unwrap();
+    assert_eq!(older_response.status, 201, "{}", older_response.body);
+    let older_id = serde_json::from_str::<serde_json::Value>(&older_response.body).unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    assert!(older_id > newer_id);
+
+    let middle = manual_track_full_listen_body(
+        track_id,
+        "middle-start",
+        "2026-12-25T11:00:00Z",
+        duration,
+        duration,
+    );
+    assert_eq!(
+        put_full_listen(app.port, "middle-session", "middle-start", &middle)
+            .unwrap()
+            .status,
+        201
+    );
+
+    let session: serde_json::Value =
+        serde_json::from_str(&app.get("/api/playback-sessions/out-of-order-session").body).unwrap();
+    assert_eq!(session["latest_full_listen_at"], "2026-12-25T12:00:00.000Z");
+    let ordered = session["full_listens"].as_array().unwrap();
+    assert_eq!(ordered[0]["id"].as_i64(), Some(older_id));
+    assert_eq!(ordered[1]["id"].as_i64(), Some(newer_id));
+
+    let first_page: serde_json::Value =
+        serde_json::from_str(&app.get("/api/playback-sessions?limit=1").body).unwrap();
+    assert_eq!(first_page["sessions"][0]["id"], "out-of-order-session");
+    assert_eq!(first_page["has_more"], true);
+    let expected_cursor = format!("v1.{newer_id}");
+    assert_eq!(
+        first_page["next_cursor"].as_str(),
+        Some(expected_cursor.as_str())
+    );
+
+    let second_page: serde_json::Value = serde_json::from_str(
+        &app.get(&format!(
+            "/api/playback-sessions?limit=1&cursor={expected_cursor}"
+        ))
+        .body,
+    )
+    .unwrap();
+    assert_eq!(
+        second_page["sessions"].as_array().unwrap().len(),
+        1,
+        "the Session between the newer and older timestamps must not be skipped"
+    );
+    assert_eq!(second_page["sessions"][0]["id"], "middle-session");
+    assert_eq!(second_page["has_more"], false);
+    assert!(second_page["next_cursor"].is_null());
+    pool.close().await;
+}
