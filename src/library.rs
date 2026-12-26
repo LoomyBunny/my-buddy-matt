@@ -419,11 +419,13 @@ async fn process_audio_file(
         }
     };
     if !extracted.identifier_import_complete {
-        batch.errors.push((
-            relative.clone(),
+        let diagnostic = if extracted.identifier_diagnostics.is_empty() {
             "identifier import incomplete; previous observations are preserved where present"
-                .into(),
-        ));
+                .to_string()
+        } else {
+            extracted.identifier_diagnostics.join("; ")
+        };
+        batch.errors.push((relative.clone(), diagnostic));
     }
 
     batch.media_files.push(PendingMediaFile {
@@ -1150,6 +1152,7 @@ fn extract_metadata(
             content_sha256,
             identifier_observations,
             identifier_import_complete,
+            identifier_diagnostics,
         });
     };
 
@@ -1208,6 +1211,7 @@ fn extract_metadata(
         content_sha256,
         identifier_observations,
         identifier_import_complete,
+        identifier_diagnostics,
     })
 }
 

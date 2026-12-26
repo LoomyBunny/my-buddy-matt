@@ -874,6 +874,7 @@ fn decode_frame_content(
     Ok((content, encoding_error))
 }
 
+#[cfg(test)]
 fn prepare_frame_content(
     major: u8,
     format_flags: u8,
@@ -978,31 +979,6 @@ fn incomplete_frame(
         complete: false,
         diagnostics: vec![format!("{namespace} {key}: {error}")],
     }
-}
-
-const ID3_DESCRIPTIONS: &[&str] = &[
-    "MusicBrainz Artist Id",
-    "MusicBrainz Album Artist Id",
-    "MusicBrainz Release Group Id",
-    "MusicBrainz Album Id",
-    "MusicBrainz Release Track Id",
-    "MusicBrainz Work Id",
-    "Acoustid Id",
-    "Acoustid Fingerprint",
-    "BARCODE",
-    "CATALOGNUMBER",
-];
-
-fn id3_kind_prefix(text: &str) -> Option<(&str, IdentifierKind)> {
-    ID3_DESCRIPTIONS
-        .iter()
-        .find(|description| text.starts_with(**description))
-        .map(|description| {
-            (
-                *description,
-                id3_kind(description).expect("known ID3 description"),
-            )
-        })
 }
 
 fn id3_kind(description: &str) -> Option<IdentifierKind> {
@@ -1370,7 +1346,7 @@ mod tests {
         utf16.extend_from_slice(&[0, 0]);
         let values = split_values(&utf16, 1);
         assert_eq!(values.len(), 1);
-        assert_eq!(decode_text(1, values[0]), ID);
+        assert_eq!(decode_text_strict(1, values[0], None).unwrap(), ID);
     }
 
     #[test]
@@ -1546,16 +1522,16 @@ mod tests {
         ]);
         let mut observations = Vec::new();
         parse_id3_tag(&bytes, 0, &mut observations).unwrap();
-        assert_eq!(observations.len(), 2);
-        assert!(observations.iter().all(|observation| {
-            observation.identifier_kind != IdentifierKind::Unparsed
-                || observation.namespace == "TXXX"
-        }));
+        assert_eq!(observations.len(), 1);
+        assert!(observations
+            .iter()
+            .all(|observation| observation.identifier_kind != IdentifierKind::Unparsed));
         assert!(!observations.iter().any(|observation| {
             observation.value.contains("SECRET-IMAGE-BYTES")
                 || observation.value_hex.contains(&hex(b"SECRET-IMAGE-BYTES"))
+                || observation.value == "encoded"
         }));
-        assert_eq!(observations[1].value, TRACK);
-        assert!(observations[1].is_valid);
+        assert_eq!(observations[0].value, TRACK);
+        assert!(observations[0].is_valid);
     }
 }

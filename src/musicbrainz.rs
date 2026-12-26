@@ -3800,6 +3800,7 @@ mod tests {
             modified_ns: 1,
             content_sha256: "hash".into(),
             scanned_at: "2026-12-26T12:00:00.000Z".into(),
+            identifier_version: 1,
         }
     }
 
