@@ -63,6 +63,12 @@ impl DailyArtistsCache {
     }
 }
 
+impl Default for DailyArtistsCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/", get(dashboard_page))

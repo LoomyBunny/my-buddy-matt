@@ -549,7 +549,7 @@ fn decode_text(encoding: u8, bytes: &[u8]) -> String {
 }
 
 fn decode_utf16(bytes: &[u8], little: bool) -> String {
-    let units = bytes.chunks_exact(2).map(|pair| {
+    let units = bytes.as_chunks::<2>().0.iter().map(|pair| {
         if little {
             u16::from_le_bytes([pair[0], pair[1]])
         } else {

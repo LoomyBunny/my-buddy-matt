@@ -517,8 +517,8 @@ impl RequestVariant {
 #[derive(Debug)]
 enum FetchFailure {
     Invalid(String),
-    Redirect(CachedResponse),
-    NotFound(CachedResponse),
+    Redirect(Box<CachedResponse>),
+    NotFound(Box<CachedResponse>),
     Transient {
         message: String,
         retry_after: Duration,
@@ -651,8 +651,8 @@ impl MusicBrainzService {
     ) -> std::result::Result<CachedResponse, FetchFailure> {
         match response.kind {
             CacheKind::Success => Ok(response),
-            CacheKind::Redirect => Err(FetchFailure::Redirect(response)),
-            CacheKind::NotFound => Err(FetchFailure::NotFound(response)),
+            CacheKind::Redirect => Err(FetchFailure::Redirect(Box::new(response))),
+            CacheKind::NotFound => Err(FetchFailure::NotFound(Box::new(response))),
             CacheKind::Transient => {
                 let message = if response.status == 0 {
                     "MusicBrainz transport failed; wait before retrying".to_string()
@@ -675,6 +675,7 @@ impl MusicBrainzService {
         }
     }
 
+    #[allow(clippy::too_many_arguments)] // Keep each provenance field explicit at the single write boundary.
     async fn store_response(
         &self,
         album_id: i64,
@@ -868,7 +869,7 @@ impl MusicBrainzService {
                             None,
                         )
                         .await?;
-                    return Err(FetchFailure::Redirect(cached));
+                    return Err(FetchFailure::Redirect(Box::new(cached)));
                 }
                 Ok(response) if response.status == 404 => {
                     let cached = self
@@ -886,7 +887,7 @@ impl MusicBrainzService {
                             None,
                         )
                         .await?;
-                    return Err(FetchFailure::NotFound(cached));
+                    return Err(FetchFailure::NotFound(Box::new(cached)));
                 }
                 Ok(response) if response.status == 429 || response.status >= 500 => {
                     let retry_after = retry_after(&response, now);
@@ -1963,21 +1964,20 @@ fn validate_exact_album(
             barcodes.join(", ")
         ));
     }
-    if let (Some(declared), Some(remote)) = (barcodes.first(), release.barcode.as_deref()) {
-        if declared != remote {
-            conflict = true;
-            evidence.push(format!(
-                "barcode mismatch: declared {declared}, Release has {remote}"
-            ));
-        }
+    if let (Some(declared), Some(remote)) = (barcodes.first(), release.barcode.as_deref())
+        && declared != remote
+    {
+        conflict = true;
+        evidence.push(format!(
+            "barcode mismatch: declared {declared}, Release has {remote}"
+        ));
     }
     if let Some(declared) =
         ordered_sequences(&local.observations, IdentifierKind::ReleaseArtist).first()
+        && *declared != credit_ids(&release.artist_credit)
     {
-        if *declared != credit_ids(&release.artist_credit) {
-            conflict = true;
-            evidence.push("ordered Release Artist MBIDs do not match Release credits".into());
-        }
+        conflict = true;
+        evidence.push("ordered Release Artist MBIDs do not match Release credits".into());
     }
 
     let remote = remote_tracks(release);
@@ -2087,12 +2087,9 @@ fn validate_exact_album(
             }
             if let Some(declared) =
                 ordered_sequences(&track.observations, IdentifierKind::Artist).first()
+                && *declared != credit_ids(credits)
             {
-                if *declared != credit_ids(credits) {
-                    issues.push(
-                        "ordered Artist MBIDs do not match exact Release Track credits".into(),
-                    );
-                }
+                issues.push("ordered Artist MBIDs do not match exact Release Track credits".into());
             }
             for declared in observation_values(&track.observations, IdentifierKind::Isrc) {
                 if !candidate
