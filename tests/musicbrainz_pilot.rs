@@ -2648,10 +2648,11 @@ async fn malformed_id3_fixture_preserves_valid_evidence_and_existing_rows() {
         .collect();
     assert_eq!(artists, vec![ARTIST, OTHER_ARTIST]);
 
-    // A catastrophic tag-size error must not delete the existing row/evidence.
+    // A catastrophic frame-size error must not delete or replace the prior snapshot.
+    let previous_observations = observations.clone();
     std::thread::sleep(Duration::from_millis(20));
     let mut corrupted = std::fs::read(&path).unwrap();
-    corrupted[6..10].fill(0x7f);
+    corrupted[14..18].fill(0x7f);
     std::fs::write(&path, corrupted).unwrap();
     library::begin_scan(&pool).await.unwrap();
     library::run_scan(
@@ -2671,19 +2672,43 @@ async fn malformed_id3_fixture_preserves_valid_evidence_and_existing_rows() {
     .unwrap();
     assert_eq!(preserved_id, media_file_id);
     assert!(preserved_preferred.is_some());
-    let valid = sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(*) FROM media_file_identifier_observations \
-         WHERE media_file_id = ? AND identifier_kind = 'recording' AND value = ? AND is_valid = 1",
+    let preserved_observations = sqlx::query_as::<_, (String, String, i64, String)>(
+        "SELECT identifier_kind, value, is_valid, value_hex FROM media_file_identifier_observations \
+         WHERE media_file_id = ? ORDER BY value_order",
     )
     .bind(media_file_id)
-    .bind(RECORDING)
-    .fetch_one(&pool)
+    .fetch_all(&pool)
     .await
     .unwrap();
+    assert_eq!(preserved_observations, previous_observations);
+    let version =
+        sqlx::query_scalar::<_, i64>("SELECT identifier_version FROM media_files WHERE id = ?")
+            .bind(media_file_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     assert_eq!(
-        valid, 1,
-        "valid evidence remains visible after malformed rescan"
+        version, 2,
+        "partial import is distinct from completed import"
     );
+    let host_id = sqlx::query_scalar::<_, i64>("SELECT id FROM users WHERE role = 'host'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let album_id = sqlx::query_scalar::<_, i64>("SELECT album_id FROM tracks LIMIT 1")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let service = MusicBrainzService::with_options(
+        pool.clone(),
+        core_mock(),
+        Arc::new(FakeClock::new()),
+        "https://musicbrainz.test/ws/2".into(),
+        USER_AGENT.into(),
+        Duration::ZERO,
+    );
+    let baseline = service.baseline(album_id, host_id).await.unwrap();
+    assert_eq!(baseline.identifier_incomplete_file_count, 1);
 }
 
 #[tokio::test]

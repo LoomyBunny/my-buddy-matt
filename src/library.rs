@@ -82,6 +82,7 @@ pub struct ScanSummary {
     pub removed: usize,
 }
 
+#[derive(Debug)]
 struct FileSnapshot {
     bytes: Vec<u8>,
     file_size: i64,
@@ -92,10 +93,7 @@ fn read_file_snapshot(path: &Path) -> Result<FileSnapshot> {
     read_file_snapshot_with_hook(path, || {})
 }
 
-fn read_file_snapshot_with_hook(
-    path: &Path,
-    after_read: impl FnOnce(),
-) -> Result<FileSnapshot> {
+fn read_file_snapshot_with_hook(path: &Path, after_read: impl FnOnce()) -> Result<FileSnapshot> {
     // Metadata is captured on both sides of the read from the same open file
     // description. Same-length in-place writes are rejected rather than mixing
     // old bytes with new mtime or accepting torn content.
@@ -422,7 +420,8 @@ async fn process_audio_file(
     if !extracted.identifier_import_complete {
         batch.errors.push((
             relative.clone(),
-            "identifier import incomplete; previous observations are preserved where present".into(),
+            "identifier import incomplete; previous observations are preserved where present"
+                .into(),
         ));
     }
 
@@ -477,6 +476,20 @@ async fn persist_media_file(
     if let (Some(media_file_id), Some(track_id)) =
         (pending.existing_media_file_id, pending.existing_track_id)
     {
+        if !pending.extracted.identifier_import_complete {
+            // Preserve the entire previous snapshot, including identity, hash,
+            // Tags, and observations. Only the incomplete state/diagnostic changes.
+            sqlx::query(
+                "UPDATE media_files SET identifier_version = 2, identity_diagnostic = ? WHERE id = ?",
+            )
+            .bind("identifier import incomplete; previous snapshot retained")
+            .bind(media_file_id)
+            .execute(&mut **tx)
+            .await
+            .with_context(|| format!("failed to mark incomplete Media File {}", pending.relative_path))?;
+            summary.updated += 1;
+            return Ok(());
+        }
         if pending.existing_identity_key == pending.extracted.identity_key {
             sqlx::query(
                 "UPDATE media_files SET \
@@ -541,7 +554,7 @@ async fn insert_media_file(
         "INSERT INTO media_files \
          (track_id, path, identity_diagnostic, file_size, modified_ns, fidelity_rank, \
           genres_version, identifier_version, content_sha256) \
-         VALUES (?, ?, ?, ?, ?, ?, 1, 1, ?)",
+         VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)",
     )
     .bind(track_id)
     .bind(&pending.relative_path)
@@ -549,6 +562,11 @@ async fn insert_media_file(
     .bind(pending.file_size)
     .bind(pending.modified_ns)
     .bind(pending.extracted.fidelity_rank)
+    .bind(if pending.extracted.identifier_import_complete {
+        1
+    } else {
+        2
+    })
     .bind(&pending.extracted.content_sha256)
     .execute(&mut **tx)
     .await
@@ -564,6 +582,9 @@ async fn replace_identifier_observations(
     media_file_id: i64,
     pending: &PendingMediaFile,
 ) -> Result<()> {
+    if !pending.extracted.identifier_import_complete && pending.existing_media_file_id.is_some() {
+        return Ok(());
+    }
     sqlx::query("DELETE FROM media_file_identifier_observations WHERE media_file_id = ?")
         .bind(media_file_id)
         .execute(&mut **tx)
@@ -1089,8 +1110,10 @@ fn extract_metadata(
         .read()
         .with_context(|| format!("could not read audio tags from {}", path.display()))?;
     let content_sha256 = format!("{:x}", Sha256::digest(bytes));
-    let identifier_observations =
-        crate::metadata_tags::extract_identifier_observations(bytes, file_type, &tagged_file)?;
+    let crate::metadata_tags::TagImport {
+        observations: identifier_observations,
+        complete: identifier_import_complete,
+    } = crate::metadata_tags::extract_identifier_observations(bytes, file_type, &tagged_file)?;
     let properties = tagged_file.properties();
     let duration_ms = properties.duration().as_millis() as i64;
     let fidelity_rank = fidelity_rank(path, properties);
@@ -1124,6 +1147,7 @@ fn extract_metadata(
             fidelity_rank,
             content_sha256,
             identifier_observations,
+            identifier_import_complete,
         });
     };
 
@@ -1181,6 +1205,7 @@ fn extract_metadata(
         fidelity_rank,
         content_sha256,
         identifier_observations,
+        identifier_import_complete,
     })
 }
 
@@ -1248,6 +1273,28 @@ mod tests {
         tag.insert_text(ItemKey::MusicBrainzRecordingId, recording.to_string());
         tagged.insert_tag(tag);
         tagged.save_to_path(path, WriteOptions::default()).unwrap();
+    }
+
+    #[test]
+    fn snapshot_rejects_same_length_write_during_read() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("song.flac");
+        fs::write(&path, b"abc").unwrap();
+        let changed_path = path.clone();
+        let result = read_file_snapshot_with_hook(&path, move || {
+            std::thread::sleep(Duration::from_millis(20));
+            fs::write(&changed_path, b"xyz").unwrap();
+        });
+        assert!(
+            result.is_err(),
+            "same-length interleaving write was accepted"
+        );
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("snapshot rejected")
+        );
     }
 
     #[test]

@@ -1148,6 +1148,7 @@ pub struct Baseline {
     pub media_file_count: i64,
     pub identifier_imported_file_count: i64,
     pub identifier_pending_file_count: i64,
+    pub identifier_incomplete_file_count: i64,
     pub tracks_with_full_listens: i64,
     pub full_listen_count: i64,
     pub playback_session_count: i64,
@@ -1585,9 +1586,16 @@ impl MusicBrainzService {
         }
         let identifier_imported_file_count = files
             .iter()
-            .filter(|file| file.identifier_version > 0)
+            .filter(|file| file.identifier_version == 1)
             .count() as i64;
-        let identifier_pending_file_count = files.len() as i64 - identifier_imported_file_count;
+        let identifier_pending_file_count = files
+            .iter()
+            .filter(|file| file.identifier_version == 0)
+            .count() as i64;
+        let identifier_incomplete_file_count = files
+            .iter()
+            .filter(|file| file.identifier_version >= 2)
+            .count() as i64;
         Ok(Baseline {
             album_id: album.id,
             generated_at: format_timestamp(self.now()),
@@ -1596,6 +1604,7 @@ impl MusicBrainzService {
             media_file_count: files.len() as i64,
             identifier_imported_file_count,
             identifier_pending_file_count,
+            identifier_incomplete_file_count,
             tracks_with_full_listens,
             full_listen_count,
             playback_session_count,
