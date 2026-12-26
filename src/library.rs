@@ -136,7 +136,7 @@ struct PendingBatch {
 enum DirectoryItem {
     Directory(PathBuf),
     AudioFile(PathBuf),
-    Error(PathBuf, String),
+    Error(PathBuf, std::io::Error),
 }
 
 impl DirectoryItem {
@@ -247,9 +247,12 @@ async fn scan_library(
         let items = match items_result {
             Ok(items) => items,
             Err(error) => {
-                batch
-                    .errors
-                    .push((relative_path(music_dir, &dir), error.to_string()));
+                let message = error.to_string();
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    preserve_path_on_io_error(pool, music_dir, &dir, &mut seen_paths, &message)
+                        .await?;
+                }
+                batch.errors.push((relative_path(music_dir, &dir), message));
                 processed_since_flush += 1;
                 if processed_since_flush >= options.batch_size {
                     flush_batch(pool, &mut summary, &mut batch).await?;
@@ -264,7 +267,18 @@ async fn scan_library(
         for item in items {
             match item {
                 DirectoryItem::Directory(path) => subdirectories.push(path),
-                DirectoryItem::Error(path, message) => {
+                DirectoryItem::Error(path, error) => {
+                    let message = error.to_string();
+                    if error.kind() != std::io::ErrorKind::NotFound {
+                        preserve_path_on_io_error(
+                            pool,
+                            music_dir,
+                            &path,
+                            &mut seen_paths,
+                            &message,
+                        )
+                        .await?;
+                    }
                     batch
                         .errors
                         .push((relative_path(music_dir, &path), message));
@@ -329,6 +343,33 @@ async fn mark_identifier_incomplete(
     Ok(())
 }
 
+async fn preserve_path_on_io_error(
+    pool: &SqlitePool,
+    music_dir: &Path,
+    path: &Path,
+    seen_paths: &mut HashSet<String>,
+    message: &str,
+) -> Result<()> {
+    let relative = relative_path(music_dir, path);
+    let directory_prefix = (relative != ".").then(|| format!("{relative}/"));
+    let stored = sqlx::query_as::<_, (i64, String)>("SELECT id, path FROM media_files")
+        .fetch_all(pool)
+        .await
+        .context("failed to list Media Files after an I/O error")?;
+    for (media_file_id, stored_path) in stored {
+        let affected = relative == "."
+            || stored_path == relative
+            || directory_prefix
+                .as_ref()
+                .is_some_and(|prefix| stored_path.starts_with(prefix));
+        if affected {
+            seen_paths.insert(stored_path);
+            mark_identifier_incomplete(pool, Some(media_file_id), message).await?;
+        }
+    }
+    Ok(())
+}
+
 async fn process_audio_file(
     pool: &SqlitePool,
     music_dir: &Path,
@@ -338,21 +379,6 @@ async fn process_audio_file(
     batch: &mut PendingBatch,
 ) -> Result<()> {
     let relative = relative_path(music_dir, path);
-    let path_for_metadata = path.to_path_buf();
-    let metadata = match tokio::task::spawn_blocking(move || fs::metadata(&path_for_metadata))
-        .await
-        .context("file metadata task failed")?
-    {
-        Ok(metadata) => metadata,
-        Err(error) => {
-            summary.skipped += 1;
-            batch.errors.push((relative, error.to_string()));
-            return Ok(());
-        }
-    };
-
-    let file_size = metadata.len() as i64;
-    let modified_ns = modified_ns(&metadata);
     let existing = sqlx::query_as::<_, (i64, i64, i64, i64, Option<String>, i64, i64)>(
         "SELECT mf.id, mf.track_id, mf.file_size, mf.modified_ns, t.normalized_identity_key, \
          mf.genres_version, mf.identifier_version \
@@ -363,6 +389,30 @@ async fn process_audio_file(
     .fetch_optional(pool)
     .await
     .with_context(|| format!("failed to look up Media File {relative}"))?;
+
+    let path_for_metadata = path.to_path_buf();
+    let metadata = match tokio::task::spawn_blocking(move || fs::metadata(&path_for_metadata))
+        .await
+        .context("file metadata task failed")?
+    {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            let message = error.to_string();
+            if error.kind() != std::io::ErrorKind::NotFound {
+                // Only a confirmed NotFound may make an existing row unseen and
+                // therefore removable. Preserve and quarantine on every other I/O error.
+                seen_paths.insert(relative.clone());
+                mark_identifier_incomplete(pool, existing.as_ref().map(|row| row.0), &message)
+                    .await?;
+            }
+            summary.skipped += 1;
+            batch.errors.push((relative, message));
+            return Ok(());
+        }
+    };
+
+    let file_size = metadata.len() as i64;
+    let modified_ns = modified_ns(&metadata);
 
     if let Some((_, _, existing_size, existing_modified, _, genres_version, identifier_version)) =
         &existing
@@ -978,9 +1028,7 @@ async fn get_or_create_album(
 fn read_directory(dir: &Path) -> std::io::Result<Vec<DirectoryItem>> {
     let mut items = Vec::new();
     for entry in fs::read_dir(dir)? {
-        let Ok(entry) = entry else {
-            continue;
-        };
+        let entry = entry?;
         let path = entry.path();
         match entry.file_type() {
             Ok(file_type) if file_type.is_dir() => items.push(DirectoryItem::Directory(path)),
@@ -988,7 +1036,7 @@ fn read_directory(dir: &Path) -> std::io::Result<Vec<DirectoryItem>> {
                 items.push(DirectoryItem::AudioFile(path));
             }
             Ok(_) => {}
-            Err(error) => items.push(DirectoryItem::Error(path, error.to_string())),
+            Err(error) => items.push(DirectoryItem::Error(path, error)),
         }
     }
     items.sort_by(|left, right| left.path().cmp(right.path()));

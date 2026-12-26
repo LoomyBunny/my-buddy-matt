@@ -1207,7 +1207,8 @@ fn parse_rfc850(value: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
         ))
     })?;
     let time = chrono::NaiveTime::parse_from_str(time, "%H:%M:%S").ok()?;
-    let earliest = now.checked_sub_months(chrono::Months::new(600))?;
+    // RFC 9110 rolls timestamps more than 50 years in the future back 100
+    // years; it does not expire valid past timestamps at a symmetric cutoff.
     let latest = now.checked_add_months(chrono::Months::new(600))?;
     let century = (now.year() / 100) * 100;
     let base_year = century + short_year as i32;
@@ -1216,7 +1217,7 @@ fn parse_rfc850(value: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
         .filter_map(|year| {
             let date = chrono::NaiveDate::from_ymd_opt(year, month, day)?.and_time(time);
             let date = date.and_utc();
-            (date.weekday() == weekday && date >= earliest && date <= latest).then_some(date)
+            (date.weekday() == weekday && date <= latest).then_some(date)
         })
         .min_by_key(|date| (*date - now).num_seconds().abs())
 }
@@ -1559,6 +1560,19 @@ struct LocalAlbum {
     observations: Vec<ObservationRow>,
 }
 
+fn current_identifier_album(album: &LocalAlbum) -> LocalAlbum {
+    let mut current = album.clone();
+    current
+        .observations
+        .retain(|observation| observation.identifier_version == 1);
+    for track in &mut current.tracks {
+        track
+            .observations
+            .retain(|observation| observation.identifier_version == 1);
+    }
+    current
+}
+
 #[derive(Debug, sqlx::FromRow)]
 struct LocalTrackRow {
     id: i64,
@@ -1660,16 +1674,45 @@ impl MusicBrainzService {
         Ok(rows.into_iter().map(ObservationRow::from).collect())
     }
 
+    async fn identifier_import_issues(&self, album_id: i64) -> Result<Vec<String>> {
+        let rows = sqlx::query_as::<_, (String, i64, Option<String>)>(
+            "SELECT mf.path, mf.identifier_version, mf.identity_diagnostic \
+             FROM media_files mf JOIN tracks t ON t.id = mf.track_id \
+             WHERE t.album_id = ? AND mf.identifier_version <> 1 ORDER BY mf.path, mf.id",
+        )
+        .bind(album_id)
+        .fetch_all(self.pool())
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(path, version, diagnostic)| {
+                let state = if version == 0 { "pending" } else { "incomplete" };
+                let diagnostic = diagnostic
+                    .filter(|message| !message.trim().is_empty())
+                    .map(|message| format!(" Diagnostic: {message}"))
+                    .unwrap_or_default();
+                format!(
+                    "Media File {path} identifier import is {state} (version {version}); observations are quarantined and a complete local rescan is required before verification.{diagnostic}"
+                )
+            })
+            .collect())
+    }
+
     /// Offline only. There is no transport path in this method.
     pub async fn baseline(&self, album_id: i64, user_id: i64) -> MbResult<Baseline> {
         let album = self
             .load_album(album_id, true)
             .await?
             .ok_or_else(|| MusicBrainzError::NotFound("Album not found".into()))?;
-        let conflicts = declaration_conflicts(&album);
-        let malformed_identifier_count =
-            album.observations.iter().filter(|o| !o.is_valid).count() as i64;
-        let ambiguous_track_count = album
+        let current_album = current_identifier_album(&album);
+        let mut conflicts = declaration_conflicts(&current_album);
+        conflicts.extend(self.identifier_import_issues(album_id).await?);
+        let malformed_identifier_count = current_album
+            .observations
+            .iter()
+            .filter(|o| !o.is_valid)
+            .count() as i64;
+        let ambiguous_track_count = current_album
             .tracks
             .iter()
             .filter(|track| {
@@ -1818,10 +1861,12 @@ impl MusicBrainzService {
             full_listen_count,
             playback_session_count,
             mix_play_count,
-            mbid_file_coverage: coverage_count(&album, |kind| kind.is_mbid()),
-            isrc_file_coverage: coverage_count(&album, |kind| kind == IdentifierKind::Isrc),
-            barcode_file_coverage: coverage_count(&album, |kind| kind == IdentifierKind::Barcode),
-            acoustid_file_coverage: coverage_count(&album, |kind| {
+            mbid_file_coverage: coverage_count(&current_album, |kind| kind.is_mbid()),
+            isrc_file_coverage: coverage_count(&current_album, |kind| kind == IdentifierKind::Isrc),
+            barcode_file_coverage: coverage_count(&current_album, |kind| {
+                kind == IdentifierKind::Barcode
+            }),
+            acoustid_file_coverage: coverage_count(&current_album, |kind| {
                 matches!(
                     kind,
                     IdentifierKind::AcoustId | IdentifierKind::AcoustIdFingerprint
@@ -3101,7 +3146,8 @@ impl MusicBrainzService {
             .load_album(album_id, false)
             .await?
             .ok_or_else(|| MusicBrainzError::NotFound("Album not found".into()))?;
-        let local_issues = declaration_conflicts(&album);
+        let mut local_issues = declaration_conflicts(&album);
+        local_issues.extend(self.identifier_import_issues(album_id).await?);
         if !local_issues.is_empty() {
             // Malformed or conflicting local evidence remains an offline conflict;
             // never discard it and fetch a sole valid-looking survivor instead.
@@ -3779,10 +3825,12 @@ mod tests {
             (future - now).to_std().unwrap()
         );
         response.headers[0].1 = "Friday, 26-Dec-75 12:00:02 GMT".into();
+        let past = parse_http_date("Friday, 26-Dec-75 12:00:02 GMT", now).unwrap();
+        assert_eq!(past.year(), 1975);
         assert_eq!(
             retry_after(&response, now),
-            Duration::from_secs(1),
-            "1975 is outside the moving window"
+            Duration::ZERO,
+            "valid past RFC 850 dates are not expired by a symmetric cutoff"
         );
         response.headers[0].1 = "Friday, 26-Dec-25 12:00:02 GMT".into();
         assert_eq!(

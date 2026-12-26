@@ -330,11 +330,21 @@ fn collect_vorbis_comment(
 ) -> (bool, Option<String>) {
     let separator = comment.iter().position(|byte| *byte == b'=');
     let key_bytes = separator.map(|index| &comment[..index]).unwrap_or(comment);
-    let Ok(key) = std::str::from_utf8(key_bytes) else {
-        return (
-            false,
-            Some("non-UTF-8 Vorbis key; raw field withheld".into()),
-        );
+    let key = match std::str::from_utf8(key_bytes) {
+        Ok(key) => key,
+        Err(error) => {
+            let message =
+                format!("non-UTF-8 Vorbis key; original field preserved in value_hex: {error}");
+            push_unparsed(
+                output,
+                "VorbisComments",
+                "VorbisComments",
+                &String::from_utf8_lossy(key_bytes),
+                comment,
+                &message,
+            );
+            return (false, Some(message));
+        }
     };
     let Some(kind) = vorbis_kind(key) else {
         return (true, None);
@@ -377,7 +387,7 @@ fn collect_vorbis_comment(
                 Some("non-UTF-8 Vorbis value; original bytes preserved in value_hex".into());
         }
         return (
-            true,
+            false,
             Some("non-UTF-8 Vorbis value; original bytes preserved in value_hex".into()),
         );
     }
@@ -487,13 +497,14 @@ fn push(
 
 fn push_unparsed(
     output: &mut Vec<TagObservation>,
+    format: &str,
     namespace: &str,
     key: &str,
     raw: &[u8],
     error: &str,
 ) {
     output.push(TagObservation {
-        tag_format: "ID3v2".into(),
+        tag_format: format.into(),
         namespace: namespace.into(),
         key: key.into(),
         value: String::from_utf8_lossy(raw).into_owned(),
@@ -785,6 +796,7 @@ fn parse_id3_tag(
             diagnostics.push(error.clone());
             push_unparsed(
                 output,
+                "ID3v2",
                 &supported.namespace,
                 &supported.key,
                 raw_content,
@@ -976,7 +988,7 @@ fn incomplete_frame(
     raw: &[u8],
     error: &str,
 ) -> ImportReport {
-    push_unparsed(output, namespace, key, raw, error);
+    push_unparsed(output, "ID3v2", namespace, key, raw, error);
     ImportReport {
         complete: false,
         diagnostics: vec![format!("{namespace} {key}: {error}")],
@@ -1372,7 +1384,12 @@ mod tests {
             payload.extend_from_slice(&comment);
         }
         let mut observations = Vec::new();
-        parse_vorbis_payload(&payload, &mut observations).unwrap();
+        let report = parse_vorbis_payload(&payload, &mut observations).unwrap();
+        assert!(
+            !report.complete,
+            "malformed identifier values quarantine the import"
+        );
+        assert!(!report.diagnostics.is_empty());
         assert_eq!(observations.len(), 2);
         assert!(observations[0].is_valid);
         assert!(!observations[1].is_valid);
@@ -1383,6 +1400,38 @@ mod tests {
                 .as_deref()
                 .unwrap()
                 .contains("non-UTF-8")
+        );
+    }
+
+    #[test]
+    fn vorbis_non_utf8_keys_preserve_raw_fields_as_quarantined_diagnostics() {
+        let comment = b"MUSICBRAINZ_\xff=secret";
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&0u32.to_le_bytes());
+        payload.extend_from_slice(&1u32.to_le_bytes());
+        payload.extend_from_slice(&(comment.len() as u32).to_le_bytes());
+        payload.extend_from_slice(comment);
+        let mut observations = Vec::new();
+        let report = parse_vorbis_payload(&payload, &mut observations).unwrap();
+        assert!(!report.complete);
+        assert_eq!(observations.len(), 1, "raw malformed field was discarded");
+        let observation = &observations[0];
+        assert_eq!(observation.tag_format, "VorbisComments");
+        assert_eq!(observation.identifier_kind, IdentifierKind::Unparsed);
+        assert_eq!(observation.value_hex, hex(comment));
+        assert!(!observation.is_valid);
+        assert!(
+            observation
+                .validation_error
+                .as_deref()
+                .unwrap()
+                .contains("non-UTF-8")
+        );
+        assert!(
+            report
+                .diagnostics
+                .join("\n")
+                .contains("non-UTF-8 Vorbis key")
         );
     }
 

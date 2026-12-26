@@ -2636,6 +2636,109 @@ fn fixture_vorbis_comment(key: &str, value: &[u8]) -> Vec<u8> {
     comment
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn io_errors_preserve_existing_library_and_quarantine_identifiers() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let music_dir = temp.path().join("music");
+    let data_dir = temp.path().join("data");
+    std::fs::create_dir_all(&music_dir).unwrap();
+    std::fs::copy(fixture_path("track.flac"), music_dir.join("track.flac")).unwrap();
+    let pool = db::open(&data_dir).await.unwrap();
+    library::begin_scan(&pool).await.unwrap();
+    library::run_scan(
+        pool.clone(),
+        music_dir.clone(),
+        library::ScanOptions {
+            batch_size: 25,
+            batch_delay: Duration::ZERO,
+        },
+    )
+    .await;
+    let (media_file_id, preferred): (i64, Option<i64>) = sqlx::query_as(
+        "SELECT mf.id, t.preferred_media_file_id FROM media_files mf \
+         JOIN tracks t ON t.id = mf.track_id",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(preferred.is_some());
+
+    // Listing still works without traverse permission, but metadata on the child
+    // fails with EACCES. This must not look like a confirmed NotFound removal.
+    let mut permissions = std::fs::metadata(&music_dir).unwrap().permissions();
+    permissions.set_mode(0o400);
+    std::fs::set_permissions(&music_dir, permissions).unwrap();
+    library::begin_scan(&pool).await.unwrap();
+    library::run_scan(
+        pool.clone(),
+        music_dir.clone(),
+        library::ScanOptions {
+            batch_size: 25,
+            batch_delay: Duration::ZERO,
+        },
+    )
+    .await;
+    let mut restore = std::fs::metadata(&music_dir).unwrap().permissions();
+    restore.set_mode(0o700);
+    std::fs::set_permissions(&music_dir, restore).unwrap();
+
+    let preserved = sqlx::query_as::<_, (i64, Option<i64>, i64)>(
+        "SELECT mf.id, t.preferred_media_file_id, mf.identifier_version \
+         FROM media_files mf JOIN tracks t ON t.id = mf.track_id",
+    )
+    .fetch_optional(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        preserved,
+        Some((media_file_id, Some(media_file_id), 2)),
+        "transient metadata I/O errors must preserve and quarantine the row"
+    );
+    let diagnostics = sqlx::query_scalar::<_, String>("SELECT message FROM scan_errors")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert!(!diagnostics.is_empty());
+
+    sqlx::query("UPDATE media_files SET identifier_version = 1 WHERE id = ?")
+        .bind(media_file_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut permissions = std::fs::metadata(&music_dir).unwrap().permissions();
+    permissions.set_mode(0o000);
+    std::fs::set_permissions(&music_dir, permissions).unwrap();
+    library::begin_scan(&pool).await.unwrap();
+    library::run_scan(
+        pool.clone(),
+        music_dir.clone(),
+        library::ScanOptions {
+            batch_size: 25,
+            batch_delay: Duration::ZERO,
+        },
+    )
+    .await;
+    let mut restore = std::fs::metadata(&music_dir).unwrap().permissions();
+    restore.set_mode(0o700);
+    std::fs::set_permissions(&music_dir, restore).unwrap();
+
+    let preserved = sqlx::query_as::<_, (i64, Option<i64>, i64)>(
+        "SELECT mf.id, t.preferred_media_file_id, mf.identifier_version \
+         FROM media_files mf JOIN tracks t ON t.id = mf.track_id",
+    )
+    .fetch_optional(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        preserved,
+        Some((media_file_id, Some(media_file_id), 2)),
+        "directory I/O errors must also preserve and quarantine existing rows"
+    );
+}
+
 #[tokio::test]
 async fn malformed_id3_fixture_preserves_valid_evidence_and_existing_rows() {
     let temp = tempfile::tempdir().unwrap();
@@ -2655,10 +2758,6 @@ async fn malformed_id3_fixture_preserves_valid_evidence_and_existing_rows() {
         fixture_txxx("MusicBrainz Artist Id", OTHER_ARTIST.as_bytes()),
         fixture_txxx("MusicBrainz Album Id", b"not-a-uuid"),
         fixture_txxx("MusicBrainz Album Id", OTHER_RELEASE.as_bytes()),
-        fixture_frame(
-            "TXXX",
-            &[3, b'u', b'n', b'r', b'e', b'l', b'a', b't', b'e', b'd'],
-        ),
         fixture_frame("UFID", &ufid),
         fixture_txxx("MusicBrainz Release Track Id", RELEASE_TRACK.as_bytes()),
         fixture_txxx("MusicBrainz Album Id", RELEASE.as_bytes()),
@@ -2813,10 +2912,15 @@ async fn malformed_id3_fixture_preserves_valid_evidence_and_existing_rows() {
     );
     let baseline = service.baseline(album_id, host_id).await.unwrap();
     assert_eq!(baseline.identifier_incomplete_file_count, 1);
+    assert!(
+        baseline.diagnostics.join("\n").contains("ID3 frame"),
+        "new structural diagnostics must persist visibly: {:?}",
+        baseline.diagnostics
+    );
 }
 
 #[tokio::test]
-async fn malformed_vorbis_fixture_preserves_non_utf8_and_conflicts() {
+async fn malformed_vorbis_fixture_preserves_raw_diagnostics_and_quarantines_import() {
     let temp = tempfile::tempdir().unwrap();
     let music_dir = temp.path().join("music");
     let data_dir = temp.path().join("data");
@@ -2837,6 +2941,8 @@ async fn malformed_vorbis_fixture_preserves_non_utf8_and_conflicts() {
         fixture_vorbis_comment("MUSICBRAINZ_ALBUMID", b"not-a-uuid"),
         fixture_vorbis_comment("MUSICBRAINZ_WORKID", OTHER_ARTIST.as_bytes()),
         fixture_vorbis_comment("MUSICBRAINZ_WORKID", b"bad\xff"),
+        b"MUSICBRAINZ_ALBUMID".to_vec(),
+        b"MUSICBRAINZ_\xff=secret".to_vec(),
     ];
     let path = music_dir.join("malformed.flac");
     std::fs::write(&path, fixturize_flac_comments(&original, &comments)).unwrap();
@@ -2879,6 +2985,86 @@ async fn malformed_vorbis_fixture_preserves_non_utf8_and_conflicts() {
             .iter()
             .any(|row| row.0 == "release" && row.1 == OTHER_RELEASE && row.2 == 1)
     );
+    assert!(
+        observations
+            .iter()
+            .any(|row| { row.0 == "release" && row.1.is_empty() && row.4.contains("separator") }),
+        "missing separator must retain a malformed identifier observation"
+    );
+    assert!(
+        observations.iter().any(|row| {
+            row.0 == "unparsed" && row.3.contains("ff") && row.4.contains("non-UTF-8")
+        }),
+        "non-UTF-8 key must retain its raw field as a diagnostic"
+    );
+    let host_id = sqlx::query_scalar::<_, i64>("SELECT id FROM users WHERE role = 'host'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let album_id = sqlx::query_scalar::<_, i64>("SELECT album_id FROM tracks LIMIT 1")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let transport = core_mock();
+    let service = MusicBrainzService::with_options(
+        pool.clone(),
+        transport.clone(),
+        Arc::new(FakeClock::new()),
+        "https://musicbrainz.test/ws/2".into(),
+        USER_AGENT.into(),
+        Duration::ZERO,
+    );
+    let baseline = service.baseline(album_id, host_id).await.unwrap();
+    assert_eq!(baseline.identifier_incomplete_file_count, 1);
+    let conflicts = baseline.conflicts.join("\n");
+    assert!(conflicts.contains("malformed.flac") && conflicts.contains("quarantined"));
+    assert!(
+        !conflicts.contains("conflicting Release MBIDs"),
+        "quarantined declarations are not current conflicts: {conflicts}"
+    );
+    let diagnostics = baseline.diagnostics.join("\n");
+    assert!(diagnostics.contains("non-UTF-8"), "{diagnostics}");
+    assert!(diagnostics.contains("separator"), "{diagnostics}");
+    let verified = service
+        .verify(album_id, host_id, None, false)
+        .await
+        .unwrap();
+    assert_eq!(verified.state, "conflict");
+    assert_eq!(transport.count(), 0);
+}
+
+#[tokio::test]
+async fn complete_vorbis_valid_conflicting_releases_are_visible() {
+    let temp = tempfile::tempdir().unwrap();
+    let music_dir = temp.path().join("music");
+    let data_dir = temp.path().join("data");
+    std::fs::create_dir_all(&music_dir).unwrap();
+    let original = std::fs::read(fixture_path("track.flac")).unwrap();
+    let comments = vec![
+        fixture_vorbis_comment("TITLE", b"Song"),
+        fixture_vorbis_comment("ARTIST", b"Artist"),
+        fixture_vorbis_comment("ALBUM", b"Album"),
+        fixture_vorbis_comment("TRACKNUMBER", b"1"),
+        fixture_vorbis_comment("DISCNUMBER", b"1"),
+        fixture_vorbis_comment("MUSICBRAINZ_ALBUMID", RELEASE.as_bytes()),
+        fixture_vorbis_comment("MUSICBRAINZ_ALBUMID", OTHER_RELEASE.as_bytes()),
+    ];
+    std::fs::write(
+        music_dir.join("conflict.flac"),
+        fixturize_flac_comments(&original, &comments),
+    )
+    .unwrap();
+    let pool = db::open(&data_dir).await.unwrap();
+    library::begin_scan(&pool).await.unwrap();
+    library::run_scan(
+        pool.clone(),
+        music_dir,
+        library::ScanOptions {
+            batch_size: 25,
+            batch_delay: Duration::ZERO,
+        },
+    )
+    .await;
     let host_id = sqlx::query_scalar::<_, i64>("SELECT id FROM users WHERE role = 'host'")
         .fetch_one(&pool)
         .await
@@ -2888,7 +3074,7 @@ async fn malformed_vorbis_fixture_preserves_non_utf8_and_conflicts() {
         .await
         .unwrap();
     let service = MusicBrainzService::with_options(
-        pool.clone(),
+        pool,
         core_mock(),
         Arc::new(FakeClock::new()),
         "https://musicbrainz.test/ws/2".into(),
@@ -2896,11 +3082,15 @@ async fn malformed_vorbis_fixture_preserves_non_utf8_and_conflicts() {
         Duration::ZERO,
     );
     let baseline = service.baseline(album_id, host_id).await.unwrap();
+    assert_eq!(baseline.identifier_imported_file_count, 1);
+    assert_eq!(baseline.identifier_incomplete_file_count, 0);
     let conflicts = baseline.conflicts.join("\n");
-    assert!(conflicts.contains("conflicting Release MBIDs"));
+    assert!(
+        conflicts.contains("conflicting Release MBIDs"),
+        "{conflicts}"
+    );
     assert!(conflicts.contains(RELEASE));
     assert!(conflicts.contains(OTHER_RELEASE));
-    assert!(conflicts.contains("malformed"));
 }
 
 #[tokio::test]
@@ -3108,6 +3298,75 @@ async fn unrelated_diagnostics_do_not_block_verification() {
     assert_eq!(page.status, 200);
     assert!(page.body.contains("diagnostic"));
     assert!(page.body.contains("data-state=\"confirmed\""));
+}
+
+#[tokio::test]
+async fn incomplete_identifier_snapshots_are_quarantined_and_block_verification() {
+    let fixture = PilotFixture::new(true).await;
+    let incomplete_media_file_id = sqlx::query(
+        "INSERT INTO media_files (track_id, path, identity_diagnostic, file_size, modified_ns, \
+         fidelity_rank, genres_version, identifier_version, content_sha256) \
+         VALUES (?, 'partial.flac', 'malformed supported identifier', 1234, 5678, 1, 1, 2, 'partial')",
+    )
+    .bind(fixture.track_id)
+    .execute(&fixture.pool)
+    .await
+    .unwrap()
+    .last_insert_rowid();
+    fixture
+        .add_observation(incomplete_media_file_id, 0, "release", OTHER_RELEASE, true)
+        .await;
+    fixture
+        .add_observation(incomplete_media_file_id, 1, "release", "not-a-uuid", false)
+        .await;
+
+    let transport = core_mock();
+    let service = fixture.service(
+        transport.clone(),
+        Arc::new(FakeClock::new()),
+        Duration::ZERO,
+    );
+    let baseline = service
+        .baseline(fixture.album_id, fixture.host_id)
+        .await
+        .unwrap();
+    let conflicts = baseline.conflicts.join("\n");
+    assert!(
+        conflicts.contains("partial.flac") && conflicts.contains("quarantined"),
+        "incomplete import must be visible: {conflicts}"
+    );
+    assert!(
+        !conflicts.contains("conflicting Release MBIDs"),
+        "quarantined snapshots must not drive current conflicts: {conflicts}"
+    );
+    assert_eq!(baseline.mbid_file_coverage, 1);
+    assert_eq!(baseline.malformed_identifier_count, 0);
+    let partial = baseline
+        .files
+        .iter()
+        .find(|file| file.media_file_id == incomplete_media_file_id)
+        .unwrap();
+    assert!(
+        partial
+            .observations
+            .iter()
+            .all(|observation| observation.state == "quarantined")
+    );
+
+    let verified = service
+        .verify(fixture.album_id, fixture.host_id, None, false)
+        .await
+        .unwrap();
+    assert_eq!(verified.state, "conflict");
+    assert!(
+        verified.evidence.join("\n").contains("partial.flac")
+            && verified.evidence.join("\n").contains("quarantined")
+    );
+    assert_eq!(
+        transport.count(),
+        0,
+        "incomplete evidence must not select or fetch a Release"
+    );
 }
 
 #[tokio::test]
