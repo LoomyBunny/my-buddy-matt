@@ -227,7 +227,6 @@ struct PilotFixture {
     album_id: i64,
     track_id: i64,
     media_file_id: i64,
-    artist_id: i64,
 }
 
 impl PilotFixture {
@@ -292,7 +291,6 @@ impl PilotFixture {
             album_id,
             track_id,
             media_file_id,
-            artist_id,
         };
         if with_declarations {
             fixture
