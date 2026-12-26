@@ -9,7 +9,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post, put};
-use axum::{Json, Router};
+use axum::{Form, Json, Router};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
@@ -20,6 +20,7 @@ use crate::db::HOST_ROLE;
 use crate::enrichment;
 use crate::library::{ScanCoordinator, ScanOptions};
 use crate::mixes::{self, MixCache, MixKind, MixWeights};
+use crate::musicbrainz::{self, MusicBrainzService};
 use crate::placeholder::Placeholder;
 use crate::playback::{self, FullListenRequest};
 
@@ -35,6 +36,7 @@ pub struct AppState {
     pub mix_cache: Arc<MixCache>,
     pub daily_artists_cache: Arc<DailyArtistsCache>,
     pub mix_weights: MixWeights,
+    pub musicbrainz: Arc<MusicBrainzService>,
 }
 
 #[derive(Debug)]
@@ -61,6 +63,12 @@ impl DailyArtistsCache {
     }
 }
 
+impl Default for DailyArtistsCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/", get(dashboard_page))
@@ -72,6 +80,40 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/rescan", post(rescan))
         .route("/artists/:id", get(artist_page))
         .route("/albums/:id", get(album_page))
+        .route("/albums/:id/musicbrainz", get(album_musicbrainz_page))
+        .route(
+            "/albums/:id/musicbrainz/verify",
+            post(verify_album_musicbrainz),
+        )
+        .route(
+            "/albums/:id/musicbrainz/search",
+            post(search_album_musicbrainz),
+        )
+        .route(
+            "/albums/:id/musicbrainz/confirm",
+            post(confirm_album_musicbrainz),
+        )
+        .route(
+            "/albums/:id/musicbrainz/candidates/:mbid/reject",
+            post(reject_album_musicbrainz_candidate),
+        )
+        .route(
+            "/albums/:id/musicbrainz/refresh",
+            post(refresh_album_musicbrainz),
+        )
+        .route(
+            "/albums/:id/musicbrainz/purge",
+            post(purge_album_musicbrainz),
+        )
+        .route(
+            "/albums/:id/musicbrainz/supplementary",
+            post(cache_album_musicbrainz_supplementary),
+        )
+        .route(
+            "/api/musicbrainz/albums/:id/baseline",
+            get(album_musicbrainz_baseline),
+        )
+        .route("/credits", get(credits_page))
         .route("/tracks/:id", get(track_page))
         .route("/tracks/:id/audio", get(track_audio))
         .route("/api/status", get(status))
@@ -288,6 +330,7 @@ struct AlbumsPageTemplate<'a> {
 struct AlbumTracksTemplate<'a> {
     host_name: &'a str,
     htmx: bool,
+    album_id: i64,
     album: AlbumHeader,
     album_placeholder_svg: String,
     tracks: Vec<AlbumTrackView>,
@@ -799,11 +842,298 @@ async fn album_page(
     let template = AlbumTracksTemplate {
         host_name: &host.display_name,
         htmx: is_htmx(&headers),
+        album_id: id,
         album,
         album_placeholder_svg,
         tracks,
     };
     render_template(&template)
+}
+
+#[derive(Template)]
+#[template(path = "musicbrainz_album.html")]
+struct AlbumMusicBrainzTemplate<'a> {
+    host_name: &'a str,
+    htmx: bool,
+    album_id: i64,
+    album: AlbumHeader,
+    baseline: musicbrainz::Baseline,
+    candidates: Vec<musicbrainz::CandidateView>,
+    attributions: Vec<musicbrainz::AttributionView>,
+    notice: Option<String>,
+}
+
+#[derive(Template)]
+#[template(path = "credits.html")]
+struct CreditsTemplate<'a> {
+    host_name: &'a str,
+    htmx: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct VerifyMusicBrainzForm {
+    release_mbid: Option<String>,
+}
+#[derive(Debug, Deserialize)]
+struct SearchMusicBrainzForm {
+    query: String,
+    refresh: Option<String>,
+}
+#[derive(Debug, Deserialize)]
+struct ConfirmMusicBrainzForm {
+    release_mbid: String,
+}
+#[derive(Debug, Deserialize)]
+struct SupplementaryMusicBrainzForm {
+    entity_type: Option<String>,
+    mbid: String,
+    refresh: Option<String>,
+}
+
+async fn album_musicbrainz_page(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+) -> Result<Response, Response> {
+    render_album_musicbrainz_page(state, &headers, id, None).await
+}
+
+async fn render_album_musicbrainz_page(
+    state: Arc<AppState>,
+    headers: &HeaderMap,
+    album_id: i64,
+    notice: Option<String>,
+) -> Result<Response, Response> {
+    let host = load_host(&state.pool).await?;
+    let album = sqlx::query_as::<_, AlbumHeader>(
+        "SELECT a.title, ar.id AS album_artist_id, ar.name AS album_artist_name \
+         FROM albums a JOIN artists ar ON ar.id = a.album_artist_id WHERE a.id = ?",
+    )
+    .bind(album_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|error| internal_error(error, "failed to load Album verification page"))?
+    .ok_or_else(not_found)?;
+    let baseline = state
+        .musicbrainz
+        .baseline(album_id, host.id)
+        .await
+        .map_err(musicbrainz_error_response)?;
+    let candidates = state
+        .musicbrainz
+        .candidates(album_id)
+        .await
+        .map_err(musicbrainz_error_response)?;
+    let attributions = state
+        .musicbrainz
+        .attributions(album_id)
+        .await
+        .map_err(musicbrainz_error_response)?;
+    render_template(&AlbumMusicBrainzTemplate {
+        host_name: &host.display_name,
+        htmx: is_htmx(headers),
+        album_id,
+        album,
+        baseline,
+        candidates,
+        attributions,
+        notice,
+    })
+    .map(|html| html.into_response())
+}
+
+async fn album_musicbrainz_baseline(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+) -> Result<Json<musicbrainz::Baseline>, Response> {
+    let host = load_host(&state.pool).await?;
+    Ok(Json(
+        state
+            .musicbrainz
+            .baseline(id, host.id)
+            .await
+            .map_err(musicbrainz_error_response)?,
+    ))
+}
+
+async fn verify_album_musicbrainz(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+    Form(form): Form<VerifyMusicBrainzForm>,
+) -> Result<Response, Response> {
+    let host = load_host(&state.pool).await?;
+    state
+        .musicbrainz
+        .verify(id, host.id, form.release_mbid.as_deref(), false)
+        .await
+        .map_err(musicbrainz_error_response)?;
+    render_album_musicbrainz_page(
+        state,
+        &headers,
+        id,
+        Some("Explicit one-Album verification finished; review the persisted state below.".into()),
+    )
+    .await
+}
+
+async fn refresh_album_musicbrainz(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+) -> Result<Response, Response> {
+    let host = load_host(&state.pool).await?;
+    let current = state
+        .musicbrainz
+        .baseline(id, host.id)
+        .await
+        .map_err(musicbrainz_error_response)?;
+    let release_mbid = current
+        .verification
+        .as_ref()
+        .map(|verification| verification.release_mbid.as_str())
+        .filter(|mbid| !mbid.is_empty());
+    state
+        .musicbrainz
+        .verify(id, host.id, release_mbid, true)
+        .await
+        .map_err(musicbrainz_error_response)?;
+    render_album_musicbrainz_page(
+        state,
+        &headers,
+        id,
+        Some("Explicit refresh of the current verification's core responses finished.".into()),
+    )
+    .await
+}
+
+async fn search_album_musicbrainz(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+    Form(form): Form<SearchMusicBrainzForm>,
+) -> Result<Response, Response> {
+    let host = load_host(&state.pool).await?;
+    state
+        .musicbrainz
+        .search(id, host.id, &form.query, form.refresh.is_some())
+        .await
+        .map_err(musicbrainz_error_response)?;
+    render_album_musicbrainz_page(
+        state,
+        &headers,
+        id,
+        Some("Candidates only: no result was automatically selected or confirmed.".into()),
+    )
+    .await
+}
+
+async fn confirm_album_musicbrainz(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+    Form(form): Form<ConfirmMusicBrainzForm>,
+) -> Result<Response, Response> {
+    let host = load_host(&state.pool).await?;
+    state
+        .musicbrainz
+        .confirm(id, host.id, &form.release_mbid)
+        .await
+        .map_err(musicbrainz_error_response)?;
+    render_album_musicbrainz_page(
+        state,
+        &headers,
+        id,
+        Some("The explicitly selected candidate underwent exact-entity validation.".into()),
+    )
+    .await
+}
+
+async fn reject_album_musicbrainz_candidate(
+    State(state): State<Arc<AppState>>,
+    Path((id, mbid)): Path<(i64, String)>,
+) -> Result<Redirect, Response> {
+    let host = load_host(&state.pool).await?;
+    state
+        .musicbrainz
+        .reject_candidate(id, host.id, &mbid)
+        .await
+        .map_err(musicbrainz_error_response)?;
+    Ok(Redirect::to(&format!("/albums/{id}/musicbrainz")))
+}
+
+async fn purge_album_musicbrainz(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+) -> Result<Redirect, Response> {
+    state
+        .musicbrainz
+        .purge(id)
+        .await
+        .map_err(musicbrainz_error_response)?;
+    Ok(Redirect::to(&format!("/albums/{id}/musicbrainz")))
+}
+
+async fn cache_album_musicbrainz_supplementary(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+    Form(form): Form<SupplementaryMusicBrainzForm>,
+) -> Result<Response, Response> {
+    let host = load_host(&state.pool).await?;
+    let entity = match form.entity_type.as_deref().unwrap_or("release") {
+        "release" => musicbrainz::SupplementaryEntity::Release,
+        "artist" => musicbrainz::SupplementaryEntity::Artist,
+        "recording" => musicbrainz::SupplementaryEntity::Recording,
+        _ => return Err((StatusCode::BAD_REQUEST, "invalid entity_type").into_response()),
+    };
+    state
+        .musicbrainz
+        .cache_supplementary(id, host.id, entity, &form.mbid, form.refresh.is_some())
+        .await
+        .map_err(musicbrainz_error_response)?;
+    render_album_musicbrainz_page(state, &headers, id,
+        Some("Supplementary raw response cached with CC BY-NC-SA 3.0 provenance; its fields remain unused and undisplayed.".into())).await
+}
+
+async fn credits_page(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Html<String>, Response> {
+    let host = load_host(&state.pool).await?;
+    render_template(&CreditsTemplate {
+        host_name: &host.display_name,
+        htmx: is_htmx(&headers),
+    })
+}
+
+fn musicbrainz_error_response(error: musicbrainz::MusicBrainzError) -> Response {
+    match error {
+        musicbrainz::MusicBrainzError::Invalid(message) => {
+            (StatusCode::BAD_REQUEST, message).into_response()
+        }
+        musicbrainz::MusicBrainzError::Conflict(message) => {
+            (StatusCode::CONFLICT, message).into_response()
+        }
+        musicbrainz::MusicBrainzError::NotFound(message) => {
+            (StatusCode::NOT_FOUND, message).into_response()
+        }
+        musicbrainz::MusicBrainzError::Transient {
+            message,
+            retry_after,
+        } => {
+            let mut response = (StatusCode::SERVICE_UNAVAILABLE, message).into_response();
+            response.headers_mut().insert(
+                header::RETRY_AFTER,
+                header::HeaderValue::from_str(&retry_after.as_secs().max(1).to_string())
+                    .unwrap_or_else(|_| header::HeaderValue::from_static("1")),
+            );
+            response
+        }
+        musicbrainz::MusicBrainzError::Internal(error) => {
+            internal_error(error, "MusicBrainz pilot request failed")
+        }
+    }
 }
 
 async fn track_page(

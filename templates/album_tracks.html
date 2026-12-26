@@ -22,6 +22,7 @@
           Album Artist:
           <a href="/artists/{{ album.album_artist_id }}" hx-get="/artists/{{ album.album_artist_id }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">{{ album.album_artist_name }}</a>
         </p>
+        <p class="album-verification-link"><a href="/albums/{{ album_id }}/musicbrainz">MusicBrainz identity evidence, explicit verification, and per-Album source/modification attribution</a></p>
         <ol class="track-list">
           {% for track in tracks %}
           <li>

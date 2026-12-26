@@ -1,18 +1,9 @@
-mod config;
-mod db;
-mod enrichment;
-mod library;
-mod mixes;
-mod placeholder;
-mod playback;
-mod routes;
-
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
+use my_buddy_matt::config::Config;
+use my_buddy_matt::{db, library, mixes, musicbrainz, routes};
 use tracing_subscriber::EnvFilter;
-
-use crate::config::Config;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -38,6 +29,7 @@ async fn main() -> Result<()> {
         mix_cache: Arc::new(mixes::MixCache::new()),
         daily_artists_cache: Arc::new(routes::DailyArtistsCache::new()),
         mix_weights: mixes::MixWeights::from_env(),
+        musicbrainz: Arc::new(musicbrainz::MusicBrainzService::production(pool.clone())),
     });
 
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", config.port))

@@ -36,7 +36,11 @@ RUN cargo clean --release -p my-buddy-matt \
 
 FROM debian:bookworm-slim AS runtime
 
-RUN mkdir -p /data /music
+# curl is used only by explicit MusicBrainz User actions; tests inject mocks.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends curl ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /data /music
 
 COPY --from=application /build/target/release/my-buddy-matt /usr/local/bin/my-buddy-matt
 

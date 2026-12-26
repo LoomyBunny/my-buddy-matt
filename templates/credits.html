@@ -1,0 +1,27 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="credits">
+  <h2>Data Credits and licenses</h2>
+  <p>This persistent page records provenance and license classes for the explicit, one-Album MusicBrainz pilot. MusicBrainz data is contributed by the MusicBrainz community and its contributors.</p>
+
+  <h3>Core MusicBrainz data — CC0 1.0</h3>
+  <p>Exact Release, Release Track, Recording, Artist, and Release search core fields used for identity evidence and verification are <strong>CC0 1.0</strong>. Successful raw responses are versioned and retained until explicit User refresh or purge, with source URL, fetch time, request variant, redirect state, and modification provenance on each Album's verification details.</p>
+  <ul>
+    <li><a href="https://creativecommons.org/publicdomain/zero/1.0/" rel="external noreferrer license">Creative Commons CC0 1.0 Universal license</a></li>
+    <li><a href="https://musicbrainz.org/doc/About/Data_License" rel="external noreferrer">MusicBrainz Data License and core/supplementary boundary</a></li>
+    <li><a href="https://musicbrainz.org/" rel="external noreferrer">MusicBrainz and its community contributors</a></li>
+  </ul>
+
+  <h3>Supplementary MusicBrainz data — CC BY-NC-SA 3.0</h3>
+  <p>For this <strong>noncommercial pilot only</strong>, explicitly requested supplementary raw responses may be retained under <strong>Creative Commons Attribution-NonCommercial-ShareAlike 3.0 Unported</strong>. Attribution and license/provenance metadata are stored with every raw response. Distributed adaptations of supplementary material must retain attribution and ShareAlike terms. Commercial use requires separate permission.</p>
+  <p>Supplementary tags, genres, ratings, and annotations are <strong>unused and undisplayed</strong>. They do not affect Track Identity, Full Listens, Playback Sessions, Mix Plays, Mix ranking, explanations, or recommendations.</p>
+  <ul>
+    <li><a href="https://creativecommons.org/licenses/by-nc-sa/3.0/" rel="external noreferrer license">Creative Commons Attribution-NonCommercial-ShareAlike 3.0 Unported license</a></li>
+    <li><a href="https://creativecommons.org/licenses/by-nc-sa/3.0/legalcode" rel="external noreferrer license">CC BY-NC-SA 3.0 legal code</a></li>
+  </ul>
+
+  <h3>Media Files and images</h3>
+  <p>Picard is an optional external, User-operated tool for writable copies only. The app imports Tags read-only and never retags, renames, or rewrites provided Media Files. No third-party images are cached, hotlinked, or served by this pilot; metadata licenses are not image rights grants.</p>
+  <p>Local playback history and the four existing Mix definitions remain local and unchanged. See <a href="/albums">Albums</a> for per-Album source and modification attribution.</p>
+</section>
+{% endblock %}
