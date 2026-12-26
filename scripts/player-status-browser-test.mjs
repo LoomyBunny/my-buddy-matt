@@ -188,6 +188,8 @@ async function snapshotPlayer() {
       title: document.getElementById("player-track").textContent,
       artists: document.getElementById("player-artists").textContent,
       album: document.getElementById("player-album").textContent,
+      thumbnail: document.getElementById("player-thumbnail").textContent,
+      thumbnailSvg: Boolean(document.querySelector("#player-thumbnail svg")),
       time: document.getElementById("player-time").textContent,
       toggle: document.getElementById("player-toggle").textContent,
       toggleDisabled: document.getElementById("player-toggle").disabled,
@@ -265,8 +267,11 @@ try {
     "Library scan",
   );
 
-  const index = await (await fetch(`${baseUrl}/`)).text();
-  const artistPath = linkHref(index, "Browser Artist");
+  const dashboard = await (await fetch(`${baseUrl}/`)).text();
+  assert.ok(dashboard.includes('class="dashboard"'));
+  assert.ok(dashboard.includes('class="sidebar-nav"'));
+  const library = await (await fetch(`${baseUrl}/library`)).text();
+  const artistPath = linkHref(library, "Browser Artist");
   const artistPage = await (await fetch(`${baseUrl}${artistPath}`)).text();
   const albumPath = linkHref(artistPage, "Browser Album");
 
@@ -312,6 +317,8 @@ try {
   let state = await snapshotPlayer();
   assert.equal(state.state, "idle");
   assert.equal(state.title, "No Track selected");
+  assert.equal(state.thumbnail, "");
+  assert.equal(state.thumbnailSvg, false);
   assert.match(state.status, /Idle/);
   assert.equal(state.toggleDisabled, true);
   assert.equal(state.seekDisabled, true);
@@ -365,6 +372,8 @@ try {
   assert.equal(state.title, "First Track");
   assert.equal(state.artists, "Artists: Browser Artist");
   assert.equal(state.album, "Album: Browser Album");
+  assert.equal(state.thumbnail, "BA");
+  assert.equal(state.thumbnailSvg, true);
   assert.ok(state.audio.duration >= 7.5, `Unexpected fixture duration: ${state.audio.duration}`);
   assert.ok(state.seekMax >= 7.5);
   assert.equal(state.seekDisabled, false);
@@ -414,6 +423,8 @@ try {
   assert.equal(state.title, "Second Track");
   assert.equal(state.artists, "Artists: Browser Artist");
   assert.equal(state.album, "Album: Browser Album");
+  assert.equal(state.thumbnail, "BA");
+  assert.equal(state.thumbnailSvg, true);
   assert.ok(state.audio.currentTime < pausedAt, "switching Tracks must reset elapsed time");
   await waitForScript(
     `return document.getElementById("player").getAttribute("data-playback-state") === "playing" && document.getElementById("player-track").textContent === "Second Track";`,
@@ -443,6 +454,8 @@ try {
   );
   state = await snapshotPlayer();
   assert.equal(state.title, "Second Track");
+  assert.equal(state.thumbnail, "BA");
+  assert.equal(state.thumbnailSvg, true);
   assert.ok(state.audio.currentTime >= await execute(`return window.__beforeHtmxTime;`));
 
   await driver("POST", `/session/${sessionId}/window/rect`, { width: 360, height: 640 });
@@ -450,6 +463,7 @@ try {
     const player = document.getElementById("player");
     const playerRect = player.getBoundingClientRect();
     const toggleRect = document.getElementById("player-toggle").getBoundingClientRect();
+    const thumbnailRect = document.getElementById("player-thumbnail").getBoundingClientRect();
     const seekRect = document.getElementById("player-seek").getBoundingClientRect();
     return {
       clientWidth: player.clientWidth,
@@ -458,7 +472,10 @@ try {
       right: playerRect.right,
       viewport: window.innerWidth,
       toggleWidth: toggleRect.width,
+      toggleLeft: toggleRect.left,
       toggleRight: toggleRect.right,
+      thumbnailWidth: thumbnailRect.width,
+      thumbnailRight: thumbnailRect.right,
       seekWidth: seekRect.width,
       seekRight: seekRect.right
     };
@@ -466,6 +483,7 @@ try {
   assert.ok(layout.scrollWidth <= layout.clientWidth + 1, JSON.stringify(layout));
   assert.ok(layout.left >= -1 && layout.right <= layout.viewport + 1, JSON.stringify(layout));
   assert.ok(layout.toggleWidth > 0 && layout.toggleRight <= layout.right + 1);
+  assert.ok(layout.thumbnailWidth > 0 && layout.thumbnailRight <= layout.toggleLeft + 1, JSON.stringify(layout));
   assert.ok(layout.seekWidth > 0 && layout.seekRight <= layout.right + 1);
 
   await sendKeys(await element("#player-seek"), "\uE010");
@@ -488,6 +506,8 @@ try {
   assert.equal(state.title, "Second Track");
   assert.equal(state.artists, "Artists: Browser Artist");
   assert.equal(state.album, "Album: Browser Album");
+  assert.equal(state.thumbnail, "BA");
+  assert.equal(state.thumbnailSvg, true);
   assert.match(state.status, /Playback error/);
   assert.equal(state.errorVisible, true);
   assert.ok(state.error.length > 0);
@@ -545,6 +565,31 @@ try {
   assert.ok(
     scrolledError.errorTop >= scrolledError.playerTop - 1 && scrolledError.errorBottom <= scrolledError.playerBottom + 1,
     JSON.stringify(scrolledError),
+  );
+
+  await click("#nav-toggle");
+  await waitForScript(`return document.body.classList.contains("nav-open");`, "mobile navigation with long player error");
+  const sidebarClearance = await execute(`
+    const sidebar = document.getElementById("sidebar");
+    sidebar.scrollTop = sidebar.scrollHeight;
+    const hostRect = sidebar.querySelector(".host-user").getBoundingClientRect();
+    const playerRect = document.getElementById("player").getBoundingClientRect();
+    return {
+      hostBottom: hostRect.bottom,
+      playerTop: playerRect.top,
+      playerHeight: playerRect.height,
+      scrollTop: sidebar.scrollTop,
+      scrollHeight: sidebar.scrollHeight,
+      clientHeight: sidebar.clientHeight
+    };
+  `);
+  assert.ok(sidebarClearance.scrollTop > 0, JSON.stringify(sidebarClearance));
+  assert.ok(sidebarClearance.hostBottom <= sidebarClearance.playerTop + 1, JSON.stringify(sidebarClearance));
+  await sendKeys(await element(".sidebar-nav a"), "\uE00C");
+  await waitForScript(`return !document.body.classList.contains("nav-open");`, "mobile navigation Escape dismissal");
+  assert.equal(
+    await execute(`return document.activeElement === document.getElementById("nav-toggle") && document.getElementById("sidebar").hasAttribute("inert");`),
+    true,
   );
 
   const outbound = await execute(`

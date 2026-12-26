@@ -1,12 +1,18 @@
 {% extends "base.html" %}
 {% block content %}
       <nav class="breadcrumbs" aria-label="Breadcrumb">
-        <a href="/" hx-get="/" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">Artists</a>
+        <a href="/artists" hx-get="/artists" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">Artists</a>
         <span aria-hidden="true">/</span>
         <span>{{ artist.name }}</span>
       </nav>
       <section class="artist">
-        <h2>{{ artist.name }}</h2>
+        <header class="entity-header artist-header">
+          <div class="entity-image artist-header-image">{{ artist_placeholder_svg|safe }}</div>
+          <div>
+            <h2>{{ artist.name }}</h2>
+            <p class="entity-kicker">Artist</p>
+          </div>
+        </header>
         {% if albums.is_empty() %}
         <p class="empty-note">No Albums are associated with this Artist.</p>
         {% else %}

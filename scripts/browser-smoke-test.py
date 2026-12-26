@@ -19,6 +19,7 @@ OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 ELEMENT_KEY = "element-6066-11e4-a52e-4f735466cecf"
 ARROW_LEFT = "\ue012"
 SPACE = "\ue00d"
+ESCAPE = "\ue00c"
 
 
 def free_port():
@@ -229,11 +230,11 @@ class Browser:
             {"text": text, "value": list(text)},
         )
 
-    def set_window_size(self, width):
+    def set_window_size(self, width, height=800):
         request_json(
             f"{self.session}/window/rect",
             "POST",
-            {"width": width, "height": 800},
+            {"width": width, "height": height},
         )
 
     def set_volume(self, value):
@@ -278,13 +279,17 @@ def exercise_volume_browser(browser, base_url, counter):
     assert_volume(browser, 100, False)
     assert state["sliderDisabled"] is False
     assert state["src"] == ""
-
+    assert browser.execute(
+        "return location.pathname === '/' && Boolean(document.querySelector('.dashboard'))"
+        " && Boolean(document.querySelector('.sidebar-nav'));"
+    )
     for width in [1280, 1024, 901, 900, 768, 701, 700, 375, 320]:
         browser.set_window_size(width)
         layout = browser.execute(
             "const player = document.getElementById('player').getBoundingClientRect();"
             "const slider = document.getElementById('player-volume').getBoundingClientRect();"
             "const mute = document.getElementById('player-mute').getBoundingClientRect();"
+            "const sidebarPadding = parseFloat(getComputedStyle(document.getElementById('sidebar')).paddingBottom);"
             "const regions = ['.player-controls', '.player-progress', '.player-volume']"
             ".map(selector => document.querySelector(selector).getBoundingClientRect());"
             "const overlaps = (a, b) => !(a.right <= b.left || b.right <= a.left ||"
@@ -297,7 +302,8 @@ def exercise_volume_browser(browser, base_url, counter):
             "return {viewport: window.innerWidth, document: document.documentElement.scrollWidth,"
             " sliderLeft: slider.left, sliderRight: slider.right, muteRight: mute.right,"
             " overlap: overlap, outside: outside, playerHeight: player.height,"
-            " mainPadding: parseFloat(getComputedStyle(document.getElementById('content')).paddingBottom)};"
+            " mainPadding: parseFloat(getComputedStyle(document.getElementById('content')).paddingBottom),"
+            " sidebarPadding: sidebarPadding};"
         )
         assert layout["document"] <= layout["viewport"] + 1, (width, layout)
         assert layout["sliderLeft"] >= -1, (width, layout)
@@ -306,8 +312,9 @@ def exercise_volume_browser(browser, base_url, counter):
         assert not layout["overlap"] and not layout["outside"], (width, layout)
         assert layout["playerHeight"] <= 300, (width, layout)
         assert layout["mainPadding"] + 1 >= layout["playerHeight"], (width, layout)
-    browser.set_window_size(1280)
+        assert layout["sidebarPadding"] + 1 >= layout["playerHeight"], (width, layout)
 
+    browser.set_window_size(1280)
     browser.send_keys("#player-volume", ARROW_LEFT)
     wait_until(lambda: browser.volume_state()["slider"] == "99", "keyboard volume change")
     assert_volume(browser, 99, False)
@@ -399,9 +406,50 @@ def exercise_volume_browser(browser, base_url, counter):
     state = browser.volume_state()
     assert state["output"] == "<0.01%" and not state["muted"], state
 
+    browser.execute("window.__originalPlayer = document.getElementById('player')")
+    browser.set_window_size(375, 480)
+    browser.click("#nav-toggle")
+    wait_until(
+        lambda: browser.execute("return document.body.classList.contains('nav-open')"),
+        "mobile navigation opening",
+    )
+    clearance = browser.execute(
+        "const sidebar = document.getElementById('sidebar');"
+        "sidebar.scrollTop = sidebar.scrollHeight;"
+        "const host = sidebar.querySelector('.host-user').getBoundingClientRect();"
+        "const player = document.getElementById('player').getBoundingClientRect();"
+        "return {hostBottom: host.bottom, playerTop: player.top,"
+        " scrollTop: sidebar.scrollTop, scrollHeight: sidebar.scrollHeight,"
+        " clientHeight: sidebar.clientHeight};"
+    )
+    assert clearance["scrollTop"] > 0, clearance
+    assert clearance["hostBottom"] <= clearance["playerTop"] + 1, clearance
+    browser.send_keys(".sidebar-nav a", ESCAPE)
+    wait_until(
+        lambda: browser.execute("return !document.body.classList.contains('nav-open')"),
+        "mobile navigation Escape dismissal",
+    )
+    assert browser.execute(
+        "return document.getElementById('nav-toggle').getAttribute('aria-expanded') === 'false'"
+        " && document.activeElement === document.getElementById('nav-toggle')"
+        " && document.getElementById('sidebar').hasAttribute('inert');"
+    )
+    browser.set_window_size(1280)
+
+    browser.click(".sidebar-nav a[href='/library']")
+    wait_until(
+        lambda: browser.execute(
+            "return location.pathname === '/library'"
+            " && Boolean(document.querySelector('a[href^=\"/artists/\"]'));"
+        ),
+        "HTMX Library navigation",
+    )
+    assert browser.execute(
+        "return window.__originalPlayer === document.getElementById('player')"
+    )
+
     browser.set_volume(42)
     browser.click("#player-mute")
-    browser.execute("window.__originalPlayer = document.getElementById('player')")
     browser.click("a[href^='/artists/']")
     wait_until(
         lambda: "/artists/" in browser.execute("return location.pathname"),
@@ -430,7 +478,7 @@ def exercise_volume_browser(browser, base_url, counter):
     )
     assert_volume(browser, 42, True)
 
-    browser.click(".main-nav a[href='/mixes']")
+    browser.click(".sidebar-nav a[href='/mixes']")
     wait_until(
         lambda: browser.execute(
             "return location.pathname === '/mixes'"
@@ -443,7 +491,7 @@ def exercise_volume_browser(browser, base_url, counter):
     )
     assert_volume(browser, 42, True)
 
-    browser.click(".main-nav a[href='/recent']")
+    browser.click(".sidebar-nav a[href='/recent']")
     wait_until(
         lambda: browser.execute("return location.pathname === '/recent'"),
         "HTMX Recent Plays navigation",
@@ -457,7 +505,7 @@ def exercise_volume_browser(browser, base_url, counter):
 
     # Set a preference before selection, then verify it applies to real Mix
     # playback and remains immediate while that Track is playing.
-    browser.click(".main-nav a[href='/mixes']")
+    browser.click(".sidebar-nav a[href='/mixes']")
     wait_until(
         lambda: browser.execute(
             "return Boolean(document.querySelector('[data-play-track]'))"
@@ -476,6 +524,20 @@ def exercise_volume_browser(browser, base_url, counter):
         "active playback with the preselected preference",
     )
     assert_volume(browser, 37, True)
+    identity = browser.execute(
+        "const thumbnail = document.getElementById('player-thumbnail');"
+        "const trigger = document.querySelector('[data-play-track]');"
+        "return {title: document.getElementById('player-track').textContent,"
+        " artists: document.getElementById('player-artists').textContent,"
+        " album: document.getElementById('player-album').textContent,"
+        " thumbnail: thumbnail.textContent, hasSvg: Boolean(thumbnail.querySelector('svg')),"
+        " placeholder: trigger.getAttribute('data-album-placeholder')};"
+    )
+    assert identity["title"] != "No Track selected", identity
+    assert identity["artists"].startswith("Artists: "), identity
+    assert identity["album"].startswith("Album: "), identity
+    assert identity["hasSvg"] and identity["thumbnail"], identity
+    assert identity["placeholder"].startswith("<svg"), identity
 
     def saved_mix_event():
         with OPENER.open(f"{base_url}api/play-events", timeout=2) as response:
@@ -610,7 +672,7 @@ def main():
             )
             wait_until(
                 lambda: 'data-scan-state="completed"'
-                in OPENER.open(f"{app_url}/", timeout=2).read().decode(),
+                in OPENER.open(f"{app_url}/library/fragment", timeout=2).read().decode(),
                 "initial Library scan",
             )
 

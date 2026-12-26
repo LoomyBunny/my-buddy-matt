@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::fmt::Display;
 use std::path::{Component, Path as FilePath, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use askama::Template;
 use axum::body::Body;
@@ -11,6 +11,7 @@ use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
@@ -18,7 +19,8 @@ use tokio_util::io::ReaderStream;
 use crate::db::HOST_ROLE;
 use crate::enrichment;
 use crate::library::{ScanCoordinator, ScanOptions};
-use crate::mixes::{self, MixCache, MixWeights};
+use crate::mixes::{self, MixCache, MixKind, MixWeights};
+use crate::placeholder::Placeholder;
 
 const HTMX_JS: &[u8] = include_bytes!("../static/htmx.min.js");
 const APP_JS: &[u8] = include_bytes!("../static/app.js");
@@ -30,13 +32,40 @@ pub struct AppState {
     pub scan_options: ScanOptions,
     pub scan_coordinator: Arc<ScanCoordinator>,
     pub mix_cache: Arc<MixCache>,
+    pub daily_artists_cache: Arc<DailyArtistsCache>,
     pub mix_weights: MixWeights,
+}
+
+#[derive(Debug)]
+pub struct DailyArtistsCache {
+    inner: Mutex<DailyArtistsCacheInner>,
+}
+
+#[derive(Debug)]
+struct DailyArtistsCacheInner {
+    day: String,
+    user_id: i64,
+    artist_ids: Vec<i64>,
+}
+
+impl DailyArtistsCache {
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(DailyArtistsCacheInner {
+                day: String::new(),
+                user_id: 0,
+                artist_ids: Vec::new(),
+            }),
+        }
+    }
 }
 
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
-        .route("/", get(library_page))
-        .route("/artists", get(library_page))
+        .route("/", get(dashboard_page))
+        .route("/library", get(library_page))
+        .route("/artists", get(artists_page))
+        .route("/albums", get(albums_page))
         .route("/library/fragment", get(library_fragment))
         .route("/scan/status", get(library_fragment))
         .route("/rescan", post(rescan))
@@ -157,6 +186,7 @@ struct ArtistAlbumsTemplate<'a> {
     host_name: &'a str,
     htmx: bool,
     artist: ArtistBasic,
+    artist_placeholder_svg: String,
     albums: Vec<AlbumSummary>,
 }
 
@@ -188,12 +218,56 @@ struct AlbumTrackView {
     artist_names: String,
 }
 
+/// A card view for Artist grids and the dashboard.
+struct ArtistCard {
+    id: i64,
+    name: String,
+    album_count: i64,
+    track_count: i64,
+    placeholder_svg: String,
+}
+
+/// A lightweight Mix preview card for the dashboard.
+struct MixPreview {
+    kind: MixKind,
+    kind_label: String,
+    description: String,
+    url: String,
+}
+
+#[derive(Template)]
+#[template(path = "dashboard.html")]
+struct DashboardTemplate<'a> {
+    host_name: &'a str,
+    htmx: bool,
+    recent: Vec<mixes::RecentPlay>,
+    mix_previews: Vec<MixPreview>,
+    random_artists: Vec<ArtistCard>,
+}
+
+#[derive(Template)]
+#[template(path = "artists.html")]
+struct ArtistsPageTemplate<'a> {
+    host_name: &'a str,
+    htmx: bool,
+    artists: Vec<ArtistCard>,
+}
+
+#[derive(Template)]
+#[template(path = "albums.html")]
+struct AlbumsPageTemplate<'a> {
+    host_name: &'a str,
+    htmx: bool,
+    albums: Vec<AlbumSummary>,
+}
+
 #[derive(Template)]
 #[template(path = "album_tracks.html")]
 struct AlbumTracksTemplate<'a> {
     host_name: &'a str,
     htmx: bool,
     album: AlbumHeader,
+    album_placeholder_svg: String,
     tracks: Vec<AlbumTrackView>,
 }
 
@@ -234,11 +308,179 @@ struct TrackTemplate<'a> {
     host_name: &'a str,
     htmx: bool,
     track: TrackDetailRow,
+    album_placeholder_svg: String,
     duration_display: String,
     artists: Vec<ArtistBasic>,
     artist_names: String,
     media_files: Vec<MediaFileView>,
     available: bool,
+}
+
+/// Build an ArtistCard from an ArtistRow, computing the placeholder SVG.
+fn artist_card(row: &ArtistRow) -> ArtistCard {
+    let placeholder = Placeholder::from_name(&row.name);
+    ArtistCard {
+        id: row.id,
+        name: row.name.clone(),
+        album_count: row.album_count,
+        track_count: row.track_count,
+        placeholder_svg: placeholder.svg(),
+    }
+}
+
+const DASHBOARD_ARTIST_COUNT: usize = 8;
+
+/// Pick up to eight random Artists using a date-seeded ordering. Artist IDs
+/// keep the ordering deterministic even when a name is edited or non-ASCII.
+fn random_artist_ids_for_day(artists: &[ArtistRow], user_id: i64, day: &str) -> Vec<i64> {
+    let seed = format!("random-artists:{user_id}:{day}");
+    let mut scored: Vec<(&ArtistRow, u64)> = artists
+        .iter()
+        .map(|artist| {
+            let input = format!("{seed}:{}", artist.id);
+            let hash = Sha256::digest(input.as_bytes());
+            let score = u64::from_be_bytes([
+                hash[0], hash[1], hash[2], hash[3], hash[4], hash[5], hash[6], hash[7],
+            ]);
+            (artist, score)
+        })
+        .collect();
+
+    scored.sort_by_key(|(artist, score)| (*score, artist.id));
+    scored
+        .into_iter()
+        .take(DASHBOARD_ARTIST_COUNT)
+        .map(|(artist, _)| artist.id)
+        .collect()
+}
+
+impl DailyArtistsCache {
+    /// Return the cached selection for this User and local day. As with Mix
+    /// candidates, additions do not reshuffle an existing daily selection.
+    /// Removed Artists are omitted rather than leaving broken links. Vacancies
+    /// are filled without reordering retained IDs, so a dashboard opened during
+    /// a partial scan can still reach eight Artists when the scan completes.
+    fn artists_for_day(&self, artists: &[ArtistRow], user_id: i64, day: &str) -> Vec<ArtistCard> {
+        let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        if inner.day != day || inner.user_id != user_id {
+            inner.day = day.to_string();
+            inner.user_id = user_id;
+            inner.artist_ids.clear();
+        }
+
+        let cards_for_ids = |ids: &[i64]| {
+            let artists_by_id: HashMap<i64, &ArtistRow> =
+                artists.iter().map(|artist| (artist.id, artist)).collect();
+            ids.iter()
+                .filter_map(|id| artists_by_id.get(id).map(|artist| artist_card(artist)))
+                .collect::<Vec<_>>()
+        };
+
+        let mut selected = cards_for_ids(&inner.artist_ids);
+        if selected.len() < DASHBOARD_ARTIST_COUNT {
+            let retained_ids: std::collections::HashSet<i64> =
+                selected.iter().map(|artist| artist.id).collect();
+            let vacancies = DASHBOARD_ARTIST_COUNT - selected.len();
+            let additions = random_artist_ids_for_day(artists, user_id, day)
+                .into_iter()
+                .filter(|id| !retained_ids.contains(id))
+                .take(vacancies);
+
+            inner.artist_ids = selected.iter().map(|artist| artist.id).collect();
+            inner.artist_ids.extend(additions);
+            selected = cards_for_ids(&inner.artist_ids);
+        }
+        selected
+    }
+}
+
+async fn dashboard_page(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Html<String>, Response> {
+    let host = load_host(&state.pool).await?;
+
+    // Recent plays preview (last 5).
+    let recent = mixes::recent_plays(&state.pool, host.id, 5)
+        .await
+        .map_err(mix_error_response)?;
+
+    // Preview every Mix kind without generating or saving candidates just to
+    // render the dashboard. The full candidates are available at /mixes.
+    let mix_previews: Vec<MixPreview> = MixKind::ALL
+        .into_iter()
+        .map(|kind| MixPreview {
+            kind,
+            kind_label: kind.label().to_string(),
+            description: kind.description().to_string(),
+            url: "/mixes".to_string(),
+        })
+        .collect();
+
+    // Random Artists are cached per User and local day, like Mix candidates.
+    let library_data = load_library_data(&state.pool).await?;
+    let day = chrono::Local::now().date_naive().to_string();
+    let random_artists =
+        state
+            .daily_artists_cache
+            .artists_for_day(&library_data.artists, host.id, &day);
+
+    let template = DashboardTemplate {
+        host_name: &host.display_name,
+        htmx: is_htmx(&headers),
+        recent,
+        mix_previews,
+        random_artists,
+    };
+    render_template(&template)
+}
+
+async fn artists_page(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Html<String>, Response> {
+    let host = load_host(&state.pool).await?;
+    let data = load_library_data(&state.pool).await?;
+    let artists: Vec<ArtistCard> = data.artists.iter().map(artist_card).collect();
+
+    let template = ArtistsPageTemplate {
+        host_name: &host.display_name,
+        htmx: is_htmx(&headers),
+        artists,
+    };
+    render_template(&template)
+}
+
+async fn albums_page(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Html<String>, Response> {
+    let host = load_host(&state.pool).await?;
+
+    // Albums need a destination for the sidebar, but album-grid thumbnails
+    // and search are explicitly deferred by issue #12.
+    let albums = sqlx::query_as::<_, AlbumSummary>(
+        "SELECT a.id, a.title, ar.name AS album_artist_name, \
+            (SELECT COUNT(*) FROM tracks t \
+             WHERE t.album_id = a.id AND t.preferred_media_file_id IS NOT NULL) AS track_count \
+         FROM albums a \
+         JOIN artists ar ON ar.id = a.album_artist_id \
+         WHERE EXISTS ( \
+           SELECT 1 FROM tracks t \
+           WHERE t.album_id = a.id AND t.preferred_media_file_id IS NOT NULL \
+         ) \
+         ORDER BY lower(a.title), a.title, a.id",
+    )
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|error| internal_error(error, "failed to load Albums"))?;
+
+    let template = AlbumsPageTemplate {
+        host_name: &host.display_name,
+        htmx: is_htmx(&headers),
+        albums,
+    };
+    render_template(&template)
 }
 
 async fn library_page(
@@ -331,7 +573,7 @@ async fn rescan(
         *response.status_mut() = StatusCode::ACCEPTED;
         Ok(response)
     } else {
-        Ok(Redirect::to("/").into_response())
+        Ok(Redirect::to("/library").into_response())
     }
 }
 
@@ -452,10 +694,12 @@ async fn artist_page(
     .await
     .map_err(|error| internal_error(error, "failed to load Artist Albums"))?;
 
+    let artist_placeholder_svg = Placeholder::from_name(&artist.name).svg();
     let template = ArtistAlbumsTemplate {
         host_name: &host.display_name,
         htmx: is_htmx(&headers),
         artist,
+        artist_placeholder_svg,
         albums,
     };
     render_template(&template)
@@ -529,10 +773,12 @@ async fn album_page(
         })
         .collect();
 
+    let album_placeholder_svg = Placeholder::from_name(&album.title).svg();
     let template = AlbumTracksTemplate {
         host_name: &host.display_name,
         htmx: is_htmx(&headers),
         album,
+        album_placeholder_svg,
         tracks,
     };
     render_template(&template)
@@ -599,10 +845,12 @@ async fn track_page(
         .map(|artist| artist.name.as_str())
         .collect::<Vec<_>>()
         .join(", ");
+    let album_placeholder_svg = Placeholder::from_name(&track.album_title).svg();
     let template = TrackTemplate {
         host_name: &host.display_name,
         htmx: is_htmx(&headers),
         track,
+        album_placeholder_svg,
         duration_display,
         artists,
         artist_names,
@@ -1228,4 +1476,61 @@ async fn styles_css() -> Response {
         STYLES_CSS,
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ArtistCard, ArtistRow, DailyArtistsCache};
+
+    fn artists(count: i64) -> Vec<ArtistRow> {
+        (1..=count)
+            .map(|id| ArtistRow {
+                id,
+                name: format!("Artist {id}"),
+                album_count: 1,
+                track_count: 1,
+            })
+            .collect()
+    }
+
+    fn ids(cards: &[ArtistCard]) -> Vec<i64> {
+        cards.iter().map(|card| card.id).collect()
+    }
+
+    #[test]
+    fn daily_artist_cache_does_not_reshuffle_when_library_grows() {
+        let cache = DailyArtistsCache::new();
+        let first = cache.artists_for_day(&artists(12), 1, "2026-12-25");
+        assert_eq!(first.len(), 8);
+
+        let second = cache.artists_for_day(&artists(20), 1, "2026-12-25");
+        assert_eq!(ids(&second), ids(&first));
+
+        let next_day = cache.artists_for_day(&artists(20), 1, "2026-12-26");
+        assert_eq!(next_day.len(), 8);
+
+        let partial_cache = DailyArtistsCache::new();
+        let partial = partial_cache.artists_for_day(&artists(2), 1, "2026-12-25");
+        let completed = partial_cache.artists_for_day(&artists(12), 1, "2026-12-25");
+        assert_eq!(completed.len(), 8);
+        assert_eq!(&ids(&completed)[..2], &ids(&partial)[..]);
+    }
+
+    #[test]
+    fn daily_artist_cache_recovers_from_empty_and_omits_removed_artists() {
+        let cache = DailyArtistsCache::new();
+        assert!(cache.artists_for_day(&[], 1, "2026-12-25").is_empty());
+
+        let available = artists(3);
+        let first = cache.artists_for_day(&available, 1, "2026-12-25");
+        assert_eq!(first.len(), 3, "small Libraries show every Artist");
+
+        let remaining: Vec<ArtistRow> = artists(3)
+            .into_iter()
+            .filter(|artist| artist.id != first[0].id)
+            .collect();
+        let second = cache.artists_for_day(&remaining, 1, "2026-12-25");
+        assert_eq!(second.len(), 2);
+        assert!(!ids(&second).contains(&first[0].id));
+    }
 }

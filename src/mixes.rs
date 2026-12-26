@@ -160,6 +160,15 @@ pub struct MixTrack {
     pub(crate) base_score: f64,
 }
 
+impl MixTrack {
+    /// Server-rendered artwork for the persistent player. Keeping this as a
+    /// method avoids a second JavaScript placeholder implementation whose
+    /// Unicode case conversion could drift from Rust.
+    pub fn album_placeholder_svg(&self) -> String {
+        crate::placeholder::Placeholder::from_name(&self.album_title).svg()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct MixCandidate {
     pub generation_key: String,

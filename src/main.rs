@@ -3,6 +3,7 @@ mod db;
 mod enrichment;
 mod library;
 mod mixes;
+mod placeholder;
 mod routes;
 
 use std::sync::Arc;
@@ -34,6 +35,7 @@ async fn main() -> Result<()> {
         scan_options: scan_options.clone(),
         scan_coordinator: scan_coordinator.clone(),
         mix_cache: Arc::new(mixes::MixCache::new()),
+        daily_artists_cache: Arc::new(routes::DailyArtistsCache::new()),
         mix_weights: mixes::MixWeights::from_env(),
     });
 

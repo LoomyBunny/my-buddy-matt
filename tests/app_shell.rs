@@ -114,7 +114,9 @@ impl TestApp {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        let last = http_get(self.port, "/").map(|r| r.body).unwrap_or_default();
+        let last = http_get(self.port, "/library")
+            .map(|r| r.body)
+            .unwrap_or_default();
         panic!("scan did not reach state {state:?}; last page:\n{last}");
     }
 
@@ -238,7 +240,7 @@ fn serves_empty_library_shell_and_creates_database() {
     let app = TestApp::start(&fixture.data_dir, &fixture.music_dir);
     app.wait_until_scan_completed();
 
-    let page = app.get("/");
+    let page = app.get("/library");
     assert_eq!(page.status, 200);
     assert!(page.body.contains("Your Library is empty"));
     assert!(page.body.contains("No playable Tracks"));
@@ -311,7 +313,7 @@ fn default_host_user_and_data_persist_across_restart() {
         second_status.body, first_status,
         "the same default Host User should be reused after restart"
     );
-    assert_eq!(second_app.get("/").status, 200);
+    assert_eq!(second_app.get("/library").status, 200);
 }
 
 #[test]
@@ -327,7 +329,7 @@ fn starts_against_a_read_only_music_folder() {
     {
         let app = TestApp::start(&fixture.data_dir, &fixture.music_dir);
         app.wait_until_scan_completed();
-        let page = app.get("/");
+        let page = app.get("/library");
         assert_eq!(page.status, 200);
     }
 
@@ -379,7 +381,7 @@ fn track_audio_url(body: &str) -> String {
 }
 
 fn track_audio_url_for(app: &TestApp, artist: &str, album: &str, title: &str) -> String {
-    let index = app.get("/");
+    let index = app.get("/library");
     let artist_href = link_to(&index.body, artist);
     let artist_page = app.get(&artist_href);
     let album_href = link_to(&artist_page.body, album);
@@ -419,6 +421,7 @@ fn assert_play_triggers_expose_identity(body: &str) {
             "data-track-artists=",
             "data-track-album=",
             "data-track-duration-ms=",
+            "data-album-placeholder=",
         ] {
             assert!(
                 tag.contains(attribute),
@@ -602,7 +605,7 @@ fn scans_supported_formats_and_browses_library_via_htmx() {
     let app = TestApp::start(&fixture.data_dir, &fixture.music_dir);
     app.wait_until_scan_completed();
 
-    let index = app.get("/");
+    let index = app.get("/library");
     assert_eq!(index.status, 200);
     assert!(index.body.contains("Library scan completed"));
     assert!(index.body.contains("10 Media Files discovered"));
@@ -738,7 +741,7 @@ fn groups_albums_by_album_artist_orders_tracks_and_is_idempotent() {
         let app = TestApp::start(&fixture.data_dir, &fixture.music_dir);
         app.wait_until_scan_completed();
 
-        let index = app.get("/");
+        let index = app.get("/library");
         assert_eq!(index.status, 200);
         assert!(index.body.contains("5 added"));
         assert!(index.body.contains("Unknown Artist"));
@@ -826,7 +829,7 @@ fn groups_albums_by_album_artist_orders_tracks_and_is_idempotent() {
 
     let second_app = TestApp::start(&fixture.data_dir, &fixture.music_dir);
     second_app.wait_until_scan_completed();
-    let second_index = second_app.get("/");
+    let second_index = second_app.get("/library");
     assert_eq!(second_index.status, 200);
     assert!(second_index.body.contains("0 added"));
     assert!(second_index.body.contains("0 updated"));
@@ -877,7 +880,7 @@ fn serves_http_and_live_scan_progress_while_scanning() {
     );
     assert_eq!(app.get("/healthz").status, 200);
 
-    let first_page = app.get("/");
+    let first_page = app.get("/library");
     assert_eq!(first_page.status, 200);
     assert!(first_page.body.contains("data-scan-state=\"scanning\""));
     assert!(first_page.body.contains("Library scan in progress"));
@@ -916,7 +919,7 @@ fn serves_http_and_live_scan_progress_while_scanning() {
     assert!(partial_fragment.body.contains("a_corrupt.mp3"));
     assert!(partial_fragment.body.contains("1 skipped"));
 
-    let partial_page = app.get("/");
+    let partial_page = app.get("/library");
     assert_eq!(partial_page.status, 200);
     assert!(partial_page.body.contains("data-scan-state=\"scanning\""));
     assert!(partial_page.body.contains(">Artist 01</a>"));
@@ -933,7 +936,8 @@ fn serves_http_and_live_scan_progress_while_scanning() {
             let port = app.port;
             scope.spawn(move || {
                 for _ in 0..3 {
-                    let response = http_get(port, "/").expect("concurrent request should succeed");
+                    let response =
+                        http_get(port, "/library").expect("concurrent request should succeed");
                     assert_eq!(response.status, 200);
                 }
             });
@@ -985,7 +989,7 @@ fn serves_http_and_live_scan_progress_while_scanning() {
         assert!(completed_fragment.body.contains(&artist));
     }
 
-    let completed_page = app.get("/");
+    let completed_page = app.get("/library");
     assert_eq!(completed_page.status, 200);
     assert!(completed_page.body.contains("Library scan completed"));
     assert!(!completed_page.body.contains("hx-trigger=\"every"));
@@ -1019,7 +1023,7 @@ fn rescan_keeps_existing_library_browsable_and_reconciles_changes() {
 
     let first_app = TestApp::start(&fixture.data_dir, &fixture.music_dir);
     first_app.wait_until_scan_completed();
-    let first_index = first_app.get("/");
+    let first_index = first_app.get("/library");
     assert!(first_index.body.contains(">Keep Artist</a>"));
     assert!(first_index.body.contains(">Old Artist</a>"));
     drop(first_app);
@@ -1055,7 +1059,7 @@ fn rescan_keeps_existing_library_browsable_and_reconciles_changes() {
     ];
     let second_app = TestApp::start_with_env(&fixture.data_dir, &fixture.music_dir, &envs);
 
-    let rescan_page = second_app.get("/");
+    let rescan_page = second_app.get("/library");
     assert_eq!(rescan_page.status, 200);
     assert!(rescan_page.body.contains("data-scan-state=\"scanning\""));
     assert!(rescan_page.body.contains(">Keep Artist</a>"));
@@ -1066,7 +1070,7 @@ fn rescan_keeps_existing_library_browsable_and_reconciles_changes() {
     assert!(old_artist_page.body.contains("Old Album"));
 
     second_app.wait_until_scan_completed();
-    let final_index = second_app.get("/");
+    let final_index = second_app.get("/library");
     assert_eq!(final_index.status, 200);
     assert!(final_index.body.contains("Library scan completed"));
     assert!(final_index.body.contains("2 Media Files discovered"));
@@ -1094,7 +1098,7 @@ fn scan_errors_are_replaced_on_rescan() {
 
     let first_app = TestApp::start(&fixture.data_dir, &fixture.music_dir);
     first_app.wait_until_scan_completed();
-    let first_index = first_app.get("/");
+    let first_index = first_app.get("/library");
     assert_eq!(first_index.status, 200);
     assert!(first_index.body.contains("2 Media Files discovered"));
     assert!(first_index.body.contains("1 added"));
@@ -1105,7 +1109,7 @@ fn scan_errors_are_replaced_on_rescan() {
     copy_fixture(&fixture.music_dir, "track.mp3", "corrupt.mp3");
     let second_app = TestApp::start(&fixture.data_dir, &fixture.music_dir);
     second_app.wait_until_scan_completed();
-    let second_index = second_app.get("/");
+    let second_index = second_app.get("/library");
     assert_eq!(second_index.status, 200);
     assert!(second_index.body.contains("2 Media Files discovered"));
     assert!(second_index.body.contains("1 added"));
@@ -1124,7 +1128,7 @@ fn missing_music_folder_completes_with_empty_library_status() {
     assert_eq!(app.get("/healthz").status, 200);
     app.wait_until_scan_completed();
 
-    let page = app.get("/");
+    let page = app.get("/library");
     assert_eq!(page.status, 200);
     assert!(page.body.contains("Library scan completed"));
     assert!(page.body.contains("Your Library is empty"));
@@ -1140,7 +1144,7 @@ fn streams_track_audio_and_exposes_play_controls() {
     let app = TestApp::start(&fixture.data_dir, &fixture.music_dir);
     app.wait_until_scan_completed();
 
-    let index = app.get("/");
+    let index = app.get("/library");
     let artist_href = link_to(&index.body, "Artist flac");
     let artist_page = app.get(&artist_href);
     let album_href = link_to(&artist_page.body, "Album flac");
@@ -1208,7 +1212,7 @@ fn rejects_track_symlink_outside_music_folder() {
     let app = TestApp::start(&fixture.data_dir, &fixture.music_dir);
     app.wait_until_scan_completed();
 
-    let index = app.get("/");
+    let index = app.get("/library");
     let artist_href = link_to(&index.body, "Artist flac");
     let artist_page = app.get(&artist_href);
     let album_href = link_to(&artist_page.body, "Album flac");
@@ -1236,7 +1240,7 @@ fn records_play_events_and_marks_full_listen_at_threshold() {
     let app = TestApp::start(&fixture.data_dir, &fixture.music_dir);
     app.wait_until_scan_completed();
 
-    let index = app.get("/");
+    let index = app.get("/library");
     let artist_href = link_to(&index.body, "Artist flac");
     let artist_page = app.get(&artist_href);
     let album_href = link_to(&artist_page.body, "Album flac");
@@ -1338,7 +1342,7 @@ fn manual_rescan_reconciles_library_and_retains_play_events() {
 
     let app = TestApp::start(&fixture.data_dir, &fixture.music_dir);
     app.wait_until_scan_completed();
-    let initial_index = app.get("/");
+    let initial_index = app.get("/library");
     assert!(initial_index.body.contains("Rescan Library"));
     assert!(initial_index.body.contains("action=\"/rescan\""));
 
@@ -1381,10 +1385,10 @@ fn manual_rescan_reconciles_library_and_retains_play_events() {
 
     let response = http_request(app.port, "POST", "/rescan", &[], None).unwrap();
     assert_eq!(response.status, 303);
-    assert_eq!(response.header("location"), Some("/"));
+    assert_eq!(response.header("location"), Some("/library"));
     app.wait_until_scan_completed();
 
-    let final_index = app.get("/");
+    let final_index = app.get("/library");
     assert!(final_index.body.contains("4 Media Files discovered"));
     assert!(final_index.body.contains("2 added"));
     assert!(final_index.body.contains("1 updated"));
@@ -1531,7 +1535,7 @@ fn normalized_metadata_deduplicates_media_files() {
     let app = TestApp::start(&fixture.data_dir, &fixture.music_dir);
     app.wait_until_scan_completed();
 
-    let index = app.get("/");
+    let index = app.get("/library");
     let artist_href = link_to(&index.body, "Artist Name");
     let artist_page = app.get(&artist_href);
     let album_href = link_to(&artist_page.body, "Same Album");
@@ -1572,7 +1576,7 @@ fn missing_identity_metadata_remains_separate_with_visible_diagnostics() {
     let app = TestApp::start(&fixture.data_dir, &fixture.music_dir);
     app.wait_until_scan_completed();
 
-    let index = app.get("/");
+    let index = app.get("/library");
     let artist_href = link_to(&index.body, "Same Artist");
     let artist_page = app.get(&artist_href);
     let album_href = link_to(&artist_page.body, "Unknown Album");
@@ -1678,7 +1682,7 @@ async fn preferred_media_file_falls_back_and_zero_file_track_is_hidden() {
 
     assert_eq!(app.get(&format!("/tracks/{track_id}")).status, 404);
     assert_eq!(app.get(&audio_url).status, 404);
-    let index = app.get("/");
+    let index = app.get("/library");
     assert!(index.body.contains("Your Library is empty"));
     assert!(!index.body.contains(">Same Artist</a>"));
     assert_eq!(music_snapshot(&fixture.music_dir), snapshot_before);
@@ -1754,7 +1758,7 @@ async fn upgrades_0004_with_legacy_history_isolated_from_reused_track_ids() {
     // The upgraded Library starts empty and is rebuilt only by the normal scan.
     let app = TestApp::start(&fixture.data_dir, &fixture.music_dir);
     app.wait_until_scan_completed();
-    let empty_index = app.get("/");
+    let empty_index = app.get("/library");
     assert!(empty_index.body.contains("Your Library is empty"));
     assert!(empty_index.body.contains("0 Tracks indexed"));
     assert!(empty_index.body.contains("0 Media Files indexed"));
@@ -2817,6 +2821,230 @@ async fn mix_selector_ignores_enrichment_from_non_preferred_source() {
 }
 
 #[test]
+fn dashboard_and_navigation_routes_render_discovery_shell() {
+    let fixture = TestFixture::new();
+    let app = TestApp::start(&fixture.data_dir, &fixture.music_dir);
+    app.wait_until_scan_completed();
+
+    let dashboard = app.get("/");
+    assert_eq!(dashboard.status, 200);
+    for expected in [
+        "class=\"dashboard\"",
+        "Recent Plays",
+        "Daily Mixes",
+        "Random Artists",
+        "id=\"sidebar\"",
+        "id=\"nav-toggle\"",
+        "href=\"/library\"",
+        "href=\"/artists\"",
+        "href=\"/albums\"",
+        "id=\"player-thumbnail\"",
+    ] {
+        assert!(
+            dashboard.body.contains(expected),
+            "dashboard should contain {expected:?}"
+        );
+    }
+    assert_eq!(
+        count_occurrences(&dashboard.body, "class=\"mix-preview-card\""),
+        4,
+        "dashboard should preview all four Mix kinds"
+    );
+    for kind in ["popular_30", "popular_90", "deep_cuts", "discovery"] {
+        assert!(
+            dashboard
+                .body
+                .contains(&format!("data-mix-kind=\"{kind}\""))
+        );
+    }
+    assert!(!dashboard.body.contains("Your Library is empty"));
+    assert!(dashboard.body.contains("No Recent Plays yet."));
+    assert!(dashboard.body.contains("No Artists in your Library yet."));
+    assert_eq!(
+        count_occurrences(&dashboard.body, "class=\"artist-card\""),
+        0
+    );
+
+    for path in ["/", "/artists", "/albums"] {
+        let fragment = http_get_hx(app.port, path).unwrap();
+        assert_eq!(fragment.status, 200, "HTMX route {path}");
+        assert!(fragment.body.contains("<main id=\"content\">"));
+        assert!(!fragment.body.contains("<!doctype html>"));
+        assert!(!fragment.body.contains("id=\"sidebar\""));
+    }
+
+    let library = app.get("/library");
+    assert_eq!(library.status, 200);
+    assert!(library.body.contains("Your Library is empty"));
+    assert_eq!(app.get("/artists").status, 200);
+    assert_eq!(app.get("/albums").status, 200);
+}
+
+#[test]
+fn artist_grid_and_headers_render_deterministic_placeholders_and_player_metadata() {
+    let fixture = TestFixture::new();
+    for index in 0..9 {
+        let artist = format!("Artist {index}");
+        let album = format!("Album {index}");
+        write_tagged_flac(
+            &fixture.music_dir.join(format!("track{index}.flac")),
+            &format!("Track {index}"),
+            &[&artist],
+            Some(&album),
+            None,
+            Some(1),
+            Some(1),
+            Some(2024),
+            Some("Test"),
+        );
+    }
+
+    let app = TestApp::start(&fixture.data_dir, &fixture.music_dir);
+    app.wait_until_scan_completed();
+
+    let first_dashboard = app.get("/");
+    let second_dashboard = app.get("/");
+    assert_eq!(first_dashboard.status, 200);
+    assert_eq!(
+        first_dashboard.body, second_dashboard.body,
+        "daily artist selection should be stable across requests"
+    );
+    let random_count = count_occurrences(&first_dashboard.body, "class=\"artist-card\"");
+    assert!((6..=8).contains(&random_count));
+
+    let artists = app.get("/artists");
+    assert_eq!(artists.status, 200);
+    assert!(artists.body.contains("id=\"artist-search\""));
+    assert!(artists.body.contains("for=\"artist-search\""));
+    assert_eq!(count_occurrences(&artists.body, "class=\"artist-card\""), 9);
+    assert!(artists.body.contains("<svg"));
+    assert!(
+        artists
+            .body
+            .contains("aria-hidden=\"true\" focusable=\"false\"")
+    );
+    assert!(artists.body.contains(">A0</text>"));
+
+    let artists_fragment = http_get_hx(app.port, "/artists").unwrap();
+    assert_eq!(artists_fragment.status, 200);
+    assert!(artists_fragment.body.contains("<main id=\"content\">"));
+    assert!(!artists_fragment.body.contains("<!doctype html>"));
+    assert!(!artists_fragment.body.contains("id=\"sidebar\""));
+    assert_eq!(
+        count_occurrences(&artists_fragment.body, "class=\"artist-card\""),
+        9
+    );
+
+    // Issue #12 requires an Albums destination but explicitly defers album
+    // grid thumbnails and does not request album-grid search.
+    let albums = app.get("/albums");
+    assert_eq!(albums.status, 200);
+    assert_eq!(count_occurrences(&albums.body, "class=\"list-meta\""), 9);
+    assert!(!albums.body.contains("album-card"));
+    assert!(!albums.body.contains("id=\"album-search\""));
+    assert!(!albums.body.contains("<svg"));
+
+    let library = app.get("/library");
+    let artist_href = link_to(&library.body, "Artist 0");
+    let artist_page = app.get(&artist_href);
+    assert!(artist_page.body.contains("artist-header-image"));
+    assert!(artist_page.body.contains("<svg"));
+
+    let album_href = link_to(&artist_page.body, "Album 0");
+    let album_page = app.get(&album_href);
+    assert!(album_page.body.contains("album-header-image"));
+    assert!(album_page.body.contains("data-album-placeholder=\"&lt;svg"));
+
+    let track_href = link_to(&album_page.body, "Track 0");
+    let track_page = app.get(&track_href);
+    assert!(track_page.body.contains("data-album-placeholder=\"&lt;svg"));
+
+    let mixes = app.get("/mixes");
+    assert!(mixes.body.contains("data-album-placeholder=\"&lt;svg"));
+
+    let javascript = app.get("/static/app.js");
+    assert!(javascript.body.contains("data-album-placeholder"));
+    assert!(
+        !javascript.body.contains("function placeholderHash"),
+        "the browser should consume server SVG rather than duplicate Unicode logic"
+    );
+}
+
+#[test]
+fn dashboard_recent_preview_is_limited_to_five_plays() {
+    let fixture = TestFixture::new();
+    write_tagged_flac(
+        &fixture.music_dir.join("track.flac"),
+        "Track",
+        &["Artist"],
+        Some("Album"),
+        None,
+        Some(1),
+        Some(1),
+        Some(2024),
+        Some("Test"),
+    );
+    let app = TestApp::start(&fixture.data_dir, &fixture.music_dir);
+    app.wait_until_scan_completed();
+
+    let audio_url = track_audio_url_for(&app, "Artist", "Album", "Track");
+    let track_id = track_id_from_audio_url(&audio_url);
+    for _ in 0..7 {
+        let body = format!(
+            "{{\"track_id\":{track_id},\"event_type\":\"started\",\"position_ms\":0,\"duration_ms\":1000}}"
+        );
+        let response = http_post_json(app.port, "/api/play-events", &body).unwrap();
+        assert_eq!(response.status, 201, "{}", response.body);
+    }
+
+    let dashboard = app.get("/");
+    assert_eq!(dashboard.status, 200);
+    assert_eq!(count_occurrences(&dashboard.body, "data-play-id="), 5);
+    assert!(dashboard.body.contains("href=\"/recent\""));
+
+    let recent = app.get("/recent");
+    assert_eq!(count_occurrences(&recent.body, "data-play-id="), 7);
+
+    let fragment = http_get_hx(app.port, "/").unwrap();
+    assert_eq!(fragment.status, 200);
+    assert_eq!(count_occurrences(&fragment.body, "data-play-id="), 5);
+    assert!(!fragment.body.contains("id=\"sidebar\""));
+}
+
+#[test]
+fn placeholders_escape_metadata_and_preserve_unicode_initials() {
+    let fixture = TestFixture::new();
+    write_tagged_flac(
+        &fixture.music_dir.join("track.flac"),
+        "Track",
+        &["BJÖRK"],
+        Some("<&"),
+        None,
+        Some(1),
+        Some(1),
+        Some(2024),
+        Some("Test"),
+    );
+    let app = TestApp::start(&fixture.data_dir, &fixture.music_dir);
+    app.wait_until_scan_completed();
+
+    let artists = app.get("/artists");
+    assert_eq!(artists.status, 200);
+    assert!(artists.body.contains(">BJ</text>"));
+    assert!(artists.body.contains("data-artist-name=\"BJÖRK\""));
+
+    let library = app.get("/library");
+    let artist_href = link_to(&library.body, "BJÖRK");
+    let artist_page = app.get(&artist_href);
+    let album_href = link_to(&artist_page.body, "&lt;&amp;");
+    let album = app.get(&album_href);
+    assert_eq!(album.status, 200);
+    assert!(album.body.contains(">&lt;&amp;</text>"));
+    assert!(album.body.contains("&amp;lt;&amp;amp;&lt;/text&gt;"));
+    assert!(!album.body.contains("<&"));
+}
+
+#[test]
 fn player_status_markup_and_album_track_triggers_expose_identity() {
     let fixture = TestFixture::new();
     write_tagged_flac(
@@ -2833,29 +3061,33 @@ fn player_status_markup_and_album_track_triggers_expose_identity() {
     let app = TestApp::start(&fixture.data_dir, &fixture.music_dir);
     app.wait_until_scan_completed();
 
-    let index = app.get("/");
-    assert_eq!(index.status, 200);
-    assert!(index.body.contains("data-playback-state=\"idle\""));
-    assert!(index.body.contains("id=\"player-status\""));
-    assert!(index.body.contains("role=\"status\""));
-    assert!(index.body.contains("aria-live=\"polite\""));
-    assert!(index.body.contains("aria-atomic=\"true\""));
-    assert!(index.body.contains("aria-label=\"Current Track\""));
-    assert!(index.body.contains("id=\"player-artists\""));
-    assert!(index.body.contains("id=\"player-album\""));
-    assert!(index.body.contains("role=\"timer\" aria-live=\"off\""));
+    let dashboard = app.get("/");
+    assert_eq!(dashboard.status, 200);
+    assert!(dashboard.body.contains("data-playback-state=\"idle\""));
+    assert!(dashboard.body.contains("id=\"player-status\""));
+    assert!(dashboard.body.contains("role=\"status\""));
+    assert!(dashboard.body.contains("aria-live=\"polite\""));
+    assert!(dashboard.body.contains("aria-atomic=\"true\""));
+    assert!(dashboard.body.contains("aria-label=\"Current Track\""));
+    assert!(dashboard.body.contains("id=\"player-artists\""));
+    assert!(dashboard.body.contains("id=\"player-album\""));
+    assert!(dashboard.body.contains("role=\"timer\" aria-live=\"off\""));
     assert!(
-        index
+        dashboard
             .body
             .contains("<label for=\"player-seek\">Seek</label>")
     );
-    assert!(index.body.contains("aria-valuetext=\"No Track selected\""));
-    assert!(index.body.contains("Idle — no Track selected"));
-    let main_end = index
+    assert!(
+        dashboard
+            .body
+            .contains("aria-valuetext=\"No Track selected\"")
+    );
+    assert!(dashboard.body.contains("Idle — no Track selected"));
+    let main_end = dashboard
         .body
         .find("</main>")
         .expect("main content should close");
-    let player_start = index
+    let player_start = dashboard
         .body
         .find("<footer id=\"player\"")
         .expect("full page should include the player");
@@ -2864,7 +3096,8 @@ fn player_status_markup_and_album_track_triggers_expose_identity() {
         "the persistent player must stay outside the HTMX content region"
     );
 
-    let artist_href = link_to(&index.body, "Artist One");
+    let library = app.get("/library");
+    let artist_href = link_to(&library.body, "Artist One");
     let artist_page = app.get(&artist_href);
     let album_href = link_to(&artist_page.body, "Album flac");
     let album_page = app.get(&album_href);

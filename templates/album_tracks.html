@@ -1,14 +1,20 @@
 {% extends "base.html" %}
 {% block content %}
       <nav class="breadcrumbs" aria-label="Breadcrumb">
-        <a href="/" hx-get="/" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">Artists</a>
+        <a href="/artists" hx-get="/artists" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">Artists</a>
         <span aria-hidden="true">/</span>
         <a href="/artists/{{ album.album_artist_id }}" hx-get="/artists/{{ album.album_artist_id }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">{{ album.album_artist_name }}</a>
         <span aria-hidden="true">/</span>
         <span>{{ album.title }}</span>
       </nav>
       <section class="album">
-        <h2>{{ album.title }}</h2>
+        <header class="entity-header album-header">
+          <div class="entity-image album-header-image">{{ album_placeholder_svg|safe }}</div>
+          <div>
+            <h2>{{ album.title }}</h2>
+            <p class="entity-kicker">Album</p>
+          </div>
+        </header>
         <p class="album-artist">
           Album Artist:
           <a href="/artists/{{ album.album_artist_id }}" hx-get="/artists/{{ album.album_artist_id }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">{{ album.album_artist_name }}</a>
@@ -16,7 +22,7 @@
         <ol class="track-list">
           {% for track in tracks %}
           <li>
-            <button type="button" class="track-play" data-play-track data-track-id="{{ track.id }}" data-track-url="/tracks/{{ track.id }}/audio" data-track-title="{{ track.title }}" data-track-artists="{{ track.artist_names }}" data-track-album="{{ album.title }}" data-track-duration-ms="{{ track.duration_ms }}">Play</button>
+            <button type="button" class="track-play" data-play-track data-track-id="{{ track.id }}" data-track-url="/tracks/{{ track.id }}/audio" data-track-title="{{ track.title }}" data-track-artists="{{ track.artist_names }}" data-track-album="{{ album.title }}" data-track-duration-ms="{{ track.duration_ms }}" data-album-placeholder="{{ album_placeholder_svg }}">Play</button>
             <a href="/tracks/{{ track.id }}" hx-get="/tracks/{{ track.id }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">{{ track.title }}</a>
             <span class="track-meta">
               {% match track.disc_number %}{% when Some with (disc) %}Disc {{ disc }}{% when None %}Disc —{% endmatch %}

@@ -58,12 +58,12 @@ wait_for_ready() {
 wait_for_scan_completed() {
   local port="$1"
   for _ in $(seq 1 60); do
-    if curl -fsS "http://127.0.0.1:$port/" | grep -q 'data-scan-state="completed"'; then
+    if curl -fsS "http://127.0.0.1:$port/library/fragment" | grep -q 'data-scan-state="completed"'; then
       return 0
     fi
     sleep 0.25
   done
-  curl -fsS "http://127.0.0.1:$port/" >&2 || true
+  curl -fsS "http://127.0.0.1:$port/library/fragment" >&2 || true
   echo "Library scan did not complete" >&2
   return 1
 }
@@ -79,7 +79,19 @@ start_container "$CONTAINER_1"
 PORT_1="$(wait_for_ready "$CONTAINER_1")"
 wait_for_scan_completed "$PORT_1"
 
-PAGE="$(curl -fsS "http://127.0.0.1:$PORT_1/")"
+DASHBOARD="$(curl -fsS "http://127.0.0.1:$PORT_1/")"
+grep -q 'class="dashboard"' <<< "$DASHBOARD"
+grep -q "Recent Plays" <<< "$DASHBOARD"
+grep -q "Daily Mixes" <<< "$DASHBOARD"
+grep -q "Random Artists" <<< "$DASHBOARD"
+grep -q 'class="sidebar-nav"' <<< "$DASHBOARD"
+grep -q 'id="player-thumbnail"' <<< "$DASHBOARD"
+if grep -q "Your Library is empty" <<< "$DASHBOARD"; then
+  echo "dashboard should be distinct from the Library page" >&2
+  exit 1
+fi
+
+PAGE="$(curl -fsS "http://127.0.0.1:$PORT_1/library")"
 grep -q "Library scan completed" <<< "$PAGE"
 grep -q "Your Library is empty" <<< "$PAGE"
 grep -q "No playable Tracks" <<< "$PAGE"
@@ -117,6 +129,6 @@ if [[ "$STATUS_1" != "$STATUS_2" ]]; then
   echo "after:  $STATUS_2" >&2
   exit 1
 fi
-curl -fsS "http://127.0.0.1:$PORT_2/" | grep -q "Your Library is empty"
+curl -fsS "http://127.0.0.1:$PORT_2/library" | grep -q "Your Library is empty"
 
 echo "container smoke test passed"
