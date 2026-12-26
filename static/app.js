@@ -252,6 +252,7 @@
   }
 
   function showError(message) {
+    seeking = false;
     if (errorLabel) {
       errorLabel.textContent = message;
       errorLabel.hidden = false;

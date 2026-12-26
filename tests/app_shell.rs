@@ -2790,8 +2790,16 @@ fn player_status_markup_and_album_track_triggers_expose_identity() {
     );
     assert!(index.body.contains("aria-valuetext=\"No Track selected\""));
     assert!(index.body.contains("Idle — no Track selected"));
+    let main_end = index
+        .body
+        .find("</main>")
+        .expect("main content should close");
+    let player_start = index
+        .body
+        .find("<footer id=\"player\"")
+        .expect("full page should include the player");
     assert!(
-        index.body.find("</main>") < index.body.find("<footer id=\"player\""),
+        main_end < player_start,
         "the persistent player must stay outside the HTMX content region"
     );
 

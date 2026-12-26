@@ -70,6 +70,20 @@ cargo test
 Integration tests in `tests/app_shell.rs` boot the real binary against temporary
 music and data directories and exercise it through HTTP.
 
+### Player browser smoke test
+
+With Firefox, geckodriver, ffmpeg, and Node.js 22+ installed, the optional
+browser check exercises the real player and binary against temporary
+fixture-derived Ogg audio. It uses no npm packages:
+
+```sh
+cargo build --locked
+node scripts/player-status-browser-test.mjs
+```
+
+Set `BIN`, `FIREFOX` (an absolute executable path), `GECKODRIVER`, or `FFMPEG`
+to override the default tool locations.
+
 ### Container smoke test
 
 Builds the image and verifies the empty-library page, the read-only music mount,
