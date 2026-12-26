@@ -2911,7 +2911,7 @@ async fn mix_candidate_save_is_separate_and_mix_plays_are_session_scoped() {
     assert!(!recent.body.contains("empty-mix-session"));
     let outside_section = recent_session_section(&recent.body, "outside-session");
     assert!(outside_section.contains(">Alpha Song</a>"));
-    assert!(outside_section.contains(" - Alpha Artist +0</span>"));
+    assert!(outside_section.contains(" - Alpha Artist + 0</span>"));
     assert_eq!(
         recent_full_listen_titles(outside_section),
         vec!["Alpha Song"]
@@ -3715,7 +3715,7 @@ async fn dashboard_recent_preview_is_limited_to_five_sessions() {
     assert!(dashboard.body.contains("href=\"/recent\""));
     let grouped = recent_session_section(&dashboard.body, "dashboard-session-0");
     assert!(grouped.contains(">Track</a>"));
-    assert!(grouped.contains(" - Artist +1</span>"));
+    assert!(grouped.contains(" - Artist + 1</span>"));
     assert_eq!(
         recent_full_listen_titles(grouped),
         vec!["Track", "Other Track"]
