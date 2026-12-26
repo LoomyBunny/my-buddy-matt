@@ -1420,11 +1420,15 @@ fn player_volume_controls_are_available_before_selection_and_outside_htmx_swaps(
     assert!(page.body.contains(
         "id=\"player-volume\" type=\"range\" min=\"0\" max=\"100\" value=\"100\" step=\"1\""
     ));
-    assert!(page.body.contains("id=\"player-volume-value\""));
-    assert!(page.body.contains(">100%</output>"));
     assert!(
         page.body
-            .contains("id=\"player-mute\" type=\"button\" aria-pressed=\"false\"")
+            .contains("id=\"player-volume-value\" for=\"player-volume\"")
+    );
+    assert!(page.body.contains(">100%</output>"));
+    assert!(
+        page.body.contains(
+            "id=\"player-mute\" type=\"button\" aria-pressed=\"false\" aria-label=\"Mute\""
+        )
     );
     assert!(page.body.contains(">Mute</button>"));
 
@@ -1449,7 +1453,20 @@ fn player_volume_controls_are_available_before_selection_and_outside_htmx_swaps(
     assert_eq!(fragment.status, 200);
     assert!(!fragment.body.contains("id=\"player-volume\""));
     assert!(!fragment.body.contains("<footer id=\"player\""));
+
+    for path in ["/mixes", "/recent"] {
+        let full_page = app.get(path);
+        assert_eq!(full_page.status, 200);
+        assert!(full_page.body.contains("<footer id=\"player\""));
+        assert!(full_page.body.contains("id=\"player-volume\""));
+
+        let htmx_fragment = http_get_hx(app.port, path).unwrap();
+        assert_eq!(htmx_fragment.status, 200);
+        assert!(!htmx_fragment.body.contains("<footer id=\"player\""));
+        assert!(!htmx_fragment.body.contains("id=\"player-volume\""));
+    }
     assert_eq!(app.get("/static/app.js").status, 200);
+    assert_eq!(app.get("/static/styles.css").status, 200);
 }
 
 #[test]

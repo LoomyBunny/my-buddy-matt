@@ -272,24 +272,6 @@ def assert_volume(browser, volume, muted):
     assert state["valueText"] == expected_value_text, state
 
 
-def navigate_to_album(browser, base_url):
-    browser.navigate(base_url)
-    browser.click("a[href^='/artists/']")
-    wait_until(
-        lambda: browser.execute(
-            "return Boolean(document.querySelector('a[href^=\"/albums/\"]'))"
-        ),
-        "Artist Albums",
-    )
-    browser.click("a[href^='/albums/']")
-    wait_until(
-        lambda: browser.execute(
-            "return Boolean(document.querySelector('[data-play-track]'))"
-        ),
-        "Album Tracks",
-    )
-
-
 def exercise_volume_browser(browser, base_url, counter):
     browser.navigate(base_url)
     state = browser.volume_state()
@@ -297,7 +279,7 @@ def exercise_volume_browser(browser, base_url, counter):
     assert state["sliderDisabled"] is False
     assert state["src"] == ""
 
-    for width in [1280, 701, 375]:
+    for width in [1280, 1024, 901, 900, 768, 701, 700, 375, 320]:
         browser.set_window_size(width)
         layout = browser.execute(
             "const player = document.getElementById('player').getBoundingClientRect();"
@@ -352,9 +334,15 @@ def exercise_volume_browser(browser, base_url, counter):
     browser.click("#player-mute")
     browser.set_volume(65)
     assert_volume(browser, 65, False)
+    browser.click("#player-mute")
+    assert_volume(browser, 65, True)
     browser.set_volume(0)
     assert_volume(browser, 0, True)
     browser.refresh()
+    assert_volume(browser, 0, True)
+    browser.click("#player-mute")
+    assert_volume(browser, 65, False)
+    browser.set_volume(0)
     assert_volume(browser, 0, True)
     browser.click("#player-mute")
     assert_volume(browser, 65, False)
@@ -375,13 +363,13 @@ def exercise_volume_browser(browser, base_url, counter):
         "audio.volume = 0.004; audio.muted = false;"
     )
     wait_until(
-        lambda: browser.volume_state()["valueText"] == "0 percent",
+        lambda: browser.volume_state()["valueText"] == "0.4 percent",
         "fractional native volume",
     )
     state = browser.volume_state()
     assert abs(state["volume"] - 0.004) < 0.0001, state
     assert not state["muted"] and state["slider"] == "0", state
-    assert state["output"] == "0%" and state["pressed"] == "false", state
+    assert state["output"] == "0.4%" and state["pressed"] == "false", state
     wait_until(
         lambda: 0 < browser.execute(
             "return JSON.parse(localStorage.getItem('my-buddy-matt:volume')).volume"
@@ -391,14 +379,25 @@ def exercise_volume_browser(browser, base_url, counter):
     browser.click("#player-mute")
     state = browser.volume_state()
     assert abs(state["volume"] - 0.004) < 0.0001 and state["muted"], state
-    assert state["output"] == "0% (muted)" and state["pressed"] == "true", state
+    assert state["output"] == "0.4% (muted)" and state["pressed"] == "true", state
     browser.click("#player-mute")
     state = browser.volume_state()
     assert abs(state["volume"] - 0.004) < 0.0001 and not state["muted"], state
     browser.refresh()
     state = browser.volume_state()
     assert abs(state["volume"] - 0.004) < 0.0001 and not state["muted"], state
-    assert state["slider"] == "0" and state["valueText"] == "0 percent", state
+    assert state["slider"] == "0" and state["valueText"] == "0.4 percent", state
+
+    browser.execute(
+        "const audio = document.getElementById('player-audio');"
+        "audio.volume = 0.00001; audio.muted = false;"
+    )
+    wait_until(
+        lambda: browser.volume_state()["valueText"] == "<0.01 percent",
+        "very low native volume",
+    )
+    state = browser.volume_state()
+    assert state["output"] == "<0.01%" and not state["muted"], state
 
     browser.set_volume(42)
     browser.click("#player-mute")
@@ -406,7 +405,48 @@ def exercise_volume_browser(browser, base_url, counter):
     browser.click("a[href^='/artists/']")
     wait_until(
         lambda: "/artists/" in browser.execute("return location.pathname"),
-        "HTMX navigation",
+        "HTMX Artist navigation",
+    )
+    wait_until(
+        lambda: browser.execute(
+            "return Boolean(document.querySelector('a[href^=\"/albums/\"]'))"
+        ),
+        "Artist Albums",
+    )
+    assert browser.execute(
+        "return window.__originalPlayer === document.getElementById('player')"
+    )
+    assert_volume(browser, 42, True)
+
+    browser.click("a[href^='/albums/']")
+    wait_until(
+        lambda: browser.execute(
+            "return Boolean(document.querySelector('[data-play-track]'))"
+        ),
+        "HTMX Album navigation",
+    )
+    assert browser.execute(
+        "return window.__originalPlayer === document.getElementById('player')"
+    )
+    assert_volume(browser, 42, True)
+
+    browser.click(".main-nav a[href='/mixes']")
+    wait_until(
+        lambda: browser.execute(
+            "return location.pathname === '/mixes'"
+            " && Boolean(document.querySelector('[data-play-track]'))"
+        ),
+        "HTMX Mix navigation",
+    )
+    assert browser.execute(
+        "return window.__originalPlayer === document.getElementById('player')"
+    )
+    assert_volume(browser, 42, True)
+
+    browser.click(".main-nav a[href='/recent']")
+    wait_until(
+        lambda: browser.execute("return location.pathname === '/recent'"),
+        "HTMX Recent Plays navigation",
     )
     assert browser.execute(
         "return window.__originalPlayer === document.getElementById('player')"
@@ -415,9 +455,15 @@ def exercise_volume_browser(browser, base_url, counter):
     browser.refresh()
     assert_volume(browser, 42, True)
 
-    # Set a preference before selection, then verify it applies to real,
-    # advancing playback and remains immediate while that Track is playing.
-    navigate_to_album(browser, base_url)
+    # Set a preference before selection, then verify it applies to real Mix
+    # playback and remains immediate while that Track is playing.
+    browser.click(".main-nav a[href='/mixes']")
+    wait_until(
+        lambda: browser.execute(
+            "return Boolean(document.querySelector('[data-play-track]'))"
+        ),
+        "Mix candidates",
+    )
     browser.set_volume(37)
     browser.click("#player-mute")
     assert_volume(browser, 37, True)
@@ -430,6 +476,13 @@ def exercise_volume_browser(browser, base_url, counter):
         "active playback with the preselected preference",
     )
     assert_volume(browser, 37, True)
+
+    def saved_mix_event():
+        with OPENER.open(f"{base_url}api/play-events", timeout=2) as response:
+            events = json.load(response)
+        return any(event.get("mix_id") is not None for event in events)
+
+    wait_until(saved_mix_event, "Play Event associated with a saved Mix")
     first_time = browser.volume_state()["currentTime"]
     wait_until(
         lambda: browser.volume_state()["currentTime"] != first_time,
@@ -592,9 +645,9 @@ def main():
             exercise_blocked_storage(browser, base_url)
             assert music_snapshot(music_dir) == snapshot_before, "Media Files changed"
             print(
-                "browser smoke test passed: active playback, volume/mute, keyboard, native events, "
-                "responsive layout, HTMX/reload persistence, invalid/blocked storage, "
-                "no extra audio requests, read-only Media Files"
+                "browser smoke test passed: active Mix playback and Play Events, volume/mute, "
+                "keyboard, native events, responsive layout, HTMX/reload persistence, "
+                "invalid/blocked storage, no extra audio requests, read-only Media Files"
             )
         except Exception:
             print(f"application log: {temporary_path / 'app.log'}", file=__import__("sys").stderr)

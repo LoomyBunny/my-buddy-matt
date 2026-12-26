@@ -69,6 +69,11 @@
     return Math.min(100, Math.max(0, value));
   }
 
+  function formatVolume(value) {
+    var rounded = Math.round(value * 100) / 100;
+    return value > 0 && rounded === 0 ? "<0.01" : String(rounded);
+  }
+
   function readVolumePreference() {
     try {
       var stored = window.localStorage.getItem(volumeStorageKey);
@@ -117,22 +122,26 @@
   }
 
   function syncVolumeControls() {
-    var volume = clampVolume(audio.volume * 100);
+    var exactVolume = normalizeVolume(audio.volume * 100);
+    var sliderVolume = clampVolume(exactVolume);
+    var displayedVolume = formatVolume(exactVolume);
     var muted = audio.muted || audio.volume === 0;
     if (audio.volume > 0) {
-      lastNonZeroVolume = normalizeVolume(audio.volume * 100);
+      lastNonZeroVolume = exactVolume;
     }
     if (volumeSlider) {
-      volumeSlider.value = String(volume);
+      volumeSlider.value = String(sliderVolume);
       volumeSlider.setAttribute(
         "aria-valuetext",
-        volume + " percent" + (muted ? ", muted" : "")
+        displayedVolume + " percent" + (muted ? ", muted" : "")
       );
     }
     if (volumeValue) {
-      volumeValue.textContent = volume + "%" + (muted ? " (muted)" : "");
+      volumeValue.textContent =
+        displayedVolume + "%" + (muted ? " (muted)" : "");
     }
     if (muteToggle) {
+      // A toggle keeps a stable name; aria-pressed communicates its state.
       muteToggle.textContent = "Mute";
       muteToggle.setAttribute("aria-pressed", muted ? "true" : "false");
       muteToggle.setAttribute("aria-label", "Mute");
