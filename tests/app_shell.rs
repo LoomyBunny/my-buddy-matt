@@ -1351,3 +1351,44 @@ fn manual_rescan_htmx_returns_updated_library_fragment() {
     assert!(response.body.contains("Rescan Library"));
     app.wait_until_scan_completed();
 }
+
+#[test]
+fn player_status_markup_and_play_triggers_expose_track_identity() {
+    let fixture = TestFixture::new();
+    copy_fixture(&fixture.music_dir, "track.flac", "song.flac");
+    let app = TestApp::start(&fixture.data_dir, &fixture.music_dir);
+    app.wait_until_scan_completed();
+
+    let index = app.get("/");
+    assert!(index.body.contains("data-playback-state=\"idle\""));
+    assert!(index.body.contains("id=\"player-status\""));
+    assert!(index.body.contains("role=\"status\" aria-live=\"polite\""));
+    assert!(index.body.contains("id=\"player-artists\""));
+    assert!(index.body.contains("id=\"player-album\""));
+    assert!(index.body.contains("Idle"));
+
+    let artist_href = link_to(&index.body, "Artist flac");
+    let artist_page = app.get(&artist_href);
+    let album_href = link_to(&artist_page.body, "Album flac");
+    let album_page = app.get(&album_href);
+    assert!(
+        album_page
+            .body
+            .contains("data-track-artists=\"Artist flac\"")
+    );
+    assert!(album_page.body.contains("data-track-album=\"Album flac\""));
+
+    let track_href = link_to(&album_page.body, "Title flac");
+    let track_page = app.get(&track_href);
+    assert!(
+        track_page
+            .body
+            .contains("data-track-artists=\"Artist flac\"")
+    );
+    assert!(track_page.body.contains("data-track-album=\"Album flac\""));
+
+    let fragment = app.get("/library/fragment");
+    assert_eq!(fragment.status, 200);
+    assert!(!fragment.body.contains("id=\"player-status\""));
+    assert!(!fragment.body.contains("<footer id=\"player\""));
+}

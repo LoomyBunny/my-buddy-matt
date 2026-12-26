@@ -122,17 +122,43 @@ code {
   opacity: 0.5;
 }
 
-#player-track {
+#player-track,
+.player-artists,
+.player-album {
   overflow: hidden;
-  color: var(--text);
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+#player-track {
+  color: var(--text);
+}
+
+.player-artists,
+.player-album {
+  color: var(--muted);
+  font-size: 0.85rem;
 }
 
 .player-time {
   color: var(--muted);
   font-size: 0.8rem;
   font-variant-numeric: tabular-nums;
+}
+
+.player-status {
+  grid-column: 1 / -1;
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+
+.player[data-playback-state="playing"] .player-status {
+  color: var(--accent);
+}
+
+.player[data-playback-state="error"] .player-status {
+  color: #f2b8bc;
 }
 
 .player-progress {

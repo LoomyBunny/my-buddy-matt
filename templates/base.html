@@ -18,12 +18,14 @@
 {% block content %}{% endblock %}
     </main>
 {% if !htmx %}
-    <footer id="player" class="player" aria-label="Player">
+    <footer id="player" class="player" aria-label="Player" data-playback-state="idle">
       <audio id="player-audio" preload="metadata"></audio>
       <div class="player-controls">
         <button id="player-toggle" type="button" disabled>Play</button>
         <div class="player-track-info">
           <span id="player-track">No Track selected</span>
+          <span id="player-artists" class="player-artists"></span>
+          <span id="player-album" class="player-album"></span>
           <span id="player-time" class="player-time">0:00 / --:--</span>
         </div>
       </div>
@@ -31,6 +33,7 @@
         <label for="player-seek">Seek</label>
         <input id="player-seek" type="range" min="0" max="100" value="0" step="0.1" disabled>
       </div>
+      <p id="player-status" class="player-status" role="status" aria-live="polite">Idle — no Track selected</p>
       <p id="player-error" class="player-error" role="alert" hidden></p>
     </footer>
   </body>

@@ -212,6 +212,7 @@ struct TrackTemplate<'a> {
     track: TrackDetailRow,
     duration_display: String,
     artists: Vec<ArtistBasic>,
+    artist_names: String,
 }
 
 async fn library_page(
@@ -509,12 +510,18 @@ async fn track_page(
     .map_err(|error| internal_error(error, "failed to load Track artist credits"))?;
 
     let duration_display = format_duration(track.duration_ms);
+    let artist_names = artists
+        .iter()
+        .map(|artist| artist.name.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
     let template = TrackTemplate {
         host_name: &host.display_name,
         htmx: is_htmx(&headers),
         track,
         duration_display,
         artists,
+        artist_names,
     };
     render_template(&template)
 }
