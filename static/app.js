@@ -526,7 +526,7 @@
   }
 
   function markMixSaved(generationKey, mixId) {
-    document.querySelectorAll("[data-play-mix][data-mix-generation-key]").forEach(function (trigger) {
+    document.querySelectorAll("[data-mix-generation-key]").forEach(function (trigger) {
       if (trigger.getAttribute("data-mix-generation-key") === generationKey) {
         trigger.setAttribute("data-mix-id", String(mixId));
       }
@@ -557,6 +557,28 @@
       }
     });
     return promise;
+  }
+
+  function saveCandidateForConfirmedPlayback() {
+    var playback = currentTrackPlayback;
+    var session = activeSession;
+    if (!playback || !session || !session.active || session.queueState !== "ready" ||
+        playback.mixSaveRequested || !playback.mixGenerationKey ||
+        audio.paused || audio.ended || audio.error || audio.readyState < 3) {
+      return;
+    }
+    // A playing event with live, ready media is the first confirmed playback.
+    // Queue preparation, blocked play promises, and missing/failed audio never
+    // reach this boundary and therefore cannot save an ephemeral Candidate.
+    playback.mixSaveRequested = true;
+    saveMixCandidate(playback.mixGenerationKey, playback.trackId).catch(function () {
+      if (currentTrackPlayback === playback) {
+        // Permanent failures can be retried by a later confirmed playing event
+        // or manual pick; retryable network failures are handled inside the
+        // idempotent request itself.
+        playback.mixSaveRequested = false;
+      }
+    });
   }
 
   function captureFullListen() {
@@ -1059,6 +1081,9 @@
     currentTrack = session.queue[index];
     currentTrackPlayback = {
       id: trackPlaybackId,
+      trackId: currentTrack.id,
+      mixGenerationKey: options.mixGenerationKey || null,
+      mixSaveRequested: false,
       listenedMs: 0,
       lastPositionMs: 0,
       reportedDurationMs: 0,
@@ -1074,13 +1099,6 @@
     setPlaybackState("loading");
     syncControls();
     updateProgress(0);
-
-    if (options.mixGenerationKey) {
-      // Candidate saving is independent of Session/Full Listen submission.
-      saveMixCandidate(options.mixGenerationKey, currentTrack.id).catch(function () {
-        // Playback continues; a later manual pick can retry the idempotent save.
-      });
-    }
 
     playbackGeneration += 1;
     audio.src = currentTrack.url;
@@ -1155,17 +1173,7 @@
     syncControls();
     updateProgress(0);
 
-    var preparation = Promise.resolve();
-    if (selection.kind === "mix" && options.mixGenerationKey && !(session.selection.id > 0)) {
-      preparation = saveMixCandidate(options.mixGenerationKey, context[0].id).then(function (result) {
-        if (isCurrentSession(session, generation)) {
-          session.selection = { kind: "mix", id: Number(result.mix_id) };
-          syncSessionData();
-        }
-      });
-    }
-
-    preparation.then(function () {
+    Promise.resolve().then(function () {
       if (!isCurrentSession(session, generation)) {
         return null;
       }
@@ -1242,14 +1250,9 @@
       var mixContainer = mixTrigger.closest(".mix-detail") || mixTrigger.closest(".mix-card");
       var mixContext = contextTracks(mixContainer);
       var mixId = Number(mixTrigger.getAttribute("data-mix-id"));
-      var generationKey = mixTrigger.getAttribute("data-mix-generation-key");
-      if (mixContext.length > 0 && (mixId > 0 || generationKey)) {
+      if (mixContext.length > 0 && mixId > 0) {
         event.preventDefault();
-        beginManualSession(
-          { kind: "mix", id: mixId > 0 ? mixId : 0 },
-          mixContext,
-          { mixGenerationKey: generationKey }
-        );
+        beginManualSession({ kind: "mix", id: mixId }, mixContext, {});
       }
     }
   });
@@ -1328,7 +1331,9 @@
       finishContentSample(currentTrackPlayback.lastPositionMs);
       currentTrackPlayback.buffering = true;
       currentTrackPlayback.lastPositionMs = currentPositionMs();
-      setPlaybackState("loading");
+      if (playbackState !== "paused") {
+        setPlaybackState("loading");
+      }
       syncControls();
     }
   });
@@ -1351,6 +1356,7 @@
       currentTrackPlayback.accumulating = !seeking && !audio.seeking;
       setPlaybackState("playing");
       syncControls();
+      saveCandidateForConfirmedPlayback();
     }
   });
   audio.addEventListener("pause", function () {

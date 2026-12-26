@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { access, mkdir, mkdtemp, rm } from "node:fs/promises";
+import { access, mkdir, mkdtemp, rename, rm } from "node:fs/promises";
 import http from "node:http";
 import net from "node:net";
 import path from "node:path";
@@ -691,6 +691,37 @@ try {
       .map((button) => Number(button.getAttribute("data-track-id")));
   `);
   assert.equal(candidateIds.length, 4);
+
+  // Missing media must fail before any Candidate save, even though Queue
+  // preparation and the local recommendation request have already completed.
+  const failedCandidateId = await execute(`
+    return Number(document.querySelector('[data-mix-kind="popular_30"] [data-play-track]')
+      .getAttribute("data-track-id"));
+  `);
+  const titleToFile = {
+    "Album A One": "a1.ogg",
+    "Album A Two": "a2.ogg",
+    "Album B One": "b1.ogg",
+    "Album B Two": "b2.ogg",
+  };
+  const mediaEntries = await execute(`
+    return Array.from(document.querySelectorAll("[data-play-track]")).map((button) => [
+      Number(button.getAttribute("data-track-id")),
+      button.getAttribute("data-track-title")
+    ]);
+  `);
+  const allMediaFiles = new Map(mediaEntries.map(([id, title]) => [id, titleToFile[title]]));
+  const failedFile = path.join(musicDir, allMediaFiles.get(failedCandidateId));
+  const missingFile = path.join(tempDir, "missing-candidate.ogg");
+  await rename(failedFile, missingFile);
+  const saveCountBeforeFailure = matchingRequests("/api/mix-candidates/save").length;
+  await click(`[data-mix-kind="popular_30"] [data-play-track][data-track-id="${failedCandidateId}"]`);
+  await waitForScript(`return document.getElementById("player").getAttribute("data-playback-state") === "error";`, "missing Candidate audio failure");
+  await delay(300);
+  assert.equal(matchingRequests("/api/mix-candidates/save").length, saveCountBeforeFailure, "failed audio must not save a Candidate");
+  assert.equal((await api("/api/full-listens?limit=100")).full_listens.length, 1);
+  await rename(missingFile, failedFile);
+
   await click(`[data-mix-kind="discovery"] [data-play-track][data-track-id="${candidateIds[0]}"]`);
   state = await waitForPlaying("Candidate Track-only Session");
   assert.equal(state.selectionKind, "track");
@@ -702,23 +733,7 @@ try {
   const mixId = firstSaveResponse.mix_id;
   assert.equal(firstSaveResponse.created, true);
   assert.equal((await api("/api/full-listens?limit=100")).full_listens.length, 1, "Candidate saving is independent of Full Listens");
-  assert.equal(jsonBody(matchingRequests("/api/recommendations/local")[3]).selection.kind, "track");
-
-  // Dedicated Candidate Play Mix reuses the idempotent save, selects Mix
-  // context, and starts at the first Track in saved Candidate order.
-  await waitForScript(`return Boolean(document.querySelector('[data-mix-kind="discovery"] [data-play-mix]').getAttribute("data-mix-id"));`, "saved Mix ID on Candidate control");
-  await click(`[data-mix-kind="discovery"] [data-play-mix]`);
-  state = await waitForPlaying("dedicated Candidate Play Mix");
-  assert.equal(state.selectionKind, "mix");
-  assert.equal(state.selectionId, mixId);
-  assert.deepEqual(state.queueIds.slice(0, candidateIds.length), candidateIds);
-  assert.equal(state.queueIndex, 0);
-  assert.equal(matchingRequests("/api/mix-candidates/save").length, 1);
-  const candidateMixRecommendation = jsonBody(matchingRequests("/api/recommendations/local")[4]);
-  assert.equal(candidateMixRecommendation.selection.kind, "mix");
-  assert.equal(candidateMixRecommendation.selection.id, mixId);
-  assert.deepEqual(candidateMixRecommendation.exclude_track_ids, candidateIds);
-  assert.equal(candidateMixRecommendation.limit, null);
+  assert.equal(jsonBody(matchingRequests("/api/recommendations/local")[4]).selection.kind, "track");
 
   // Saved Mix Track buttons are also Track-only; dedicated Play Mix restores
   // the immutable saved order rather than inferring context from the button.
