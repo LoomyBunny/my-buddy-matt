@@ -10,8 +10,8 @@ use my_buddy_matt::mixes::{
     save_candidate_for_playback,
 };
 use my_buddy_matt::musicbrainz::{
-    Clock, MIN_REQUEST_INTERVAL, MusicBrainzError, MusicBrainzService, MusicBrainzTransport,
-    SupplementaryEntity, TransportRequest, TransportResponse, USER_AGENT,
+    Clock, CurlTransport, MIN_REQUEST_INTERVAL, MusicBrainzError, MusicBrainzService,
+    MusicBrainzTransport, SupplementaryEntity, TransportRequest, TransportResponse, USER_AGENT,
 };
 use my_buddy_matt::playback::{self, FullListenRequest};
 use my_buddy_matt::routes::{AppState, DailyArtistsCache};
@@ -85,6 +85,8 @@ fn response(request: &TransportRequest, status: u16, body: String) -> TransportR
         body: body.into_bytes(),
         final_url: request.url.clone(),
         headers: Vec::new(),
+        transport_error: None,
+        response_started: true,
     }
 }
 fn credit(id: &str, name: &str) -> Value {
@@ -515,7 +517,7 @@ impl PilotFixture {
 
     fn service(
         &self,
-        transport: Arc<MockTransport>,
+        transport: Arc<dyn MusicBrainzTransport>,
         clock: Arc<FakeClock>,
         interval: Duration,
     ) -> MusicBrainzService {
@@ -3538,4 +3540,121 @@ async fn multiple_valid_catalog_numbers_are_compared_not_automatic_conflicts() {
             .unwrap();
         assert_eq!(verified.state, expected_state, "{:?}", verified.evidence);
     }
+}
+
+#[tokio::test]
+async fn provider_cooldown_survives_purge_and_restart() {
+    let fixture = PilotFixture::new(false).await;
+    let (second_album, _, _) = fixture.add_second_album().await;
+    let transport = Arc::new(MockTransport::new(|request| {
+        let mut response = response(request, 503, "retry".into());
+        response.headers.push(("Retry-After".into(), "2".into()));
+        Ok(response)
+    }));
+    let clock = Arc::new(FakeClock::new());
+    let first_service = fixture.service(transport.clone(), clock.clone(), Duration::ZERO);
+    let failed = first_service
+        .cache_supplementary(
+            fixture.album_id,
+            fixture.host_id,
+            SupplementaryEntity::Release,
+            RELEASE,
+            false,
+        )
+        .await;
+    assert!(matches!(failed, Err(MusicBrainzError::Transient { .. })));
+    assert_eq!(transport.count(), 2);
+    first_service.purge(fixture.album_id).await.unwrap();
+    drop(first_service);
+
+    let restarted = fixture.service(transport.clone(), clock, Duration::ZERO);
+    let blocked = restarted
+        .search(second_album, fixture.host_id, "Album", false)
+        .await;
+    assert!(matches!(blocked, Err(MusicBrainzError::Transient { .. })));
+    assert_eq!(
+        transport.count(),
+        2,
+        "purge/restart cannot reset provider cooldown"
+    );
+    let durable = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM provider_retry_state")
+        .fetch_one(&fixture.pool)
+        .await
+        .unwrap();
+    assert_eq!(durable, 1);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn partial_curl_response_preserves_status_body_and_truthful_provenance() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let script = temp.path().join("partial-curl.sh");
+    std::fs::write(
+        &script,
+        r#"#!/bin/sh
+header=
+body=
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --dump-header) header=$2; shift 2;;
+    --output) body=$2; shift 2;;
+    *) shift;;
+  esac
+done
+printf 'HTTP/1.1 200 OK\r\nRetry-After: 2\r\n\r\n' > "$header"
+printf '{"id":"partial"' > "$body"
+printf '200\nhttps://musicbrainz.test/partial\n'
+exit 28
+"#,
+    )
+    .unwrap();
+    let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+    permissions.set_mode(0o700);
+    std::fs::set_permissions(&script, permissions).unwrap();
+    let transport = Arc::new(CurlTransport::new(script.to_string_lossy().into_owned()));
+    let request = TransportRequest {
+        url: "https://musicbrainz.test/partial".into(),
+        user_agent: USER_AGENT.into(),
+    };
+    let partial = transport.get(request).unwrap();
+    assert_eq!(partial.status, 200);
+    assert!(partial.response_started);
+    assert!(partial.transport_error.is_some());
+    assert_eq!(partial.body, br#"{"id":"partial""#);
+    assert_eq!(partial.header("Retry-After"), Some("2"));
+
+    let fixture = PilotFixture::new(false).await;
+    let service = fixture.service(transport, Arc::new(FakeClock::new()), Duration::ZERO);
+    let result = service
+        .cache_supplementary(
+            fixture.album_id,
+            fixture.host_id,
+            SupplementaryEntity::Release,
+            RELEASE,
+            false,
+        )
+        .await;
+    assert!(matches!(result, Err(MusicBrainzError::Transient { .. })));
+    let row = sqlx::query_as::<_, (i64, Vec<u8>, String, String, String, String)>(
+        "SELECT http_status, raw_body, license_class, modification, provenance_json, response_kind \
+         FROM musicbrainz_raw_responses ORDER BY version DESC LIMIT 1",
+    )
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    assert_eq!(row.0, 200);
+    assert_eq!(row.1, br#"{"id":"partial""#);
+    assert_eq!(row.2, "PARTIAL-HTTP-RESPONSE");
+    assert!(row.3.contains("response began"));
+    assert_eq!(row.5, "transient");
+    let provenance: Value = serde_json::from_str(&row.4).unwrap();
+    assert_eq!(provenance["response_started"], true);
+    assert!(
+        provenance["transport_error"]
+            .as_str()
+            .unwrap()
+            .contains("curl failed")
+    );
 }

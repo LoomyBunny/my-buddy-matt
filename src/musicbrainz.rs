@@ -39,6 +39,8 @@ const SUPPLEMENTARY_MODIFICATION: &str = "None; raw response retained byte-for-b
 const DERIVED_MODIFICATION: &str = "Core fields only were normalized for exact comparison. Raw responses and local Tags, Track Identity, Full Listens, Playback Sessions, Mix Plays, saved Mixes, and Media Files are unchanged.";
 const TRANSPORT_ERROR_MODIFICATION: &str = "No HTTP response was received. raw_body is empty; the locally generated error is recorded only in provenance_json.transport_error.";
 const NO_RESPONSE_LICENSE_CLASS: &str = "NO-HTTP-RESPONSE";
+const PARTIAL_RESPONSE_LICENSE_CLASS: &str = "PARTIAL-HTTP-RESPONSE";
+const PARTIAL_RESPONSE_MODIFICATION: &str = "A response began but the transfer failed. Partial status, headers, and body are retained; the body may be incomplete. The local transport error is recorded in provenance_json.transport_error.";
 const SEARCH_SUPPLEMENTARY_MODIFICATION: &str = "Raw search response, search-index envelope, and derived data are conservatively retained under CC BY-NC-SA 3.0. Supplementary fields are unused and undisplayed; only explicit core candidate fields are read.";
 
 pub trait MusicBrainzTransport: Send + Sync + 'static {
@@ -57,6 +59,8 @@ pub struct TransportResponse {
     pub body: Vec<u8>,
     pub final_url: String,
     pub headers: Vec<(String, String)>,
+    pub transport_error: Option<String>,
+    pub response_started: bool,
 }
 
 impl TransportResponse {
@@ -66,6 +70,8 @@ impl TransportResponse {
             body: body.as_bytes().to_vec(),
             final_url: final_url.to_string(),
             headers: Vec::new(),
+            transport_error: None,
+            response_started: true,
         }
     }
 
@@ -77,8 +83,27 @@ impl TransportResponse {
     }
 }
 
-/// Production HTTPS transport. Tests always inject a mock transport.
-pub struct CurlTransport;
+/// Production HTTPS transport. Tests always inject a mock transport or a
+/// local curl fixture; no test requires a real provider.
+pub struct CurlTransport {
+    command: String,
+}
+
+impl Default for CurlTransport {
+    fn default() -> Self {
+        Self {
+            command: std::env::var("MUSICBRAINZ_CURL").unwrap_or_else(|_| "curl".into()),
+        }
+    }
+}
+
+impl CurlTransport {
+    pub fn new(command: impl Into<String>) -> Self {
+        Self {
+            command: command.into(),
+        }
+    }
+}
 
 impl MusicBrainzTransport for CurlTransport {
     fn get(&self, request: TransportRequest) -> std::result::Result<TransportResponse, String> {
@@ -95,54 +120,61 @@ impl MusicBrainzTransport for CurlTransport {
             let _ = std::fs::remove_dir_all(&directory);
             result
         };
-        let output =
-            match Command::new(std::env::var("MUSICBRAINZ_CURL").unwrap_or_else(|_| "curl".into()))
-                .arg("--disable")
-                .arg("--proto")
-                .arg("=https")
-                .arg("--proto-redir")
-                .arg("=https")
-                .arg("--silent")
-                .arg("--show-error")
-                .arg("--max-time")
-                .arg("30")
-                .arg("--user-agent")
-                .arg(&request.user_agent)
-                .arg("--header")
-                .arg("Accept: application/json")
-                .arg("--dump-header")
-                .arg(&headers_path)
-                .arg("--output")
-                .arg(&body_path)
-                .arg("--write-out")
-                .arg("%{http_code}\n%{url_effective}")
-                .arg(&request.url)
-                .output()
-            {
-                Ok(output) => output,
-                Err(error) => return cleanup(Err(format!("could not execute curl: {error}"))),
-            };
-        if !output.status.success() {
-            return cleanup(Err(format!(
+        let output = match Command::new(&self.command)
+            .arg("--disable")
+            .arg("--proto")
+            .arg("=https")
+            .arg("--proto-redir")
+            .arg("=https")
+            .arg("--silent")
+            .arg("--show-error")
+            .arg("--max-time")
+            .arg("30")
+            .arg("--user-agent")
+            .arg(&request.user_agent)
+            .arg("--header")
+            .arg("Accept: application/json")
+            .arg("--dump-header")
+            .arg(&headers_path)
+            .arg("--output")
+            .arg(&body_path)
+            .arg("--write-out")
+            .arg("%{http_code}\n%{url_effective}")
+            .arg(&request.url)
+            .output()
+        {
+            Ok(output) => output,
+            Err(error) => return cleanup(Err(format!("could not execute curl: {error}"))),
+        };
+        let curl_error = (!output.status.success()).then(|| {
+            format!(
                 "curl failed: {}",
                 String::from_utf8_lossy(&output.stderr).trim()
-            )));
-        }
+            )
+        });
         cleanup((|| {
             let metadata = String::from_utf8_lossy(&output.stdout);
             let mut lines = metadata.lines();
             let status = lines
                 .next()
                 .and_then(|value| value.parse::<u16>().ok())
-                .ok_or_else(|| "curl returned invalid HTTP metadata".to_string())?;
+                .unwrap_or(0);
             let final_url = lines.next().unwrap_or(&request.url).to_string();
-            let body = std::fs::read(&body_path).map_err(|error| error.to_string())?;
-            let raw_headers = std::fs::read(&headers_path).map_err(|error| error.to_string())?;
+            let body = std::fs::read(&body_path).unwrap_or_default();
+            let raw_headers = std::fs::read(&headers_path).unwrap_or_default();
+            let response_started = status != 0 || !raw_headers.is_empty() || !body.is_empty();
+            if let Some(error) = curl_error.clone()
+                && !response_started
+            {
+                return Err(error);
+            }
             Ok(TransportResponse {
                 status,
                 body,
                 final_url,
                 headers: parse_curl_headers(&String::from_utf8_lossy(&raw_headers)),
+                transport_error: curl_error,
+                response_started,
             })
         })())
     }
@@ -241,7 +273,7 @@ impl MusicBrainzService {
     }
 
     pub fn production(pool: SqlitePool) -> Self {
-        Self::new(pool, Arc::new(CurlTransport))
+        Self::new(pool, Arc::new(CurlTransport::default()))
     }
 
     #[doc(hidden)]
@@ -279,17 +311,32 @@ impl MusicBrainzService {
         if !state.initialized {
             // Reconstruct the durable global delay after a process restart. The
             // latest persisted transient expiry applies across every Album/entity.
-            let latest = sqlx::query_scalar::<_, Option<String>>(
+            let provider_retry = sqlx::query_scalar::<_, Option<String>>(
+                "SELECT retry_after_at FROM provider_retry_state WHERE provider = ?",
+            )
+            .bind(PROVIDER)
+            .fetch_optional(self.pool())
+            .await?
+            .flatten();
+            let response_retry = sqlx::query_scalar::<_, Option<String>>(
                 "SELECT MAX(expires_at) FROM musicbrainz_raw_responses \
                  WHERE response_kind = 'transient'",
             )
             .fetch_one(self.pool())
             .await?;
             state.initialized = true;
+            let latest = match (provider_retry, response_retry) {
+                (Some(provider), Some(response)) => {
+                    let provider = parse_timestamp(&provider)?;
+                    let response = parse_timestamp(&response)?;
+                    Some(provider.max(response))
+                }
+                (Some(provider), None) => Some(parse_timestamp(&provider)?),
+                (None, Some(response)) => Some(parse_timestamp(&response)?),
+                (None, None) => None,
+            };
             if let Some(latest) = latest {
-                let delay = (parse_timestamp(&latest)? - self.now())
-                    .to_std()
-                    .unwrap_or(Duration::ZERO);
+                let delay = (latest - self.now()).to_std().unwrap_or(Duration::ZERO);
                 if !delay.is_zero() {
                     state.next_attempt = Some(tokio::time::Instant::now() + delay);
                 }
@@ -301,7 +348,19 @@ impl MusicBrainzService {
         }))
     }
 
-    async fn record_global_retry(&self, delay: Duration) {
+    async fn record_global_retry(&self, delay: Duration) -> Result<()> {
+        let retry_after_at = self.now() + chrono::Duration::from_std(delay)?;
+        sqlx::query(
+            "INSERT INTO provider_retry_state (provider, retry_after_at, updated_at) \
+             VALUES (?, ?, ?) ON CONFLICT(provider) DO UPDATE SET \
+               retry_after_at = excluded.retry_after_at, updated_at = excluded.updated_at \
+             WHERE excluded.retry_after_at > provider_retry_state.retry_after_at",
+        )
+        .bind(PROVIDER)
+        .bind(format_timestamp(retry_after_at))
+        .bind(format_timestamp(self.now()))
+        .execute(self.pool())
+        .await?;
         let mut state = self.inner.retry_state.lock().await;
         state.initialized = true;
         let candidate = tokio::time::Instant::now() + delay;
@@ -312,6 +371,7 @@ impl MusicBrainzService {
         {
             state.next_attempt = Some(candidate);
         }
+        Ok(())
     }
 }
 
@@ -498,6 +558,12 @@ impl RawResponseRow {
 }
 
 #[derive(Debug, Clone, Copy)]
+struct TransportError<'a> {
+    message: &'a str,
+    response_started: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
 struct ResponseLicense {
     class: &'static str,
     url: &'static str,
@@ -577,14 +643,21 @@ impl RequestVariant {
         &self,
         key: &CacheKey,
         _body: &[u8],
-        transport_error: Option<&str>,
+        transport_error: Option<TransportError<'_>>,
     ) -> ResponseLicense {
-        if transport_error.is_some() {
-            // No content exists from which to derive a content license.
-            return ResponseLicense {
-                class: NO_RESPONSE_LICENSE_CLASS,
-                url: "",
-                modification: TRANSPORT_ERROR_MODIFICATION,
+        if let Some(error) = transport_error {
+            return if error.response_started {
+                ResponseLicense {
+                    class: PARTIAL_RESPONSE_LICENSE_CLASS,
+                    url: "",
+                    modification: PARTIAL_RESPONSE_MODIFICATION,
+                }
+            } else {
+                ResponseLicense {
+                    class: NO_RESPONSE_LICENSE_CLASS,
+                    url: "",
+                    modification: TRANSPORT_ERROR_MODIFICATION,
+                }
             };
         }
         if key.entity_type == EntityType::ReleaseSearch.as_str() {
@@ -778,7 +851,7 @@ impl MusicBrainzService {
         final_url: String,
         variant: &RequestVariant,
         retry_after: Option<Duration>,
-        transport_error: Option<&str>,
+        transport_error: Option<TransportError<'_>>,
     ) -> Result<CachedResponse> {
         let fetched_at = self.now();
         let expires_at = match kind {
@@ -816,7 +889,9 @@ impl MusicBrainzService {
             "fetched_at": format_timestamp(fetched_at), "license_class": license.class,
             "license_url": license.url, "redirected": redirected,
             "modification": license.modification, "user_id": user_id,
-            "user_agent": self.inner.user_agent, "transport_error": transport_error,
+            "user_agent": self.inner.user_agent,
+            "transport_error": transport_error.map(|error| error.message),
+            "response_started": transport_error.map(|error| error.response_started).unwrap_or(true),
             "supplementary_product_use": "unused-and-undisplayed",
         });
         sqlx::query(
@@ -919,6 +994,36 @@ impl MusicBrainzService {
                 .call(self.inner.transport.clone(), request)
                 .await
             {
+                Ok(response) if response.transport_error.is_some() => {
+                    let message = response.transport_error.clone().unwrap_or_default();
+                    let retry_after = retry_after(&response, now);
+                    self.record_global_retry(retry_after).await?;
+                    self.store_response(
+                        album_id,
+                        user_id,
+                        &logical,
+                        CacheKind::Transient,
+                        response.status,
+                        response.body,
+                        source_url.clone(),
+                        response.final_url,
+                        &variant,
+                        Some(retry_after),
+                        Some(TransportError {
+                            message: &message,
+                            response_started: response.response_started,
+                        }),
+                    )
+                    .await?;
+                    if attempt == 0 {
+                        tokio::time::sleep(retry_after).await;
+                        continue;
+                    }
+                    return Err(FetchFailure::Transient {
+                        message,
+                        retry_after,
+                    });
+                }
                 Ok(response) if response.status == 200 => {
                     return self
                         .store_response(
@@ -979,7 +1084,7 @@ impl MusicBrainzService {
                 }
                 Ok(response) if response.status == 429 || response.status >= 500 => {
                     let retry_after = retry_after(&response, now);
-                    self.record_global_retry(retry_after).await;
+                    self.record_global_retry(retry_after).await?;
                     self.store_response(
                         album_id,
                         user_id,
@@ -1011,7 +1116,7 @@ impl MusicBrainzService {
                 }
                 Err(message) => {
                     let retry_after = Duration::from_secs(1);
-                    self.record_global_retry(retry_after).await;
+                    self.record_global_retry(retry_after).await?;
                     self.store_response(
                         album_id,
                         user_id,
@@ -1023,7 +1128,10 @@ impl MusicBrainzService {
                         source_url.clone(),
                         &variant,
                         Some(retry_after),
-                        Some(&message),
+                        Some(TransportError {
+                            message: &message,
+                            response_started: false,
+                        }),
                     )
                     .await?;
                     if attempt == 0 {
@@ -1062,28 +1170,86 @@ fn retry_after(response: &TransportResponse, now: DateTime<Utc>) -> Duration {
     if let Ok(seconds) = value.parse::<u64>() {
         return Duration::from_secs(seconds);
     }
-    parse_http_date(value, now)
-        .and_then(|date| (date - now).to_std().ok())
-        .unwrap_or(Duration::from_secs(1))
+    match parse_http_date(value, now) {
+        Some(date) => (date - now).to_std().unwrap_or(Duration::ZERO),
+        None => Duration::from_secs(1),
+    }
 }
 
 fn parse_http_date(value: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    if let Some(date) = parse_rfc850(value, now) {
+        return Some(date);
+    }
     if let Ok(date) = DateTime::parse_from_rfc2822(value) {
         return Some(date.with_timezone(&Utc));
-    }
-    // RFC 850 uses a two-digit year. Recipients must not interpret a date
-    // more than 50 years in the future as belonging to the current century.
-    if let Ok(date) = chrono::NaiveDateTime::parse_from_str(value, "%A, %d-%b-%y %H:%M:%S GMT") {
-        let mut date = date.and_utc();
-        if date.year() > now.year() + 50 {
-            date = date.with_year(date.year() - 100)?;
-        }
-        return Some(date);
     }
     if let Ok(date) = chrono::NaiveDateTime::parse_from_str(value, "%a %b %e %H:%M:%S %Y") {
         return Some(date.and_utc());
     }
     None
+}
+
+fn parse_rfc850(value: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    let (weekday, rest) = value.split_once(", ")?;
+    let weekday = parse_weekday(weekday)?;
+    let mut parts = rest.split_whitespace();
+    let date = parts.next()?;
+    let time = parts.next()?;
+    if parts.next() != Some("GMT") || parts.next().is_some() {
+        return None;
+    }
+    let (day, month, short_year) = date.split_once('-').and_then(|(day, rest)| {
+        let (month, year) = rest.split_once('-')?;
+        Some((
+            day.parse::<u32>().ok()?,
+            parse_month(month)?,
+            year.parse::<u32>().ok()?,
+        ))
+    })?;
+    let time = chrono::NaiveTime::parse_from_str(time, "%H:%M:%S").ok()?;
+    let earliest = now.checked_sub_months(chrono::Months::new(600))?;
+    let latest = now.checked_add_months(chrono::Months::new(600))?;
+    let century = (now.year() / 100) * 100;
+    let base_year = century + short_year as i32;
+    (base_year - 100..=base_year + 100)
+        .filter(|year| year.rem_euclid(100) == short_year as i32)
+        .filter_map(|year| {
+            let date = chrono::NaiveDate::from_ymd_opt(year, month, day)?.and_time(time);
+            let date = date.and_utc();
+            (date.weekday() == weekday && date >= earliest && date <= latest).then_some(date)
+        })
+        .min_by_key(|date| (*date - now).num_seconds().abs())
+}
+
+fn parse_weekday(value: &str) -> Option<chrono::Weekday> {
+    Some(match value {
+        "Monday" => chrono::Weekday::Mon,
+        "Tuesday" => chrono::Weekday::Tue,
+        "Wednesday" => chrono::Weekday::Wed,
+        "Thursday" => chrono::Weekday::Thu,
+        "Friday" => chrono::Weekday::Fri,
+        "Saturday" => chrono::Weekday::Sat,
+        "Sunday" => chrono::Weekday::Sun,
+        _ => return None,
+    })
+}
+
+fn parse_month(value: &str) -> Option<u32> {
+    Some(match value {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    })
 }
 
 pub fn retry_delay_seconds(delay: Duration) -> u64 {
@@ -3525,6 +3691,34 @@ mod tests {
             Duration::from_secs(2),
             "RFC 850"
         );
+        response.headers[0].1 = "Thursday, 26-Dec-75 12:00:02 GMT".into();
+        let future = parse_http_date("Thursday, 26-Dec-75 12:00:02 GMT", now).unwrap();
+        assert_eq!(future.year(), 2075);
+        assert_eq!(retry_after(&response, now), (future - now).to_std().unwrap());
+        response.headers[0].1 = "Friday, 26-Dec-75 12:00:02 GMT".into();
+        assert_eq!(
+            retry_after(&response, now),
+            Duration::from_secs(1),
+            "1975 is outside the moving window"
+        );
+        response.headers[0].1 = "Friday, 26-Dec-25 12:00:02 GMT".into();
+        assert_eq!(
+            retry_after(&response, now),
+            Duration::ZERO,
+            "valid past dates retry immediately"
+        );
+        response.headers[0].1 = "Thursday, 26-Dec-25 12:00:02 GMT".into();
+        assert_eq!(
+            retry_after(&response, now),
+            Duration::from_secs(1),
+            "weekday mismatch is rejected"
+        );
+        response.headers[0].1 = "Saturday, 26-Dec-76 12:00:00 GMT".into();
+        let boundary = parse_http_date("Saturday, 26-Dec-76 12:00:00 GMT", now).unwrap();
+        assert_eq!(boundary.year(), 2076);
+        assert_eq!(retry_after(&response, now), (boundary - now).to_std().unwrap());
+        response.headers[0].1 = "Saturday, 26-Dec-76 12:00:02 GMT".into();
+        assert_eq!(retry_after(&response, now), Duration::from_secs(1), "two seconds beyond the moving cutoff is rejected");
         response.headers[0].1 = "Sat Dec 26 12:00:02 2026".into();
         assert_eq!(
             retry_after(&response, now),
