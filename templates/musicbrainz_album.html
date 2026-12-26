@@ -127,7 +127,7 @@
     <h4>{{ attribution.entity_type }} {{ attribution.mbid }} — {{ attribution.request_variant }} version {{ attribution.version }} ({{ attribution.response_kind }})</h4>
     <p>Source: <a href="{{ attribution.source_url }}" rel="external noreferrer">{{ attribution.source_url }}</a></p>
     <p>Final source: <a href="{{ attribution.final_url }}" rel="external noreferrer">{{ attribution.final_url }}</a>; fetched {{ attribution.fetched_at }}; redirected: {{ attribution.redirected }}</p>
-    <p>License: <a href="{{ attribution.license_url }}" rel="external noreferrer license">{{ attribution.license_class }}</a></p>
+    <p>License: {% if attribution.license_url.is_empty() %}{{ attribution.license_class }}{% else %}<a href="{{ attribution.license_url }}" rel="external noreferrer license">{{ attribution.license_class }}</a>{% endif %}</p>
     <p>Modification/provenance: {{ attribution.modification }}</p>
   </article>
   {% endfor %}

@@ -37,6 +37,7 @@ pub struct AppState {
     pub daily_artists_cache: Arc<DailyArtistsCache>,
     pub mix_weights: MixWeights,
     pub musicbrainz: Arc<MusicBrainzService>,
+    pub expected_authorities: Arc<[String]>,
 }
 
 #[derive(Debug)]
@@ -961,7 +962,7 @@ async fn verify_album_musicbrainz(
     headers: HeaderMap,
     Form(form): Form<VerifyMusicBrainzForm>,
 ) -> Result<Response, Response> {
-    require_explicit_musicbrainz_action(&headers)?;
+    require_explicit_musicbrainz_action(&headers, &state.expected_authorities)?;
     let host = load_host(&state.pool).await?;
     state
         .musicbrainz
@@ -982,7 +983,7 @@ async fn refresh_album_musicbrainz(
     Path(id): Path<i64>,
     headers: HeaderMap,
 ) -> Result<Response, Response> {
-    require_explicit_musicbrainz_action(&headers)?;
+    require_explicit_musicbrainz_action(&headers, &state.expected_authorities)?;
     let host = load_host(&state.pool).await?;
     let current = state
         .musicbrainz
@@ -1014,7 +1015,7 @@ async fn search_album_musicbrainz(
     headers: HeaderMap,
     Form(form): Form<SearchMusicBrainzForm>,
 ) -> Result<Response, Response> {
-    require_explicit_musicbrainz_action(&headers)?;
+    require_explicit_musicbrainz_action(&headers, &state.expected_authorities)?;
     let host = load_host(&state.pool).await?;
     state
         .musicbrainz
@@ -1036,7 +1037,7 @@ async fn confirm_album_musicbrainz(
     headers: HeaderMap,
     Form(form): Form<ConfirmMusicBrainzForm>,
 ) -> Result<Response, Response> {
-    require_explicit_musicbrainz_action(&headers)?;
+    require_explicit_musicbrainz_action(&headers, &state.expected_authorities)?;
     let host = load_host(&state.pool).await?;
     state
         .musicbrainz
@@ -1057,7 +1058,7 @@ async fn reject_album_musicbrainz_candidate(
     Path((id, mbid)): Path<(i64, String)>,
     headers: HeaderMap,
 ) -> Result<Redirect, Response> {
-    require_explicit_musicbrainz_action(&headers)?;
+    require_explicit_musicbrainz_action(&headers, &state.expected_authorities)?;
     let host = load_host(&state.pool).await?;
     state
         .musicbrainz
@@ -1072,7 +1073,7 @@ async fn purge_album_musicbrainz(
     Path(id): Path<i64>,
     headers: HeaderMap,
 ) -> Result<Redirect, Response> {
-    require_explicit_musicbrainz_action(&headers)?;
+    require_explicit_musicbrainz_action(&headers, &state.expected_authorities)?;
     state
         .musicbrainz
         .purge(id)
@@ -1087,7 +1088,7 @@ async fn cache_album_musicbrainz_supplementary(
     headers: HeaderMap,
     Form(form): Form<SupplementaryMusicBrainzForm>,
 ) -> Result<Response, Response> {
-    require_explicit_musicbrainz_action(&headers)?;
+    require_explicit_musicbrainz_action(&headers, &state.expected_authorities)?;
     let host = load_host(&state.pool).await?;
     let entity = match form.entity_type.as_deref().unwrap_or("release") {
         "release" => musicbrainz::SupplementaryEntity::Release,
@@ -1115,7 +1116,10 @@ async fn credits_page(
     })
 }
 
-fn require_explicit_musicbrainz_action(headers: &HeaderMap) -> Result<(), Response> {
+fn require_explicit_musicbrainz_action(
+    headers: &HeaderMap,
+    expected_authorities: &[String],
+) -> Result<(), Response> {
     let same_origin = headers
         .get("sec-fetch-site")
         .and_then(|value| value.to_str().ok())
@@ -1127,37 +1131,46 @@ fn require_explicit_musicbrainz_action(headers: &HeaderMap) -> Result<(), Respon
     let host = headers
         .get(header::HOST)
         .and_then(|value| value.to_str().ok());
-    if !same_origin
-        || !origin
-            .zip(host)
-            .map(|(origin, host)| origin_matches_host(origin, host))
-            .unwrap_or(false)
-    {
+    let permitted = origin
+        .zip(host)
+        .and_then(|(origin, host)| {
+            let (scheme, authority) = origin_authority(origin)?;
+            (authority_allowed(scheme, authority, expected_authorities)
+                && authority_allowed(scheme, host, expected_authorities))
+            .then_some(())
+        })
+        .is_some();
+    if !same_origin || !permitted {
         return Err((
             StatusCode::FORBIDDEN,
-            "explicit same-origin User action required",
+            "explicit same-origin User action required for an expected Instance authority",
         )
             .into_response());
     }
     Ok(())
 }
 
-fn origin_matches_host(origin: &str, host: &str) -> bool {
-    let Some((scheme, rest)) = origin.split_once("://") else {
-        return false;
-    };
+fn origin_authority(origin: &str) -> Option<(&str, &str)> {
+    let (scheme, rest) = origin.split_once("://")?;
     if !matches!(scheme, "http" | "https")
         || rest.contains('@')
         || rest.chars().any(char::is_whitespace)
     {
-        return false;
+        return None;
     }
     let mut parts = rest.splitn(2, '/');
     let authority = parts.next().unwrap_or_default();
     if parts.next().is_some_and(|path| !path.is_empty()) || authority.is_empty() {
-        return false;
+        return None;
     }
-    normalize_authority(scheme, authority) == normalize_authority(scheme, host)
+    Some((scheme, authority))
+}
+
+fn authority_allowed(scheme: &str, authority: &str, expected: &[String]) -> bool {
+    let authority = normalize_authority(scheme, authority);
+    expected
+        .iter()
+        .any(|candidate| normalize_authority(scheme, candidate) == authority)
 }
 
 fn normalize_authority(scheme: &str, authority: &str) -> String {
@@ -1194,7 +1207,7 @@ fn musicbrainz_error_response(error: musicbrainz::MusicBrainzError) -> Response 
             response.headers_mut().insert(
                 header::RETRY_AFTER,
                 header::HeaderValue::from_str(
-                    &(retry_after.as_secs_f64().ceil().max(1.0) as u64).to_string(),
+                    &musicbrainz::retry_delay_seconds(retry_after).to_string(),
                 )
                 .unwrap_or_else(|_| header::HeaderValue::from_static("1")),
             );

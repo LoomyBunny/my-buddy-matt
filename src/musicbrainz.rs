@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, Datelike, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -38,7 +38,8 @@ const RAW_MODIFICATION: &str =
 const SUPPLEMENTARY_MODIFICATION: &str = "None; raw response retained byte-for-byte. Supplementary fields are not extracted, displayed, or used in Mixes or recommendations.";
 const DERIVED_MODIFICATION: &str = "Core fields only were normalized for exact comparison. Raw responses and local Tags, Track Identity, Full Listens, Playback Sessions, Mix Plays, saved Mixes, and Media Files are unchanged.";
 const TRANSPORT_ERROR_MODIFICATION: &str = "No HTTP response was received. raw_body is empty; the locally generated error is recorded only in provenance_json.transport_error.";
-const SEARCH_SUPPLEMENTARY_MODIFICATION: &str = "Raw search response contains derived or supplementary fields and is retained under CC BY-NC-SA 3.0. Those fields are unused and undisplayed; only explicit core candidate fields are read.";
+const NO_RESPONSE_LICENSE_CLASS: &str = "NO-HTTP-RESPONSE";
+const SEARCH_SUPPLEMENTARY_MODIFICATION: &str = "Raw search response, search-index envelope, and derived data are conservatively retained under CC BY-NC-SA 3.0. Supplementary fields are unused and undisplayed; only explicit core candidate fields are read.";
 
 pub trait MusicBrainzTransport: Send + Sync + 'static {
     fn get(&self, request: TransportRequest) -> std::result::Result<TransportResponse, String>;
@@ -189,6 +190,7 @@ struct ServiceInner {
 #[derive(Default)]
 struct RetryState {
     next_attempt: Option<tokio::time::Instant>,
+    initialized: bool,
 }
 
 struct RequestSerializer {
@@ -272,16 +274,36 @@ impl MusicBrainzService {
         &self.inner.pool
     }
 
-    async fn global_retry_delay(&self) -> Option<Duration> {
-        let state = self.inner.retry_state.lock().await;
-        state.next_attempt.and_then(|next| {
+    async fn global_retry_delay(&self) -> Result<Option<Duration>> {
+        let mut state = self.inner.retry_state.lock().await;
+        if !state.initialized {
+            // Reconstruct the durable global delay after a process restart. The
+            // latest persisted transient expiry applies across every Album/entity.
+            let latest = sqlx::query_scalar::<_, Option<String>>(
+                "SELECT MAX(expires_at) FROM musicbrainz_raw_responses \
+                 WHERE response_kind = 'transient'",
+            )
+            .fetch_one(self.pool())
+            .await?;
+            state.initialized = true;
+            if let Some(latest) = latest {
+                let delay = (parse_timestamp(&latest)? - self.now())
+                    .to_std()
+                    .unwrap_or(Duration::ZERO);
+                if !delay.is_zero() {
+                    state.next_attempt = Some(tokio::time::Instant::now() + delay);
+                }
+            }
+        }
+        Ok(state.next_attempt.and_then(|next| {
             let remaining = next.saturating_duration_since(tokio::time::Instant::now());
             (!remaining.is_zero()).then_some(remaining)
-        })
+        }))
     }
 
     async fn record_global_retry(&self, delay: Duration) {
         let mut state = self.inner.retry_state.lock().await;
+        state.initialized = true;
         let candidate = tokio::time::Instant::now() + delay;
         if state
             .next_attempt
@@ -554,41 +576,31 @@ impl RequestVariant {
     fn license_for_response(
         &self,
         key: &CacheKey,
-        body: &[u8],
+        _body: &[u8],
         transport_error: Option<&str>,
     ) -> ResponseLicense {
-        let mut license = ResponseLicense {
+        if transport_error.is_some() {
+            // No content exists from which to derive a content license.
+            return ResponseLicense {
+                class: NO_RESPONSE_LICENSE_CLASS,
+                url: "",
+                modification: TRANSPORT_ERROR_MODIFICATION,
+            };
+        }
+        if key.entity_type == EntityType::ReleaseSearch.as_str() {
+            // Search indexes, envelopes, and derived statistics are supplementary;
+            // an allowlist of core-looking fields cannot make the raw response CC0.
+            return ResponseLicense {
+                class: SUPPLEMENTARY_LICENSE_CLASS,
+                url: SUPPLEMENTARY_LICENSE_URL,
+                modification: SEARCH_SUPPLEMENTARY_MODIFICATION,
+            };
+        }
+        ResponseLicense {
             class: self.license_class,
             url: self.license_url,
             modification: self.modification,
-        };
-        if key.entity_type == EntityType::ReleaseSearch.as_str() {
-            let supplementary = serde_json::from_slice::<Value>(body)
-                .map(|value| contains_supplementary_field(&value))
-                .unwrap_or(true);
-            if supplementary {
-                license.class = SUPPLEMENTARY_LICENSE_CLASS;
-                license.url = SUPPLEMENTARY_LICENSE_URL;
-                license.modification = SEARCH_SUPPLEMENTARY_MODIFICATION;
-            }
         }
-        if transport_error.is_some() {
-            license.modification = TRANSPORT_ERROR_MODIFICATION;
-        }
-        license
-    }
-}
-
-fn contains_supplementary_field(value: &Value) -> bool {
-    match value {
-        Value::Object(object) => object.iter().any(|(key, value)| {
-            matches!(
-                key.as_str(),
-                "tags" | "genres" | "ratings" | "rating" | "annotation" | "annotations" | "score"
-            ) || contains_supplementary_field(value)
-        }),
-        Value::Array(values) => values.iter().any(contains_supplementary_field),
-        _ => false,
     }
 }
 
@@ -826,7 +838,7 @@ impl MusicBrainzService {
         .bind(&final_url)
         .bind(format_timestamp(fetched_at))
         .bind(expires_at.map(format_timestamp))
-        .bind(retry_after.map(|duration| duration.as_secs_f64().ceil() as i64))
+        .bind(retry_after.map(|duration| retry_delay_seconds(duration) as i64))
         .bind(license.class)
         .bind(license.url)
         .bind(redirected)
@@ -845,7 +857,7 @@ impl MusicBrainzService {
             final_url,
             fetched_at,
             expires_at,
-            retry_after_seconds: retry_after.map(|duration| duration.as_secs_f64().ceil() as i64),
+            retry_after_seconds: retry_after.map(|duration| retry_delay_seconds(duration) as i64),
             license_class: license.class.into(),
             license_url: license.url.into(),
             redirected,
@@ -891,7 +903,7 @@ impl MusicBrainzService {
         }
 
         for attempt in 0..2 {
-            if let Some(retry_after) = self.global_retry_delay().await {
+            if let Some(retry_after) = self.global_retry_delay().await? {
                 return Err(FetchFailure::Transient {
                     message: "MusicBrainz Retry-After is active across Albums and entities".into(),
                     retry_after,
@@ -1046,13 +1058,36 @@ fn retry_after(response: &TransportResponse, now: DateTime<Utc>) -> Duration {
     let Some(value) = response.header("Retry-After") else {
         return Duration::from_secs(1);
     };
-    if let Ok(seconds) = value.trim().parse::<u64>() {
+    let value = value.trim();
+    if let Ok(seconds) = value.parse::<u64>() {
         return Duration::from_secs(seconds);
     }
-    DateTime::parse_from_rfc2822(value.trim())
-        .ok()
-        .and_then(|date| (date.with_timezone(&Utc) - now).to_std().ok())
+    parse_http_date(value, now)
+        .and_then(|date| (date - now).to_std().ok())
         .unwrap_or(Duration::from_secs(1))
+}
+
+fn parse_http_date(value: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    if let Ok(date) = DateTime::parse_from_rfc2822(value) {
+        return Some(date.with_timezone(&Utc));
+    }
+    // RFC 850 uses a two-digit year. Recipients must not interpret a date
+    // more than 50 years in the future as belonging to the current century.
+    if let Ok(date) = chrono::NaiveDateTime::parse_from_str(value, "%A, %d-%b-%y %H:%M:%S GMT") {
+        let mut date = date.and_utc();
+        if date.year() > now.year() + 50 {
+            date = date.with_year(date.year() - 100)?;
+        }
+        return Some(date);
+    }
+    if let Ok(date) = chrono::NaiveDateTime::parse_from_str(value, "%a %b %e %H:%M:%S %Y") {
+        return Some(date.and_utc());
+    }
+    None
+}
+
+pub fn retry_delay_seconds(delay: Duration) -> u64 {
+    delay.as_secs_f64().ceil().max(1.0) as u64
 }
 fn validate_mbid(value: &str) -> std::result::Result<(), String> {
     let bytes = value.as_bytes();
@@ -2533,7 +2568,7 @@ impl MusicBrainzService {
         .bind(state)
         .bind(format_timestamp(self.now()))
         .bind(error)
-        .bind(retry.map(|duration| duration.as_secs_f64().ceil() as i64))
+        .bind(retry.map(|duration| retry_delay_seconds(duration) as i64))
         .bind(run_id)
         .execute(self.pool())
         .await?;
@@ -3303,6 +3338,20 @@ mod tests {
         assert_eq!(retry_after(&response, now), Duration::from_secs(7));
         response.headers[0].1 = "Sat, 26 Dec 2026 12:00:02 GMT".into();
         assert_eq!(retry_after(&response, now), Duration::from_secs(2));
+        response.headers[0].1 = "Saturday, 26-Dec-26 12:00:02 GMT".into();
+        assert_eq!(
+            retry_after(&response, now),
+            Duration::from_secs(2),
+            "RFC 850"
+        );
+        response.headers[0].1 = "Sat Dec 26 12:00:02 2026".into();
+        assert_eq!(
+            retry_after(&response, now),
+            Duration::from_secs(2),
+            "asctime"
+        );
+        assert_eq!(retry_delay_seconds(Duration::from_millis(1900)), 2);
+        assert_eq!(retry_delay_seconds(Duration::ZERO), 1);
     }
 
     #[test]

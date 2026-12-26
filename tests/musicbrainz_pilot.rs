@@ -507,6 +507,10 @@ impl Drop for RunningApp {
 }
 
 async fn start_app(fixture: &PilotFixture, service: MusicBrainzService) -> RunningApp {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let address = listener.local_addr().unwrap();
     let state = Arc::new(AppState {
         pool: fixture.pool.clone(),
         music_dir: fixture.music_dir.clone(),
@@ -519,11 +523,11 @@ async fn start_app(fixture: &PilotFixture, service: MusicBrainzService) -> Runni
         daily_artists_cache: Arc::new(DailyArtistsCache::new()),
         mix_weights: MixWeights::default(),
         musicbrainz: Arc::new(service),
+        expected_authorities: Arc::from(vec![
+            address.to_string(),
+            format!("localhost:{}", address.port()),
+        ]),
     });
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-        .await
-        .unwrap();
-    let address = listener.local_addr().unwrap();
     let task = tokio::spawn(async move {
         axum::serve(listener, my_buddy_matt::routes::router(state))
             .await
@@ -557,17 +561,23 @@ fn http_request(
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
+    let host_header = extra_headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("host"))
+        .map(|(_, value)| (*value).to_string())
+        .unwrap_or_else(|| app.address.to_string());
     write!(
         stream,
-        "{method} {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
-        app.address
+        "{method} {path} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\n"
     )
     .unwrap();
     if let Some(content_type) = content_type {
         write!(stream, "Content-Type: {content_type}\r\n").unwrap();
     }
     for (name, value) in extra_headers {
-        write!(stream, "{name}: {value}\r\n").unwrap();
+        if !name.eq_ignore_ascii_case("host") {
+            write!(stream, "{name}: {value}\r\n").unwrap();
+        }
     }
     if let Some(body) = body {
         write!(stream, "Content-Length: {}\r\n", body.len()).unwrap();
@@ -1741,6 +1751,28 @@ async fn bare_and_cross_site_posts_are_rejected_before_any_transport() {
         "all rejected requests made zero calls"
     );
 
+    let rebinding = http_request(
+        &app,
+        "POST",
+        &path,
+        Some("application/x-www-form-urlencoded"),
+        Some(&form),
+        &[
+            ("Host", "attacker.example"),
+            ("Origin", "http://attacker.example"),
+            ("Sec-Fetch-Site", "same-origin"),
+        ],
+    );
+    assert_eq!(
+        rebinding.status, 403,
+        "matching reflected Host/Origin is not trusted"
+    );
+    assert_eq!(
+        transport.count(),
+        0,
+        "DNS rebinding attempt made zero calls"
+    );
+
     let legitimate = post_form(&app, &path, &form);
     assert_eq!(legitimate.status, 200, "{}", legitimate.body);
     assert_eq!(
@@ -1911,6 +1943,42 @@ async fn retry_after_is_global_across_albums_and_entities() {
 }
 
 #[tokio::test]
+async fn retry_after_is_reconstructed_after_service_recreation() {
+    let fixture = PilotFixture::new(false).await;
+    let (second_album, _, _) = fixture.add_second_album().await;
+    let transport = Arc::new(MockTransport::new(|request| {
+        let mut response = response(request, 503, "retry".into());
+        response.headers.push(("Retry-After".into(), "2".into()));
+        Ok(response)
+    }));
+    let clock = Arc::new(FakeClock::new());
+    let first_service = fixture.service(transport.clone(), clock.clone(), Duration::ZERO);
+    let first = first_service
+        .cache_supplementary(
+            fixture.album_id,
+            fixture.host_id,
+            SupplementaryEntity::Release,
+            RELEASE,
+            false,
+        )
+        .await;
+    assert!(matches!(first, Err(MusicBrainzError::Transient { .. })));
+    assert_eq!(transport.count(), 2);
+    drop(first_service);
+
+    let restarted_service = fixture.service(transport.clone(), clock, Duration::ZERO);
+    let restarted = restarted_service
+        .search(second_album, fixture.host_id, "Album", false)
+        .await;
+    assert!(matches!(restarted, Err(MusicBrainzError::Transient { .. })));
+    assert_eq!(
+        transport.count(),
+        2,
+        "persisted transient expiry blocks transport after restart"
+    );
+}
+
+#[tokio::test]
 async fn lucene_variants_preserve_case_and_search_license_reflects_body() {
     let fixture = PilotFixture::new(false).await;
     let transport = Arc::new(MockTransport::new(|request| {
@@ -1930,6 +1998,7 @@ async fn lucene_variants_preserve_case_and_search_license_reflects_body() {
                 request,
                 200,
                 json!({
+                    "count": 1, "offset": 0, "created": "2026-12-26T12:00:00Z",
                     "releases": [{"id": OTHER_RELEASE, "title": "Album",
                         "artist-credit": [credit(ARTIST, "Artist")]}],
                 })
@@ -1967,8 +2036,11 @@ async fn lucene_variants_preserve_case_and_search_license_reflects_body() {
     assert_ne!(rows[0].0, rows[1].0);
     let supplementary = rows.iter().find(|row| row.2.contains("AND")).unwrap();
     assert_eq!(supplementary.1, "CC-BY-NC-SA-3.0");
-    let core = rows.iter().find(|row| row.2.contains("and")).unwrap();
-    assert_eq!(core.1, CORE_LICENSE_CLASS_FOR_TEST);
+    let envelope = rows.iter().find(|row| row.2.contains("and")).unwrap();
+    assert_eq!(
+        envelope.1, "CC-BY-NC-SA-3.0",
+        "search-index envelopes are conservatively supplementary"
+    );
     let evidence =
         sqlx::query_scalar::<_, String>("SELECT evidence_json FROM musicbrainz_release_candidates")
             .fetch_all(&fixture.pool)
@@ -1986,8 +2058,6 @@ async fn lucene_variants_preserve_case_and_search_license_reflects_body() {
     );
 }
 
-const CORE_LICENSE_CLASS_FOR_TEST: &str = "CC0-1.0";
-
 #[tokio::test]
 async fn transport_errors_have_empty_raw_bodies_and_honest_provenance() {
     let fixture = PilotFixture::new(false).await;
@@ -1998,25 +2068,19 @@ async fn transport_errors_have_empty_raw_bodies_and_honest_provenance() {
         Duration::ZERO,
     );
     let result = service
-        .cache_supplementary(
-            fixture.album_id,
-            fixture.host_id,
-            SupplementaryEntity::Release,
-            RELEASE,
-            false,
-        )
+        .search(fixture.album_id, fixture.host_id, "Album", false)
         .await;
     assert!(matches!(result, Err(MusicBrainzError::Transient { .. })));
     assert_eq!(transport.count(), 2);
-    let rows = sqlx::query_as::<_, (i64, Vec<u8>, String, String, String)>(
-        "SELECT http_status, raw_body, modification, provenance_json, response_kind \
-         FROM musicbrainz_raw_responses",
+    let rows = sqlx::query_as::<_, (i64, Vec<u8>, String, String, String, String, String)>(
+        "SELECT http_status, raw_body, modification, provenance_json, response_kind, \
+                license_class, license_url FROM musicbrainz_raw_responses",
     )
     .fetch_all(&fixture.pool)
     .await
     .unwrap();
     assert_eq!(rows.len(), 2);
-    for (status, body, modification, provenance, kind) in rows {
+    for (status, body, modification, provenance, kind, license_class, license_url) in rows {
         assert_eq!(status, 0);
         assert!(
             body.is_empty(),
@@ -2024,8 +2088,14 @@ async fn transport_errors_have_empty_raw_bodies_and_honest_provenance() {
         );
         assert!(modification.contains("No HTTP response was received"));
         assert_eq!(kind, "transient");
+        assert_eq!(license_class, "NO-HTTP-RESPONSE");
+        assert!(
+            license_url.is_empty(),
+            "no content-derived license link is claimed"
+        );
         let provenance: Value = serde_json::from_str(&provenance).unwrap();
         assert_eq!(provenance["transport_error"], "mock network failure");
+        assert_eq!(provenance["license_class"], "NO-HTTP-RESPONSE");
     }
 }
 

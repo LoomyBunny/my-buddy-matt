@@ -30,6 +30,7 @@ async fn main() -> Result<()> {
         daily_artists_cache: Arc::new(routes::DailyArtistsCache::new()),
         mix_weights: mixes::MixWeights::from_env(),
         musicbrainz: Arc::new(musicbrainz::MusicBrainzService::production(pool.clone())),
+        expected_authorities: Arc::from(config.expected_authorities.clone()),
     });
 
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", config.port))
