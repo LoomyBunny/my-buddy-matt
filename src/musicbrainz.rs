@@ -1744,10 +1744,14 @@ fn observation_values(observations: &[ObservationRow], kind: IdentifierKind) -> 
         .iter()
         .filter(|observation| observation.is_valid && observation.kind() == Some(kind))
     {
-        let duplicate = if kind.is_mbid() {
+        let duplicate = if kind.is_mbid() || kind == IdentifierKind::AcoustId {
             values
                 .iter()
                 .any(|existing| existing.eq_ignore_ascii_case(&observation.value))
+        } else if kind == IdentifierKind::Isrc {
+            values
+                .iter()
+                .any(|existing| normalized_isrc(existing) == normalized_isrc(&observation.value))
         } else {
             values.contains(&observation.value)
         };
@@ -1759,24 +1763,28 @@ fn observation_values(observations: &[ObservationRow], kind: IdentifierKind) -> 
 }
 
 fn ordered_sequences(observations: &[ObservationRow], kind: IdentifierKind) -> Vec<Vec<String>> {
-    let mut by_file: BTreeMap<i64, Vec<(i64, String)>> = BTreeMap::new();
+    let mut by_namespace: BTreeMap<(i64, String, String), Vec<(i64, String)>> = BTreeMap::new();
     for observation in observations
         .iter()
         .filter(|observation| observation.is_valid && observation.kind() == Some(kind))
     {
-        by_file
-            .entry(observation.media_file_id)
+        by_namespace
+            .entry((
+                observation.media_file_id,
+                observation.tag_format.clone(),
+                observation.namespace.clone(),
+            ))
             .or_default()
             .push((observation.value_order, observation.value.clone()));
     }
-    by_file
+    by_namespace
         .into_values()
         .map(|mut values| {
             values.sort_by_key(|(order, _)| *order);
             values
                 .into_iter()
                 .map(|(_, value)| {
-                    if kind.is_mbid() {
+                    if kind.is_mbid() || kind == IdentifierKind::AcoustId {
                         value.to_ascii_lowercase()
                     } else {
                         value
@@ -1809,11 +1817,18 @@ fn track_declaration_conflicts(track: &LocalTrack) -> Vec<String> {
         IdentifierKind::Recording,
         IdentifierKind::ReleaseTrack,
         IdentifierKind::Release,
+        IdentifierKind::ReleaseGroup,
+        IdentifierKind::Work,
+        IdentifierKind::Isrc,
+        IdentifierKind::Barcode,
+        IdentifierKind::AcoustId,
+        IdentifierKind::AcoustIdFingerprint,
+        IdentifierKind::CatalogNumber,
     ] {
         let values = observation_values(&track.observations, kind);
         if values.len() > 1 {
             conflicts.push(format!(
-                "local Track {} declares conflicting {} MBIDs: {}",
+                "local Track {} declares conflicting {} identifiers: {}",
                 track.id,
                 kind.as_str(),
                 values.join(", ")
@@ -1838,6 +1853,16 @@ fn declaration_conflicts(album: &LocalAlbum) -> Vec<String> {
             "Album declares conflicting Release MBIDs: {}",
             releases.join(", ")
         ));
+    }
+    for kind in [IdentifierKind::Barcode, IdentifierKind::ReleaseGroup] {
+        let values = observation_values(&album.observations, kind);
+        if values.len() > 1 {
+            conflicts.push(format!(
+                "Album declares conflicting {} identifiers: {}",
+                kind.as_str(),
+                values.join(", ")
+            ));
+        }
     }
     let artists = ordered_sequences(&album.observations, IdentifierKind::ReleaseArtist);
     if artists.windows(2).any(|pair| pair[0] != pair[1]) {
@@ -1980,14 +2005,80 @@ fn remote_tracks(release: &Release) -> Vec<(i64, &ReleaseTrack)> {
     let mut tracks = Vec::new();
     for medium in &release.media {
         for track in &medium.tracks {
-            tracks.push((medium.position.unwrap_or(1), track));
+            tracks.push((medium.position.unwrap_or(0), track));
         }
     }
     tracks
 }
 
+fn credit_evidence_issues(credits: &[ArtistCredit], context: &str) -> Vec<String> {
+    let mut issues = Vec::new();
+    for credit in credits {
+        if let Err(error) = validate_mbid(&credit.artist.id) {
+            issues.push(format!("{context} has invalid Artist MBID: {error}"));
+        }
+    }
+    issues
+}
+
+fn recording_evidence_issues(recording: &Recording, context: &str) -> Vec<String> {
+    let mut issues = Vec::new();
+    if let Err(error) = validate_mbid(&recording.id) {
+        issues.push(format!("{context} has invalid Recording MBID: {error}"));
+    }
+    issues.extend(credit_evidence_issues(&recording.artist_credit, context));
+    for isrc in &recording.isrcs {
+        if let Err(error) = crate::metadata_tags::validate_identifier(IdentifierKind::Isrc, isrc) {
+            issues.push(format!("{context} has invalid ISRC: {error}"));
+        }
+    }
+    issues
+}
+
+fn release_evidence_issues(release: &Release) -> Vec<String> {
+    let mut issues = Vec::new();
+    if let Err(error) = validate_mbid(&release.id) {
+        issues.push(format!("Release has invalid MBID: {error}"));
+    }
+    issues.extend(credit_evidence_issues(&release.artist_credit, "Release"));
+    if let Some(barcode) = &release.barcode
+        && let Err(error) =
+            crate::metadata_tags::validate_identifier(IdentifierKind::Barcode, barcode)
+    {
+        issues.push(format!("Release has invalid barcode: {error}"));
+    }
+    let mut track_ids = HashSet::new();
+    let mut positions = HashSet::new();
+    for medium in &release.media {
+        let Some(disc) = medium.position else {
+            issues.push("Release medium is missing position evidence".into());
+            continue;
+        };
+        for track in &medium.tracks {
+            let context = format!("Release Track {}", track.id);
+            if let Err(error) = validate_mbid(&track.id) {
+                issues.push(format!("{context} has invalid MBID: {error}"));
+            }
+            if !track_ids.insert(track.id.to_ascii_lowercase()) {
+                issues.push(format!("duplicate Release Track MBID {}", track.id));
+            }
+            let Some(position) = track.position else {
+                issues.push(format!("{context} is missing position evidence"));
+                continue;
+            };
+            if !positions.insert((disc, position)) {
+                issues.push(format!("duplicate Release position {disc}/{position}"));
+            }
+            issues.extend(recording_evidence_issues(&track.recording, &context));
+            issues.extend(credit_evidence_issues(&track.artist_credit, &context));
+        }
+    }
+    issues
+}
+
 fn validate_exact_album(
     local: &LocalAlbum,
+    fetched_recordings: &HashMap<String, Recording>,
     release: &Release,
     requested_mbid: &str,
     redirected: bool,
@@ -2042,20 +2133,28 @@ fn validate_exact_album(
             barcodes.join(", ")
         ));
     }
-    if let (Some(declared), Some(remote)) = (barcodes.first(), release.barcode.as_deref())
-        && declared != remote
-    {
-        conflict = true;
-        evidence.push(format!(
-            "barcode mismatch: declared {declared}, Release has {remote}"
-        ));
+    if let Some(declared) = barcodes.first() {
+        match release.barcode.as_deref() {
+            Some(remote) if declared == remote => {}
+            Some(remote) => {
+                conflict = true;
+                evidence.push(format!(
+                    "barcode mismatch: declared {declared}, Release has {remote}"
+                ));
+            }
+            None => {
+                conflict = true;
+                evidence.push(format!(
+                    "barcode {declared} is declared locally but missing from the exact Release"
+                ));
+            }
+        }
     }
-    if let Some(declared) =
-        ordered_sequences(&local.observations, IdentifierKind::ReleaseArtist).first()
-        && *declared != credit_ids(&release.artist_credit)
-    {
-        conflict = true;
-        evidence.push("ordered Release Artist MBIDs do not match Release credits".into());
+    for declared in ordered_sequences(&local.observations, IdentifierKind::ReleaseArtist) {
+        if declared != credit_ids(&release.artist_credit) {
+            conflict = true;
+            evidence.push("ordered Release Artist MBIDs do not match Release credits".into());
+        }
     }
 
     let remote = remote_tracks(release);
@@ -2063,6 +2162,9 @@ fn validate_exact_album(
     let mut selected_by_track: HashMap<i64, Option<usize>> = HashMap::new();
     for track in &local.tracks {
         let mut issues = track_declaration_conflicts(track);
+        if track.disc_number.is_none() || track.track_number.is_none() {
+            issues.push("local Track is missing disc/track position evidence".into());
+        }
         let declared_tracks = observation_values(&track.observations, IdentifierKind::ReleaseTrack);
         let declared_recordings =
             observation_values(&track.observations, IdentifierKind::Recording);
@@ -2093,7 +2195,7 @@ fn validate_exact_album(
                 ));
             }
         } else {
-            let disc = track.disc_number.unwrap_or(1);
+            let disc = track.disc_number.unwrap_or(0);
             let matches: Vec<usize> = remote
                 .iter()
                 .enumerate()
@@ -2116,7 +2218,7 @@ fn validate_exact_album(
         selected_by_track.insert(track.id, selected);
         if let Some(index) = selected {
             let (disc, candidate) = remote[index];
-            if candidate.position != track.track_number || disc != track.disc_number.unwrap_or(1) {
+            if candidate.position != track.track_number || disc != track.disc_number.unwrap_or(0) {
                 issues.push(format!(
                     "position mismatch: local {:?}/{:?}, Release {}/{}",
                     track.disc_number,
@@ -2163,25 +2265,34 @@ fn validate_exact_album(
                     credit_names(credits)
                 ));
             }
-            if let Some(declared) =
-                ordered_sequences(&track.observations, IdentifierKind::Artist).first()
-                && *declared != credit_ids(credits)
-            {
-                issues.push("ordered Artist MBIDs do not match exact Release Track credits".into());
+            for declared in ordered_sequences(&track.observations, IdentifierKind::Artist) {
+                if declared != credit_ids(credits) {
+                    issues.push(
+                        "ordered Artist MBIDs do not match exact Release Track credits".into(),
+                    );
+                }
             }
             for declared in observation_values(&track.observations, IdentifierKind::Isrc) {
-                if !candidate
-                    .recording
-                    .isrcs
-                    .iter()
-                    .any(|remote| normalized_isrc(remote) == normalized_isrc(&declared))
-                {
+                let matches = fetched_recordings
+                    .get(&candidate.recording.id.to_ascii_lowercase())
+                    .map(|recording| {
+                        recording
+                            .isrcs
+                            .iter()
+                            .any(|remote| normalized_isrc(remote) == normalized_isrc(&declared))
+                    })
+                    .unwrap_or(false);
+                if !matches {
                     issues.push(format!(
-                        "ISRC {declared} is absent from Recording {}",
+                        "ISRC {declared} is absent from the fetched Recording {} or its ISRC evidence is missing",
                         candidate.recording.id
                     ));
                 }
             }
+            let exact_isrcs = fetched_recordings
+                .get(&candidate.recording.id.to_ascii_lowercase())
+                .map(|recording| recording.isrcs.clone())
+                .unwrap_or_else(|| candidate.recording.isrcs.clone());
             validated.push(ValidatedTrack {
                 track_id: track.id,
                 release_track_mbid: Some(candidate.id.clone()),
@@ -2197,7 +2308,7 @@ fn validate_exact_album(
                     "recording_mbid": &candidate.recording.id, "title": &candidate.title,
                     "disc": disc, "position": candidate.position, "duration_ms": remote_duration,
                     "artist_credits": credit_display(credits), "artist_mbids": credit_ids(credits),
-                    "isrcs": &candidate.recording.isrcs,
+                    "isrcs": exact_isrcs,
                 }),
             });
         } else {
@@ -2534,6 +2645,15 @@ impl MusicBrainzService {
             .load_album(album_id)
             .await?
             .ok_or_else(|| MusicBrainzError::NotFound("Album not found".into()))?;
+        let local_issues = declaration_conflicts(&album);
+        if !local_issues.is_empty() {
+            // Malformed or conflicting local evidence remains an offline conflict;
+            // never discard it and fetch a sole valid-looking survivor instead.
+            let result = validation_without_release(&album, "conflict", local_issues.join("; "));
+            self.store_verification(album_id, user_id, release_mbid.unwrap_or(""), &result, None)
+                .await?;
+            return self.load_required_verification(album_id).await;
+        }
         let declared = observation_values(&album.observations, IdentifierKind::Release);
         let existing = if release_mbid.is_none() && refresh {
             self.load_verification(album_id)
@@ -2635,7 +2755,7 @@ impl MusicBrainzService {
             }
         };
 
-        let mut entity_issues = Vec::new();
+        let mut entity_issues = release_evidence_issues(&release);
         let remote = remote_tracks(&release);
         let mut recording_ids: BTreeSet<String> = remote
             .iter()
@@ -2671,7 +2791,13 @@ impl MusicBrainzService {
                             if !recording.id.eq_ignore_ascii_case(&recording_id) {
                                 entity_issues.push(format!("Recording entity mismatch: requested {recording_id}, received {}", recording.id));
                             }
-                            if let Some((_, embedded)) = remote.iter().find(|(_, track)| {
+                            entity_issues.extend(recording_evidence_issues(
+                                &recording,
+                                &format!("Fetched Recording {recording_id}"),
+                            ));
+                            // A Recording may appear on several Release Tracks. Every
+                            // appearance must agree with the exact fetched entity.
+                            for (_, embedded) in remote.iter().filter(|(_, track)| {
                                 track.recording.id.eq_ignore_ascii_case(&recording_id)
                             }) {
                                 entity_issues
@@ -2754,6 +2880,7 @@ impl MusicBrainzService {
 
         let result = validate_exact_album(
             &album,
+            &fetched_recordings,
             &release,
             &selected,
             release_response.redirected,

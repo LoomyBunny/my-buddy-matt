@@ -58,7 +58,6 @@ impl IdentifierKind {
                 | Self::Artist
                 | Self::ReleaseArtist
                 | Self::Work
-                | Self::AcoustId
         )
     }
 }

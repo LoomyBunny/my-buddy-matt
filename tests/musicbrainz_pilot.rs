@@ -380,6 +380,51 @@ impl PilotFixture {
         (album_id, track_id, media_file_id)
     }
 
+    async fn add_track_to_album(&self, title: &str, position: i64, duration_ms: i64) -> i64 {
+        let artist_id =
+            sqlx::query_scalar::<_, i64>("SELECT album_artist_id FROM albums WHERE id = ?")
+                .bind(self.album_id)
+                .fetch_one(&self.pool)
+                .await
+                .unwrap();
+        let track_id = sqlx::query(
+            "INSERT INTO tracks (preferred_media_file_id, normalized_identity_key, title, album_id, \
+             disc_number, track_number, duration_ms) VALUES (NULL, ?, ?, ?, 1, ?, ?)",
+        )
+        .bind(format!("v1|{title}"))
+        .bind(title)
+        .bind(self.album_id)
+        .bind(position)
+        .bind(duration_ms)
+        .execute(&self.pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+        let media_file_id = sqlx::query(
+            "INSERT INTO media_files (track_id, path, file_size, modified_ns, fidelity_rank, \
+             genres_version, identifier_version) VALUES (?, ?, 1, 1, 1, 1, 1)",
+        )
+        .bind(track_id)
+        .bind(format!("{title}.flac"))
+        .execute(&self.pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+        sqlx::query("UPDATE tracks SET preferred_media_file_id = ? WHERE id = ?")
+            .bind(media_file_id)
+            .bind(track_id)
+            .execute(&self.pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO track_artists (track_id, artist_id, position) VALUES (?, ?, 0)")
+            .bind(track_id)
+            .bind(artist_id)
+            .execute(&self.pool)
+            .await
+            .unwrap();
+        track_id
+    }
+
     async fn seed_full_listen(&self) {
         let request: FullListenRequest = serde_json::from_value(json!({
             "session": {"selection": {"kind": "album", "id": self.album_id},
@@ -1878,4 +1923,308 @@ async fn transport_errors_have_empty_raw_bodies_and_honest_provenance() {
         let provenance: Value = serde_json::from_str(&provenance).unwrap();
         assert_eq!(provenance["transport_error"], "mock network failure");
     }
+}
+
+#[tokio::test]
+async fn malformed_release_declaration_blocks_selection_before_transport() {
+    let fixture = PilotFixture::new(true).await;
+    fixture
+        .add_observation(fixture.media_file_id, 7, "release", "not-a-uuid", false)
+        .await;
+    let transport = core_mock();
+    let service = fixture.service(
+        transport.clone(),
+        Arc::new(FakeClock::new()),
+        Duration::ZERO,
+    );
+    let baseline = service
+        .baseline(fixture.album_id, fixture.host_id)
+        .await
+        .unwrap();
+    assert!(
+        baseline
+            .conflicts
+            .iter()
+            .any(|issue| issue.contains("malformed"))
+    );
+    let verified = service
+        .verify(fixture.album_id, fixture.host_id, None, false)
+        .await
+        .unwrap();
+    assert_eq!(verified.state, "conflict");
+    assert_eq!(
+        transport.count(),
+        0,
+        "a valid-looking survivor is never fetched"
+    );
+}
+
+#[tokio::test]
+async fn remote_malformed_and_duplicate_track_ids_are_rejected() {
+    for (mutate, expected) in [(0, "invalid MBID"), (1, "duplicate Release Track MBID")] {
+        let fixture = PilotFixture::new(true).await;
+        let transport = Arc::new(MockTransport::new(move |request| {
+            let url = request.url.as_str();
+            if url.contains(&format!("/release/{RELEASE}")) {
+                let mut value: Value = serde_json::from_str(&release_json(
+                    RELEASE,
+                    RELEASE_TRACK,
+                    RECORDING,
+                    "Album",
+                    "Song",
+                    1,
+                    180_000,
+                    true,
+                ))
+                .unwrap();
+                if mutate == 0 {
+                    value["media"][0]["tracks"][0]["id"] = Value::String("not-a-uuid".into());
+                } else {
+                    value["media"][0]["tracks"][1]["id"] = Value::String(RELEASE_TRACK.into());
+                }
+                Ok(response(request, 200, value.to_string()))
+            } else if url.contains(&format!("/recording/{RECORDING}")) {
+                Ok(response(request, 200, recording_json(RECORDING)))
+            } else if url.contains(&format!("/artist/{ARTIST}")) {
+                Ok(response(request, 200, artist_json()))
+            } else {
+                Ok(response(request, 404, "{}".into()))
+            }
+        }));
+        let service = fixture.service(transport, Arc::new(FakeClock::new()), Duration::ZERO);
+        let verified = service
+            .verify(fixture.album_id, fixture.host_id, None, false)
+            .await
+            .unwrap();
+        assert_eq!(verified.state, "conflict");
+        assert!(
+            verified
+                .evidence
+                .iter()
+                .any(|issue| issue.contains(expected)),
+            "missing {expected:?} in {:?}",
+            verified.evidence
+        );
+    }
+}
+
+#[tokio::test]
+async fn missing_position_and_barcode_evidence_cannot_be_invented() {
+    let fixture = PilotFixture::new(true).await;
+    let transport = Arc::new(MockTransport::new(|request| {
+        let url = request.url.as_str();
+        if url.contains(&format!("/release/{RELEASE}")) {
+            let mut value: Value = serde_json::from_str(&release_json(
+                RELEASE,
+                RELEASE_TRACK,
+                RECORDING,
+                "Album",
+                "Song",
+                1,
+                180_000,
+                false,
+            ))
+            .unwrap();
+            value["media"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("position");
+            value["media"][0]["tracks"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("position");
+            value.as_object_mut().unwrap().remove("barcode");
+            Ok(response(request, 200, value.to_string()))
+        } else if url.contains(&format!("/recording/{RECORDING}")) {
+            Ok(response(request, 200, recording_json(RECORDING)))
+        } else if url.contains(&format!("/artist/{ARTIST}")) {
+            Ok(response(request, 200, artist_json()))
+        } else {
+            Ok(response(request, 404, "{}".into()))
+        }
+    }));
+    let service = fixture.service(transport, Arc::new(FakeClock::new()), Duration::ZERO);
+    let verified = service
+        .verify(fixture.album_id, fixture.host_id, None, false)
+        .await
+        .unwrap();
+    assert_eq!(verified.state, "conflict");
+    assert!(
+        verified
+            .evidence
+            .iter()
+            .any(|issue| issue.contains("missing position evidence"))
+    );
+    assert!(
+        verified
+            .evidence
+            .iter()
+            .any(|issue| issue.contains("missing from the exact Release"))
+    );
+
+    let local_fixture = PilotFixture::new(true).await;
+    sqlx::query("UPDATE tracks SET disc_number = NULL, track_number = NULL WHERE id = ?")
+        .bind(local_fixture.track_id)
+        .execute(&local_fixture.pool)
+        .await
+        .unwrap();
+    let local_service =
+        local_fixture.service(core_mock(), Arc::new(FakeClock::new()), Duration::ZERO);
+    let local = local_service
+        .verify(local_fixture.album_id, local_fixture.host_id, None, false)
+        .await
+        .unwrap();
+    assert_eq!(local.state, "conflict");
+    assert!(
+        local.tracks[0]
+            .evidence
+            .iter()
+            .any(|issue| issue.contains("local Track is missing"))
+    );
+}
+
+#[tokio::test]
+async fn isrc_validation_uses_the_fetched_recording_not_embedded_omissions() {
+    let fixture = PilotFixture::new(true).await;
+    let transport = Arc::new(MockTransport::new(|request| {
+        let url = request.url.as_str();
+        if url.contains(&format!("/release/{RELEASE}")) {
+            let mut value: Value = serde_json::from_str(&release_json(
+                RELEASE,
+                RELEASE_TRACK,
+                RECORDING,
+                "Album",
+                "Song",
+                1,
+                180_000,
+                false,
+            ))
+            .unwrap();
+            value["media"][0]["tracks"][0]["recording"]["isrcs"] = json!([]);
+            Ok(response(request, 200, value.to_string()))
+        } else if url.contains(&format!("/recording/{RECORDING}")) {
+            Ok(response(request, 200, recording_json(RECORDING)))
+        } else if url.contains(&format!("/artist/{ARTIST}")) {
+            Ok(response(request, 200, artist_json()))
+        } else {
+            Ok(response(request, 404, "{}".into()))
+        }
+    }));
+    let service = fixture.service(transport, Arc::new(FakeClock::new()), Duration::ZERO);
+    let verified = service
+        .verify(fixture.album_id, fixture.host_id, None, false)
+        .await
+        .unwrap();
+    assert_eq!(verified.state, "confirmed", "{:?}", verified.evidence);
+    assert!(
+        verified.tracks[0]
+            .core_fields
+            .iter()
+            .any(|field| field.label == "isrcs" && field.value.contains(ISRC))
+    );
+
+    let missing_fixture = PilotFixture::new(true).await;
+    let missing_transport = Arc::new(MockTransport::new(|request| {
+        let url = request.url.as_str();
+        if url.contains(&format!("/release/{RELEASE}")) {
+            Ok(response(
+                request,
+                200,
+                release_json(
+                    RELEASE,
+                    RELEASE_TRACK,
+                    RECORDING,
+                    "Album",
+                    "Song",
+                    1,
+                    180_000,
+                    false,
+                ),
+            ))
+        } else if url.contains(&format!("/recording/{RECORDING}")) {
+            let mut value: Value = serde_json::from_str(&recording_json(RECORDING)).unwrap();
+            value["isrcs"] = json!([]);
+            Ok(response(request, 200, value.to_string()))
+        } else if url.contains(&format!("/artist/{ARTIST}")) {
+            Ok(response(request, 200, artist_json()))
+        } else {
+            Ok(response(request, 404, "{}".into()))
+        }
+    }));
+    let missing_service = missing_fixture.service(
+        missing_transport,
+        Arc::new(FakeClock::new()),
+        Duration::ZERO,
+    );
+    let missing = missing_service
+        .verify(
+            missing_fixture.album_id,
+            missing_fixture.host_id,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing.state, "conflict");
+    assert!(
+        missing.tracks[0]
+            .evidence
+            .iter()
+            .any(|issue| issue.contains("ISRC evidence is missing"))
+    );
+}
+
+#[tokio::test]
+async fn every_repeated_recording_appearance_is_compared() {
+    let fixture = PilotFixture::new(true).await;
+    fixture.add_track_to_album("Changed", 2, 1000).await;
+    let transport = Arc::new(MockTransport::new(|request| {
+        let url = request.url.as_str();
+        if url.contains(&format!("/release/{RELEASE}")) {
+            let mut value: Value = serde_json::from_str(&release_json(
+                RELEASE,
+                RELEASE_TRACK,
+                RECORDING,
+                "Album",
+                "Song",
+                1,
+                180_000,
+                true,
+            ))
+            .unwrap();
+            let second = &mut value["media"][0]["tracks"][1];
+            second["id"] = Value::String(OTHER_RELEASE_TRACK.into());
+            second["position"] = json!(2);
+            second["title"] = Value::String("Changed".into());
+            second["length"] = json!(1000);
+            second["recording"]["id"] = Value::String(RECORDING.into());
+            second["recording"]["title"] = Value::String("Changed".into());
+            second["recording"]["length"] = json!(1000);
+            Ok(response(request, 200, value.to_string()))
+        } else if url.contains(&format!("/recording/{RECORDING}")) {
+            Ok(response(request, 200, recording_json(RECORDING)))
+        } else if url.contains(&format!("/artist/{ARTIST}")) {
+            Ok(response(request, 200, artist_json()))
+        } else {
+            Ok(response(request, 404, "{}".into()))
+        }
+    }));
+    let service = fixture.service(transport, Arc::new(FakeClock::new()), Duration::ZERO);
+    let verified = service
+        .verify(fixture.album_id, fixture.host_id, None, false)
+        .await
+        .unwrap();
+    assert_eq!(verified.state, "conflict");
+    assert!(
+        verified
+            .evidence
+            .iter()
+            .any(|issue| issue.contains("Recording title differs between lookups"))
+    );
+    assert!(
+        verified
+            .evidence
+            .iter()
+            .any(|issue| issue.contains("Recording length differs between lookups"))
+    );
 }
