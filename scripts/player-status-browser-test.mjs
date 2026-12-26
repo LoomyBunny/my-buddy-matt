@@ -495,6 +495,58 @@ try {
   assert.equal(state.toggle, "Retry");
   assert.equal(state.toggleDisabled, false);
 
+  await execute(`
+    const status = document.getElementById("player-status");
+    const error = document.getElementById("player-error");
+    status.textContent = "Playback error — " + "Second Track with an exceptionally long title ".repeat(8);
+    error.textContent = "The Track file could not be loaded. ".repeat(12) + "Retry after restoring the Media File.";
+    error.hidden = false;
+    document.getElementById("player").scrollTop = 0;
+    return true;
+  `);
+  const errorLayout = await execute(`
+    const player = document.getElementById("player");
+    const playerRect = player.getBoundingClientRect();
+    const toggleRect = document.getElementById("player-toggle").getBoundingClientRect();
+    return {
+      clientWidth: player.clientWidth,
+      scrollWidth: player.scrollWidth,
+      height: playerRect.height,
+      top: playerRect.top,
+      bottom: playerRect.bottom,
+      viewportWidth: window.innerWidth,
+      viewportHeight: window.innerHeight,
+      mainPadding: parseFloat(getComputedStyle(document.getElementById("content")).paddingBottom),
+      toggleTop: toggleRect.top,
+      toggleBottom: toggleRect.bottom,
+      scrollHeight: player.scrollHeight,
+      clientHeight: player.clientHeight
+    };
+  `);
+  assert.ok(errorLayout.scrollWidth <= errorLayout.clientWidth + 1, JSON.stringify(errorLayout));
+  assert.ok(errorLayout.top >= -1 && errorLayout.bottom <= errorLayout.viewportHeight + 1, JSON.stringify(errorLayout));
+  assert.ok(errorLayout.height <= 300, JSON.stringify(errorLayout));
+  assert.ok(errorLayout.mainPadding + 1 >= errorLayout.height, JSON.stringify(errorLayout));
+  assert.ok(errorLayout.toggleTop >= errorLayout.top - 1 && errorLayout.toggleBottom <= errorLayout.bottom + 1, JSON.stringify(errorLayout));
+  const scrolledError = await execute(`
+    const player = document.getElementById("player");
+    player.scrollTop = player.scrollHeight;
+    const playerRect = player.getBoundingClientRect();
+    const errorRect = document.getElementById("player-error").getBoundingClientRect();
+    return {
+      scrollTop: player.scrollTop,
+      errorTop: errorRect.top,
+      errorBottom: errorRect.bottom,
+      playerTop: playerRect.top,
+      playerBottom: playerRect.bottom
+    };
+  `);
+  assert.ok(scrolledError.scrollTop > 0, JSON.stringify({ errorLayout, scrolledError }));
+  assert.ok(
+    scrolledError.errorTop >= scrolledError.playerTop - 1 && scrolledError.errorBottom <= scrolledError.playerBottom + 1,
+    JSON.stringify(scrolledError),
+  );
+
   const outbound = await execute(`
     return performance.getEntriesByType("resource")
       .map((entry) => entry.name)
