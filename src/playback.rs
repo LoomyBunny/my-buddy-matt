@@ -125,9 +125,9 @@ struct SessionMetadataRequest {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SelectionRequest {
-    kind: SelectionKind,
-    id: i64,
+pub struct SelectionRequest {
+    pub kind: SelectionKind,
+    pub id: i64,
 }
 
 impl FullListenRequest {
@@ -161,6 +161,11 @@ impl FullListenRequest {
         )?;
         self.session.started_at = normalize_timestamp(&self.session.started_at, "started_at")?;
         self.crossed_at = normalize_timestamp(&self.crossed_at, "crossed_at")?;
+        if self.crossed_at < self.session.started_at {
+            return Err(PlaybackError::BadRequest(
+                "crossed_at cannot be earlier than the Session's started_at".to_string(),
+            ));
+        }
         Ok(())
     }
 }
@@ -654,6 +659,57 @@ pub struct PlaybackSessionResponse {
     pub full_listens: Vec<FullListenResponse>,
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct PlaybackSessionsPage {
+    pub sessions: Vec<PlaybackSessionResponse>,
+    pub next_cursor: Option<String>,
+    pub has_more: bool,
+    pub limit: i64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct FullListensPage {
+    pub full_listens: Vec<FullListenResponse>,
+    pub next_cursor: Option<String>,
+    pub has_more: bool,
+    pub limit: i64,
+}
+
+#[derive(Clone, Debug)]
+struct RecentCursor {
+    full_listen_id: i64,
+    crossed_at: String,
+}
+
+fn encode_recent_cursor(full_listen_id: i64) -> String {
+    format!("v1.{full_listen_id}")
+}
+
+async fn decode_recent_cursor(
+    pool: &SqlitePool,
+    user_id: i64,
+    value: &str,
+) -> Result<RecentCursor, PlaybackError> {
+    let full_listen_id = value
+        .strip_prefix("v1.")
+        .and_then(|id| id.parse::<i64>().ok())
+        .filter(|id| *id > 0)
+        .ok_or_else(|| PlaybackError::BadRequest("invalid pagination cursor".to_string()))?;
+    let crossed_at = sqlx::query_scalar::<_, String>(
+        "SELECT crossed_at FROM track_full_listens WHERE user_id = ? AND id = ?",
+    )
+    .bind(user_id)
+    .bind(full_listen_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|error| internal(error, "failed to validate Recent pagination cursor"))?
+    .ok_or_else(|| PlaybackError::BadRequest("invalid pagination cursor".to_string()))?;
+    Ok(RecentCursor {
+        full_listen_id,
+        crossed_at,
+    })
+}
+
 async fn session_response(
     pool: &SqlitePool,
     user_id: i64,
@@ -725,29 +781,63 @@ fn validate_limit(limit: i64) -> Result<(), PlaybackError> {
     }
 }
 
+/// Return one explicit keyset page of Recent Sessions. The cursor identifies
+/// the last returned Full Listen; its timestamp and ID form the same ordering
+/// key used by the query, so ties cannot duplicate or skip Sessions.
 pub async fn recent_sessions(
     pool: &SqlitePool,
     user_id: i64,
     limit: i64,
-) -> Result<Vec<PlaybackSessionResponse>, PlaybackError> {
+    cursor: Option<&str>,
+) -> Result<PlaybackSessionsPage, PlaybackError> {
     validate_limit(limit)?;
-    let sql = format!(
-        "{SESSION_SELECT} WHERE ps.user_id = ? AND EXISTS ( \
+    let cursor = match cursor {
+        Some(value) => Some(decode_recent_cursor(pool, user_id, value).await?),
+        None => None,
+    };
+    let mut sql = format!(
+        "WITH recent_sessions AS ({SESSION_SELECT} WHERE ps.user_id = ? AND EXISTS ( \
            SELECT 1 FROM track_full_listens fl \
            WHERE fl.user_id = ps.user_id AND fl.session_id = ps.id \
-         ) ORDER BY latest_full_listen_at DESC, latest_full_listen_id DESC LIMIT ?"
+         )) SELECT * FROM recent_sessions"
     );
-    let rows = sqlx::query_as::<_, PlaybackSessionRow>(&sql)
-        .bind(user_id)
-        .bind(limit)
+    if cursor.is_some() {
+        sql.push_str(
+            " WHERE (latest_full_listen_at < ? OR (latest_full_listen_at = ? \
+             AND latest_full_listen_id < ?))",
+        );
+    }
+    sql.push_str(" ORDER BY latest_full_listen_at DESC, latest_full_listen_id DESC LIMIT ?");
+    let mut query = sqlx::query_as::<_, PlaybackSessionRow>(&sql).bind(user_id);
+    if let Some(cursor) = &cursor {
+        query = query
+            .bind(&cursor.crossed_at)
+            .bind(&cursor.crossed_at)
+            .bind(cursor.full_listen_id);
+    }
+    let mut rows = query
+        .bind(limit + 1)
         .fetch_all(pool)
         .await
         .map_err(|error| internal(error, "failed to query Recent Playback Sessions"))?;
+    let has_more = rows.len() > limit as usize;
+    rows.truncate(limit as usize);
+    let next_cursor = if has_more {
+        rows.last()
+            .map(|row| encode_recent_cursor(row.latest_full_listen_id))
+    } else {
+        None
+    };
     let mut sessions = Vec::with_capacity(rows.len());
     for row in rows {
         sessions.push(session_response(pool, user_id, row).await?);
     }
-    Ok(sessions)
+    Ok(PlaybackSessionsPage {
+        sessions,
+        next_cursor,
+        has_more,
+        limit,
+    })
 }
 
 pub async fn recent_session(
@@ -776,19 +866,43 @@ pub async fn recent_full_listens(
     pool: &SqlitePool,
     user_id: i64,
     limit: i64,
-) -> Result<Vec<FullListenResponse>, PlaybackError> {
+    cursor: Option<&str>,
+) -> Result<FullListensPage, PlaybackError> {
     validate_limit(limit)?;
-    let sql = format!(
-        "{FULL_LISTEN_SELECT} WHERE fl.user_id = ? \
-         ORDER BY fl.crossed_at DESC, fl.id DESC LIMIT ?"
-    );
-    let rows = sqlx::query_as::<_, FullListenRow>(&sql)
-        .bind(user_id)
-        .bind(limit)
+    let cursor = match cursor {
+        Some(value) => Some(decode_recent_cursor(pool, user_id, value).await?),
+        None => None,
+    };
+    let mut sql = format!("{FULL_LISTEN_SELECT} WHERE fl.user_id = ?");
+    if cursor.is_some() {
+        sql.push_str(" AND (fl.crossed_at < ? OR (fl.crossed_at = ? AND fl.id < ?))");
+    }
+    sql.push_str(" ORDER BY fl.crossed_at DESC, fl.id DESC LIMIT ?");
+    let mut query = sqlx::query_as::<_, FullListenRow>(&sql).bind(user_id);
+    if let Some(cursor) = &cursor {
+        query = query
+            .bind(&cursor.crossed_at)
+            .bind(&cursor.crossed_at)
+            .bind(cursor.full_listen_id);
+    }
+    let mut rows = query
+        .bind(limit + 1)
         .fetch_all(pool)
         .await
         .map_err(|error| internal(error, "failed to query Full Listens"))?;
-    Ok(rows.into_iter().map(FullListenResponse::from_row).collect())
+    let has_more = rows.len() > limit as usize;
+    rows.truncate(limit as usize);
+    let next_cursor = if has_more {
+        rows.last().map(|row| encode_recent_cursor(row.id))
+    } else {
+        None
+    };
+    Ok(FullListensPage {
+        full_listens: rows.into_iter().map(FullListenResponse::from_row).collect(),
+        next_cursor,
+        has_more,
+        limit,
+    })
 }
 
 #[derive(Serialize)]

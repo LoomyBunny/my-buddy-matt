@@ -1,0 +1,200 @@
+# Playback Session, Full Listen, Recent, and local recommendation API
+
+This is the contract consumed by the player (#15) and Recent/dashboard (#16). The domain invariants are defined in `GLOSSARY.md` and `docs/adr/0007-session-scoped-full-listens-and-fixed-auto-play.md`.
+
+All routes currently act as the default Host User. Timestamps in requests are RFC 3339; the API normalizes them to UTC with millisecond precision (for example, `2026-12-25T10:00:00.000Z`). Client-generated Session and Track Playback IDs must contain 1–128 ASCII letters, digits, `-`, `_`, `.`, or `:`.
+
+## Persistence and migration
+
+Migration `0007_playback_sessions.sql` drops `play_events` and creates:
+
+- `playback_sessions`: the original manual selection, starting Track and Track Playback ID, start/creation timestamps, and an idempotency fingerprint.
+- `track_full_listens`: one row per `(user_id, track_playback_id)`, with Track/Album/Media File audit snapshots, library and reported durations, accumulated listening evidence, position, first-crossing time, recording time, and request fingerprint.
+
+Raw history is deliberately deleted, not converted into synthetic Sessions. Library rows, saved Mixes, immutable Mix Track snapshots, and Enrichment are preserved. A Session is inserted in the same transaction as its first qualifying Full Listen; there is no operation that stores an empty Session. Track Skips and nonqualifying playback are not stored. There is no server-persisted active Playback Queue table.
+
+## Record a Full Listen
+
+```http
+PUT /api/playback-sessions/{session_id}/track-playbacks/{track_playback_id}/full-listen
+Content-Type: application/json
+```
+
+```json
+{
+  "session": {
+    "selection": { "kind": "album", "id": 42 },
+    "starting_track_id": 100,
+    "starting_track_playback_id": "01JYZ7M4E6M4F8Y3N7Y6Z6Q7XK",
+    "started_at": "2026-12-25T09:00:00Z"
+  },
+  "track_id": 101,
+  "duration_ms": 240000,
+  "listened_ms": 120000,
+  "position_ms": 125000,
+  "crossed_at": "2026-12-25T09:02:00Z"
+}
+```
+
+`selection.kind` is `track`, `album`, or `mix`.
+
+- A Track selection must select the starting Track.
+- An Album selection must exist and contain the starting Track.
+- A Mix selection must belong to the User, and the starting Track must be a member of its immutable snapshot.
+- `track_id` is the Track that earned this Full Listen. It can differ from the starting Track for auto-play. Reusing the starting Track Playback ID for a different Track is a conflict.
+- `duration_ms` is the player-reported media duration and is retained as audit evidence. Validation uses the Library duration when it is positive, otherwise the reported duration. The qualifying threshold is `ceil(duration_ms / 2)`; `duration_source` records which duration was used.
+- `listened_ms` is accumulated actual media content heard, excluding pauses, buffering, and seeks. Repeated passages count. `position_ms` is the final media position and cannot exceed the reported duration.
+- `crossed_at` is the first qualifying crossing for this Track Playback and cannot be earlier than `started_at`. The server preserves that first value; browser accumulation and seek exclusion are player responsibilities (#15).
+
+Responses:
+
+- `201 Created` when the Full Listen and, if necessary, its Session are stored.
+- `200 OK` for an identical retry, returning the original row and original `crossed_at` without adding a row.
+- `400 Bad Request` for malformed IDs, timestamps, evidence, or selection/context mismatches.
+- `404 Not Found` for a missing or unplayable Track, Album, or Mix.
+- `409 Conflict` when a Track Playback ID already earned a Full Listen with a different Session or evidence, or a Session ID is reused with different manual-start metadata. Changing `crossed_at`, `listened_ms`, or other fingerprinted evidence on a retry is therefore rejected rather than overwriting the first crossing.
+- `422 Unprocessable Entity` with error code `full_listen_threshold_not_met` when the evidence is below the qualifying threshold. No empty Session is stored.
+
+The response contains `id`, `session_id`, `track_playback_id`, a Track DTO, `duration_ms`, `reported_duration_ms`, `duration_source`, `listened_ms`, `position_ms`, `crossed_at`, `recorded_at`, `is_autoplay`, `mix_id`, and `counts_toward_mix`. `is_autoplay` is derived by comparing the Track Playback ID with the Session's starting Track Playback ID. `counts_toward_mix` is true only when the Session selected that Mix and the listened Track belongs to its snapshot.
+
+A distinct Track Playback can earn another Full Listen for the same Track; callback retries cannot.
+
+## Save a Mix Candidate independently
+
+```http
+POST /api/mix-candidates/save
+Content-Type: application/json
+
+{ "generation_key": "2026-12-26:discovery:...", "track_id": 100 }
+```
+
+The Track must belong to the still-available ephemeral Candidate. The first save stores the immutable Mix and all Mix Track snapshots and returns `201` with `{ "mix_id", "generation_key", "created": true }`. An idempotent retry returns `200`, the same Mix ID, and `created: false`. Invalid, stale, cross-User, or non-member requests return `400`.
+
+This operation is separate from Full Listen submission. It requires no raw `started` event and creates neither a Playback Session nor a Full Listen.
+
+## Recent and audit queries
+
+### Grouped Sessions
+
+```http
+GET /api/playback-sessions?limit=25&cursor=v1.123
+GET /api/playback-sessions/{session_id}
+```
+
+The list returns only Sessions with at least one Full Listen, ordered by latest `crossed_at` descending and then latest Full Listen ID descending. `limit` defaults to 25 and must be 1–100. `cursor` is optional and opaque; pass back `next_cursor` unchanged. Do not construct cursors from Session IDs.
+
+```json
+{
+  "sessions": [
+    {
+      "id": "client-session-id",
+      "selection": { "kind": "album", "id": 42, "title": "Album", "url": "/albums/42" },
+      "starting_track": { "id": 100, "title": "Start", "artist_names": "Artist", "url": "/tracks/100" },
+      "starting_track_playback_id": "start-playback-id",
+      "started_at": "2026-12-25T09:00:00.000Z",
+      "created_at": "2026-12-25T09:02:00.000Z",
+      "latest_full_listen_at": "2026-12-25T09:20:00.000Z",
+      "full_listen_count": 3,
+      "autoplay_full_listen_count": 2,
+      "full_listens": []
+    }
+  ],
+  "next_cursor": "v1.123",
+  "has_more": true,
+  "limit": 25
+}
+```
+
+Each Session's `full_listens` array is ordered by `crossed_at`, then Full Listen ID. It includes only qualifying Tracks, so a skipped starting Track is absent while the original Album/Mix and starting-Track metadata remain intact. `autoplay_full_listen_count` counts qualifying Track Playbacks other than the starting one. `next_cursor` is null and `has_more` is false at exhaustion. Keyset pagination uses both timestamp and Full Listen ID, so equal timestamps do not cause duplicates or omissions. Continue until `has_more` is false; there is no silent 100-Session history cap.
+
+The single-Session route returns the same Session object or `404`.
+
+### Flat Full Listen audit feed
+
+```http
+GET /api/full-listens?limit=25&cursor=v1.123
+```
+
+This uses the same limit/cursor rules and returns:
+
+```json
+{
+  "full_listens": [],
+  "next_cursor": null,
+  "has_more": false,
+  "limit": 25
+}
+```
+
+Rows are ordered by `crossed_at` descending and ID descending. Recent rendering should consume the grouped Session query above, not flatten this audit feed.
+
+### Listening aggregates
+
+- `GET /api/tracks/{id}/listening-stats` and `GET /api/albums/{id}/listening-stats` derive count, first/last Full Listen, and summed listening evidence from `track_full_listens`. First-ever milestones use `MIN(crossed_at)`; no raw callback flag is stored.
+- `GET /api/mixes/{id}/play-stats` counts only Full Listens whose Session selected that Mix and whose Track belongs to that Mix. Outside listens and unrelated post-Mix recommendations add zero. Two qualifying member Tracks produce `Mix +2`.
+- Popular 30, Popular 90, Deep Cuts, Discovery, recency windows, and genre profiles all read these Full Listen rows, never raw callback counts.
+
+## Stateless local recommendations
+
+```http
+POST /api/recommendations/local
+Content-Type: application/json
+```
+
+```json
+{
+  "selection": { "kind": "mix", "id": 42 },
+  "current_track_id": 100,
+  "exclude_track_ids": [100, 101, 102],
+  "limit": null
+}
+```
+
+- `selection` and `current_track_id` follow the same context rules as Session creation. The current/starting Track must be playable (have a Preferred Media File).
+- `exclude_track_ids` defaults to empty and must contain positive Track IDs. Duplicates are collapsed; unknown IDs are harmless. The server always excludes the current Track and the entire selected Track/Album/Mix context in addition to this list, preventing context/recommendation repeats even if the client omits an ID.
+- `limit` must be a positive integer or null. Null or omission returns the complete post-context ordering in one response; there is no arbitrary maximum or `MIX_SIZE` truncation. A finite limit is applied after ranking, so it returns a prefix of the complete ordering for the same local inputs.
+- Only playable Library Tracks are returned. Invalid input returns `400`; a missing context or unplayable/missing current Track returns `404`.
+
+The response is:
+
+```json
+{
+  "tracks": [
+    {
+      "id": 103,
+      "title": "Next Track",
+      "artist_names": "Artist",
+      "album_id": 43,
+      "album_title": "Next Album",
+      "duration_ms": 240000,
+      "url": "/tracks/103",
+      "audio_url": "/tracks/103/audio",
+      "album_placeholder_svg": "<svg …>",
+      "score": 0.73,
+      "score_display": "0.730"
+    }
+  ],
+  "returned_count": 1,
+  "total_matching": 1,
+  "exhausted": true,
+  "ranking_profile": {
+    "name": "local-mix-v1",
+    "theme": "rock",
+    "history_window": "all_time",
+    "ranking_date": "2026-12-26",
+    "anchor_track_id": 100
+  }
+}
+```
+
+`total_matching` is the number of playable, non-excluded Tracks before applying `limit`. `exhausted` is true when every matching Track was returned, including the empty case; it is false when a finite limit leaves more Tracks. Track DTOs are in queue order and include all metadata and the direct audio URL needed by the player.
+
+The `local-mix-v1` profile uses only local SQLite state: the existing all-time Full Listen genre profile, all-time Full Listen count/recency, configured genre/history/sonic/diversity weights, and greedy adjacent sonic transitions with Artist/Album penalties. The current Track anchors the first transition. Recency is evaluated at UTC midnight on `ranking_date`, and Track ID is the deterministic tie-breaker, so identical local state and configuration produce identical ordering and scores throughout that UTC day. The endpoint performs no outbound calls and writes no Session, Full Listen, Candidate, or Queue state.
+
+### Fixed client-held Queue procedure for #15
+
+1. At manual Session start, form the selected Track, ordered Album, or saved Mix context on the client.
+2. Call this endpoint once with the manual selection, starting/current Track, all context/already-queued Track IDs in `exclude_track_ids`, and `limit: null` to retrieve the complete post-context ordering.
+3. Append that response unchanged after the context. Do not call recommendations again after later Full Listens and do not lazily re-rank or replace Tracks. Stop at the end of the fixed client-held Queue; an empty/exhausted response means there are no more eligible Tracks.
+
+The server deliberately does not store this active Queue.

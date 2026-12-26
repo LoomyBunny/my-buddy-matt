@@ -85,6 +85,7 @@ pub fn router(state: Arc<AppState>) -> Router {
             put(record_full_listen),
         )
         .route("/api/full-listens", get(list_full_listens))
+        .route("/api/recommendations/local", post(local_recommendations))
         .route("/api/mix-candidates/save", post(save_mix_candidate))
         .route(
             "/api/tracks/:id/listening-stats",
@@ -1062,24 +1063,27 @@ fn not_found() -> Response {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RecentQuery {
     limit: Option<i64>,
+    cursor: Option<String>,
 }
 
 impl RecentQuery {
     fn limit(&self) -> i64 {
-        self.limit.unwrap_or(100)
+        self.limit.unwrap_or(25)
     }
 }
 
 async fn list_playback_sessions(
     State(state): State<Arc<AppState>>,
     Query(query): Query<RecentQuery>,
-) -> Result<Json<Vec<playback::PlaybackSessionResponse>>, Response> {
+) -> Result<Json<playback::PlaybackSessionsPage>, Response> {
     let host = load_host(&state.pool).await?;
-    let sessions = playback::recent_sessions(&state.pool, host.id, query.limit())
-        .await
-        .map_err(playback::error_response)?;
+    let sessions =
+        playback::recent_sessions(&state.pool, host.id, query.limit(), query.cursor.as_deref())
+            .await
+            .map_err(playback::error_response)?;
     Ok(Json(sessions))
 }
 
@@ -1120,12 +1124,51 @@ async fn record_full_listen(
 async fn list_full_listens(
     State(state): State<Arc<AppState>>,
     Query(query): Query<RecentQuery>,
-) -> Result<Json<Vec<playback::FullListenResponse>>, Response> {
+) -> Result<Json<playback::FullListensPage>, Response> {
     let host = load_host(&state.pool).await?;
-    let full_listens = playback::recent_full_listens(&state.pool, host.id, query.limit())
-        .await
-        .map_err(playback::error_response)?;
+    let full_listens =
+        playback::recent_full_listens(&state.pool, host.id, query.limit(), query.cursor.as_deref())
+            .await
+            .map_err(playback::error_response)?;
     Ok(Json(full_listens))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LocalRecommendationRequest {
+    selection: playback::SelectionRequest,
+    current_track_id: i64,
+    #[serde(default)]
+    exclude_track_ids: Vec<i64>,
+    limit: Option<i64>,
+}
+
+async fn local_recommendations(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<LocalRecommendationRequest>,
+) -> Result<Json<mixes::LocalRecommendationResponse>, Response> {
+    let host = load_host(&state.pool).await?;
+    let selection = match request.selection.kind {
+        playback::SelectionKind::Track => {
+            mixes::RecommendationSelection::Track(request.selection.id)
+        }
+        playback::SelectionKind::Album => {
+            mixes::RecommendationSelection::Album(request.selection.id)
+        }
+        playback::SelectionKind::Mix => mixes::RecommendationSelection::Mix(request.selection.id),
+    };
+    let response = mixes::local_recommendations(
+        &state.pool,
+        host.id,
+        &state.mix_weights,
+        selection,
+        request.current_track_id,
+        &request.exclude_track_ids,
+        request.limit,
+    )
+    .await
+    .map_err(mix_error_response)?;
+    Ok(Json(response))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1343,6 +1386,7 @@ async fn import_enrichment(
 fn mix_error_response(error: mixes::MixError) -> Response {
     match error {
         mixes::MixError::Invalid(message) => (StatusCode::BAD_REQUEST, message).into_response(),
+        mixes::MixError::NotFound(message) => (StatusCode::NOT_FOUND, message).into_response(),
         mixes::MixError::Internal(error) => internal_error(error, "Mix request failed"),
     }
 }

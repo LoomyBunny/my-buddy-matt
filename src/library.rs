@@ -405,7 +405,7 @@ async fn persist_media_file(
         }
 
         // A changed identity is a new insertion for deduplication purposes.
-        // Remove only the old Media File row; its Track and Play Events remain.
+        // Remove only the old Media File row; its Track and Full Listens remain.
         sqlx::query("DELETE FROM media_files WHERE id = ?")
             .bind(media_file_id)
             .execute(&mut **tx)

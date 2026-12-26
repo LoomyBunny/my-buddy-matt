@@ -245,6 +245,35 @@ fn put_full_listen(
     )
 }
 
+fn local_recommendation_body(
+    selection_kind: &str,
+    selection_id: i64,
+    current_track_id: i64,
+    exclude_track_ids: &[i64],
+    limit: Option<i64>,
+) -> String {
+    serde_json::json!({
+        "selection": { "kind": selection_kind, "id": selection_id },
+        "current_track_id": current_track_id,
+        "exclude_track_ids": exclude_track_ids,
+        "limit": limit,
+    })
+    .to_string()
+}
+
+fn post_local_recommendation(port: u16, body: &str) -> std::io::Result<HttpResponse> {
+    http_post_json(port, "/api/recommendations/local", body)
+}
+
+fn recommendation_ids(response: &serde_json::Value) -> Vec<i64> {
+    response["tracks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|track| track["id"].as_i64().unwrap())
+        .collect()
+}
+
 fn http_request(
     port: u16,
     method: &str,
@@ -1322,8 +1351,14 @@ async fn full_listen_api_is_validated_idempotent_and_derives_aggregates() {
         .unwrap();
 
     assert_eq!(app.get("/api/play-events").status, 404);
-    assert_eq!(app.get("/api/playback-sessions").body, "[]");
-    assert_eq!(app.get("/api/full-listens").body, "[]");
+    let empty_sessions: serde_json::Value =
+        serde_json::from_str(&app.get("/api/playback-sessions").body).unwrap();
+    assert_eq!(empty_sessions["sessions"], serde_json::json!([]));
+    assert_eq!(empty_sessions["next_cursor"], serde_json::Value::Null);
+    let empty_full_listens: serde_json::Value =
+        serde_json::from_str(&app.get("/api/full-listens").body).unwrap();
+    assert_eq!(empty_full_listens["full_listens"], serde_json::json!([]));
+    assert_eq!(empty_full_listens["next_cursor"], serde_json::Value::Null);
 
     let below_threshold =
         manual_track_full_listen_body(track_id, "empty-playback", "2026-12-25T10:00:00Z", 249, 500);
@@ -1351,6 +1386,29 @@ async fn full_listen_api_is_validated_idempotent_and_derives_aggregates() {
             .unwrap()
             .status,
         400
+    );
+    let backdated = full_listen_body(
+        track_id,
+        "track",
+        track_id,
+        track_id,
+        "backdated-playback",
+        "2026-12-25T10:00:00Z",
+        "2026-12-25T09:59:59Z",
+        250,
+        500,
+    );
+    assert_eq!(
+        put_full_listen(
+            app.port,
+            "backdated-session",
+            "backdated-playback",
+            &backdated
+        )
+        .unwrap()
+        .status,
+        400,
+        "a Full Listen cannot cross before its Session started"
     );
     let negative = manual_track_full_listen_body(
         track_id,
@@ -1395,10 +1453,9 @@ async fn full_listen_api_is_validated_idempotent_and_derives_aggregates() {
 
     let retry = put_full_listen(app.port, "session-1", "playback-1", &first_body).unwrap();
     assert_eq!(retry.status, 200, "{}", retry.body);
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&retry.body).unwrap()["id"],
-        first_id
-    );
+    let retry_json: serde_json::Value = serde_json::from_str(&retry.body).unwrap();
+    assert_eq!(retry_json["id"], first_id);
+    assert_eq!(retry_json["crossed_at"], "2026-12-25T10:00:00.000Z");
 
     let mut changed = serde_json::from_str::<serde_json::Value>(&first_body).unwrap();
     changed["listened_ms"] = serde_json::json!(300);
@@ -1406,6 +1463,19 @@ async fn full_listen_api_is_validated_idempotent_and_derives_aggregates() {
         put_full_listen(app.port, "session-1", "playback-1", &changed.to_string()).unwrap();
     assert_eq!(duplicate.status, 409);
     assert!(duplicate.body.contains("id_conflict"));
+    let mut changed_crossing = serde_json::from_str::<serde_json::Value>(&first_body).unwrap();
+    changed_crossing["crossed_at"] = serde_json::json!("2026-12-25T10:00:01Z");
+    let duplicate_crossing = put_full_listen(
+        app.port,
+        "session-1",
+        "playback-1",
+        &changed_crossing.to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        duplicate_crossing.status, 409,
+        "a retry must not overwrite the first-crossing timestamp"
+    );
     let different_session =
         put_full_listen(app.port, "session-2", "playback-1", &first_body).unwrap();
     assert_eq!(different_session.status, 409);
@@ -1494,8 +1564,9 @@ async fn full_listen_api_is_validated_idempotent_and_derives_aggregates() {
     assert_eq!(album_stats["full_listen_count"], 3);
     assert_eq!(album_stats["listened_ms"], 1050);
 
-    let sessions: Vec<serde_json::Value> =
+    let session_page: serde_json::Value =
         serde_json::from_str(&app.get("/api/playback-sessions").body).unwrap();
+    let sessions = session_page["sessions"].as_array().unwrap();
     assert_eq!(sessions.len(), 2);
     assert_eq!(sessions[0]["id"], "session-2");
     assert_eq!(sessions[1]["id"], "session-1");
@@ -1699,8 +1770,9 @@ fn manual_rescan_reconciles_library_and_retains_full_listens() {
     );
 
     let full_listens_response = app.get("/api/full-listens");
-    let full_listens: Vec<serde_json::Value> =
+    let full_listen_page: serde_json::Value =
         serde_json::from_str(&full_listens_response.body).unwrap();
+    let full_listens = full_listen_page["full_listens"].as_array().unwrap();
     assert!(full_listens.iter().any(|full_listen| {
         full_listen["track"]["id"].as_i64() == Some(old_track_id)
             && full_listen["track"]["media_file_path"].as_str() == Some("b.flac")
@@ -2652,8 +2724,9 @@ async fn mix_candidate_save_is_separate_and_mix_plays_are_session_scoped() {
         4
     );
 
-    let sessions: Vec<serde_json::Value> =
+    let session_page: serde_json::Value =
         serde_json::from_str(&app.get("/api/playback-sessions").body).unwrap();
+    let sessions = session_page["sessions"].as_array().unwrap();
     assert_eq!(sessions.len(), 2);
     assert_eq!(sessions[0]["id"], "outside-session");
     assert_eq!(sessions[1]["id"], "mix-session");
@@ -3529,4 +3602,405 @@ fn player_status_markup_and_album_track_triggers_expose_identity() {
     assert_play_triggers_expose_identity(&track_fragment.body);
     assert!(!track_fragment.body.contains("id=\"player-status\""));
     assert!(!track_fragment.body.contains("<footer id=\"player\""));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_recommendations_are_deterministic_complete_and_explicitly_exhausted() {
+    let fixture = TestFixture::new();
+    for index in 0..5 {
+        write_tagged_flac_with_genres(
+            &fixture.music_dir.join(format!("track{index}.flac")),
+            &format!("Track {index}"),
+            &format!("Artist {index}"),
+            &format!("Album {index}"),
+            &["Rock"],
+        );
+    }
+    let app = TestApp::start(&fixture.data_dir, &fixture.music_dir);
+    app.wait_until_scan_completed();
+    let pool = app_database(&fixture.data_dir).await;
+    let mut ids = Vec::new();
+    for index in 0..5 {
+        ids.push(track_id_by_title(&pool, &format!("Track {index}")).await);
+    }
+
+    // A heard Track remains recommendable; local recommendations are not a
+    // Discovery-eligibility query. This also gives the ranker local history.
+    let heard_duration =
+        sqlx::query_scalar::<_, i64>("SELECT duration_ms FROM tracks WHERE id = ?")
+            .bind(ids[4])
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let heard_at = rfc3339_days_ago(1);
+    let heard_body = manual_track_full_listen_body(
+        ids[4],
+        "recommendation-history-playback",
+        &heard_at,
+        heard_duration,
+        heard_duration,
+    );
+    assert_eq!(
+        put_full_listen(
+            app.port,
+            "recommendation-history-session",
+            "recommendation-history-playback",
+            &heard_body,
+        )
+        .unwrap()
+        .status,
+        201
+    );
+    let sessions_before = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM playback_sessions")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+    let limited_body = local_recommendation_body("track", ids[0], ids[0], &[ids[1]], Some(2));
+    let limited_response = post_local_recommendation(app.port, &limited_body).unwrap();
+    assert_eq!(limited_response.status, 200, "{}", limited_response.body);
+    let limited: serde_json::Value = serde_json::from_str(&limited_response.body).unwrap();
+    assert_eq!(limited["returned_count"], 2);
+    assert_eq!(limited["total_matching"], 3);
+    assert_eq!(limited["exhausted"], false);
+    assert_eq!(limited["ranking_profile"]["name"], "local-mix-v1");
+    assert_eq!(limited["ranking_profile"]["history_window"], "all_time");
+    assert_eq!(
+        limited["ranking_profile"]["anchor_track_id"].as_i64(),
+        Some(ids[0])
+    );
+    let limited_ids = recommendation_ids(&limited);
+    assert_eq!(limited_ids.len(), 2);
+    assert!(!limited_ids.contains(&ids[0]));
+    assert!(!limited_ids.contains(&ids[1]));
+    assert_eq!(
+        limited_ids
+            .iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        2,
+        "recommendations must not repeat Tracks"
+    );
+
+    let retry = post_local_recommendation(app.port, &limited_body).unwrap();
+    assert_eq!(retry.status, 200);
+    let retry_json: serde_json::Value = serde_json::from_str(&retry.body).unwrap();
+    assert_eq!(
+        retry_json, limited,
+        "identical local inputs on the same UTC day must be deterministic"
+    );
+    assert_eq!(recommendation_ids(&retry_json), limited_ids);
+
+    let complete_body = local_recommendation_body("track", ids[0], ids[0], &[ids[1]], None);
+    let complete_response = post_local_recommendation(app.port, &complete_body).unwrap();
+    assert_eq!(complete_response.status, 200, "{}", complete_response.body);
+    let complete: serde_json::Value = serde_json::from_str(&complete_response.body).unwrap();
+    assert_eq!(complete["returned_count"], 3);
+    assert_eq!(complete["total_matching"], 3);
+    assert_eq!(complete["exhausted"], true);
+    let complete_ids = recommendation_ids(&complete);
+    assert_eq!(complete_ids.len(), 3);
+    assert!(complete_ids.contains(&ids[4]));
+    assert_eq!(
+        &complete_ids[..2],
+        limited_ids.as_slice(),
+        "a limited response must be a prefix of the complete Session-start ordering"
+    );
+    assert_eq!(
+        complete_ids
+            .iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        3
+    );
+    for track in complete["tracks"].as_array().unwrap() {
+        assert!(track["duration_ms"].as_i64().unwrap() > 0);
+        assert!(
+            track["album_placeholder_svg"]
+                .as_str()
+                .unwrap()
+                .contains("<svg")
+        );
+        let audio_url = track["audio_url"].as_str().unwrap();
+        assert_eq!(app.get(audio_url).status, 200, "DTO must be playable");
+        assert_eq!(
+            track["url"].as_str().unwrap(),
+            format!("/tracks/{}", track["id"].as_i64().unwrap())
+        );
+    }
+
+    let complete_retry = post_local_recommendation(app.port, &complete_body).unwrap();
+    let complete_retry_json: serde_json::Value =
+        serde_json::from_str(&complete_retry.body).unwrap();
+    assert_eq!(complete_retry_json, complete);
+    assert_eq!(recommendation_ids(&complete_retry_json), complete_ids);
+
+    let exhausted_body = local_recommendation_body("track", ids[0], ids[0], &ids[1..], None);
+    let exhausted_response = post_local_recommendation(app.port, &exhausted_body).unwrap();
+    assert_eq!(exhausted_response.status, 200);
+    let exhausted: serde_json::Value = serde_json::from_str(&exhausted_response.body).unwrap();
+    assert_eq!(exhausted["tracks"], serde_json::json!([]));
+    assert_eq!(exhausted["returned_count"], 0);
+    assert_eq!(exhausted["total_matching"], 0);
+    assert_eq!(exhausted["exhausted"], true);
+
+    for body in [
+        local_recommendation_body("track", ids[0], ids[0], &[], Some(0)),
+        local_recommendation_body("track", ids[0], ids[0], &[], Some(-1)),
+        local_recommendation_body("track", ids[0], ids[0], &[0], None),
+        local_recommendation_body("track", ids[1], ids[0], &[], None),
+    ] {
+        assert_eq!(
+            post_local_recommendation(app.port, &body).unwrap().status,
+            400,
+            "invalid recommendation input must be rejected: {body}"
+        );
+    }
+    let missing = local_recommendation_body("track", 999999, 999999, &[], None);
+    assert_eq!(
+        post_local_recommendation(app.port, &missing)
+            .unwrap()
+            .status,
+        404
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM playback_sessions")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        sessions_before,
+        "stateless recommendations must not persist Sessions or a Queue"
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name LIKE '%queue%'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap(),
+        0
+    );
+    pool.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_recommendations_validate_and_exclude_album_and_mix_contexts() {
+    let fixture = TestFixture::new();
+    for (file, title, album) in [
+        ("a1.flac", "Album One", "Shared Album"),
+        ("a2.flac", "Album Two", "Shared Album"),
+        ("b1.flac", "Other One", "Other Album"),
+        ("c1.flac", "Third One", "Third Album"),
+    ] {
+        write_tagged_flac_with_genres(
+            &fixture.music_dir.join(file),
+            title,
+            "Context Artist",
+            album,
+            &["Jazz"],
+        );
+    }
+    let app = TestApp::start(&fixture.data_dir, &fixture.music_dir);
+    app.wait_until_scan_completed();
+    let pool = app_database(&fixture.data_dir).await;
+    let album_one = track_id_by_title(&pool, "Album One").await;
+    let album_two = track_id_by_title(&pool, "Album Two").await;
+    let other_one = track_id_by_title(&pool, "Other One").await;
+    let third_one = track_id_by_title(&pool, "Third One").await;
+    let album_id = sqlx::query_scalar::<_, i64>("SELECT album_id FROM tracks WHERE id = ?")
+        .bind(album_one)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+    let album_body = local_recommendation_body("album", album_id, album_one, &[], None);
+    let album_response = post_local_recommendation(app.port, &album_body).unwrap();
+    assert_eq!(album_response.status, 200, "{}", album_response.body);
+    let album_page: serde_json::Value = serde_json::from_str(&album_response.body).unwrap();
+    let album_ids = recommendation_ids(&album_page);
+    assert_eq!(album_page["total_matching"], 2);
+    assert_eq!(album_page["exhausted"], true);
+    assert!(!album_ids.contains(&album_one));
+    assert!(
+        !album_ids.contains(&album_two),
+        "the server must exclude the whole selected Album even without client exclusions"
+    );
+    assert!(album_ids.contains(&other_one) && album_ids.contains(&third_one));
+
+    let wrong_album = local_recommendation_body("album", album_id, other_one, &[], None);
+    assert_eq!(
+        post_local_recommendation(app.port, &wrong_album)
+            .unwrap()
+            .status,
+        400
+    );
+    let missing_album = local_recommendation_body("album", 999999, album_one, &[], None);
+    assert_eq!(
+        post_local_recommendation(app.port, &missing_album)
+            .unwrap()
+            .status,
+        404
+    );
+
+    let user_id = host_user_id(&pool).await;
+    let mix_id = 9001;
+    sqlx::query(
+        "INSERT INTO mixes (\
+           id, user_id, mix_type, theme, generation_key, selection_inputs_json, weights_json\
+         ) VALUES (?, ?, 'discovery', 'jazz', 'recommendation-context-mix', '{}', '{}')",
+    )
+    .bind(mix_id)
+    .bind(user_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    for (position, track_id) in [(0, album_one), (1, album_two)] {
+        sqlx::query(
+            "INSERT INTO mix_tracks (\
+               mix_id, position, track_id, score, snapshot_title, snapshot_artist_names, \
+               snapshot_album_title, snapshot_genres_display, snapshot_duration_ms\
+             ) SELECT ?, ?, id, 0.0, title, 'Snapshot Artist', 'Snapshot Album', 'jazz', duration_ms \
+             FROM tracks WHERE id = ?",
+        )
+        .bind(mix_id)
+        .bind(position)
+        .bind(track_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    let mix_body = local_recommendation_body("mix", mix_id, album_one, &[], None);
+    let mix_response = post_local_recommendation(app.port, &mix_body).unwrap();
+    assert_eq!(mix_response.status, 200, "{}", mix_response.body);
+    let mix_page: serde_json::Value = serde_json::from_str(&mix_response.body).unwrap();
+    let mix_ids = recommendation_ids(&mix_page);
+    assert_eq!(mix_page["total_matching"], 2);
+    assert!(!mix_ids.contains(&album_one) && !mix_ids.contains(&album_two));
+    assert!(mix_ids.contains(&other_one) && mix_ids.contains(&third_one));
+
+    let wrong_mix = local_recommendation_body("mix", mix_id, other_one, &[], None);
+    assert_eq!(
+        post_local_recommendation(app.port, &wrong_mix)
+            .unwrap()
+            .status,
+        400
+    );
+    let missing_mix = local_recommendation_body("mix", 999999, album_one, &[], None);
+    assert_eq!(
+        post_local_recommendation(app.port, &missing_mix)
+            .unwrap()
+            .status,
+        404
+    );
+    pool.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recent_queries_use_explicit_cursor_pagination_beyond_one_hundred() {
+    let fixture = TestFixture::new();
+    copy_fixture(&fixture.music_dir, "track.flac", "song.flac");
+    let app = TestApp::start(&fixture.data_dir, &fixture.music_dir);
+    app.wait_until_scan_completed();
+    let pool = app_database(&fixture.data_dir).await;
+    let user_id = host_user_id(&pool).await;
+    let track_id = track_id_by_title(&pool, "Title flac").await;
+    let start = chrono::DateTime::parse_from_rfc3339("2026-12-25T00:00:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    for index in 0..205_i64 {
+        // Pair timestamps to exercise the Full Listen ID tie-breaker too.
+        let crossed_at = (start + chrono::Duration::seconds(index / 2))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        insert_full_listen_at(&pool, user_id, track_id, &crossed_at, 600, 1000).await;
+    }
+
+    let default_page: serde_json::Value =
+        serde_json::from_str(&app.get("/api/playback-sessions").body).unwrap();
+    assert_eq!(default_page["limit"], 25);
+    assert_eq!(default_page["sessions"].as_array().unwrap().len(), 25);
+    assert_eq!(default_page["has_more"], true);
+
+    let mut cursor = None::<String>;
+    let mut page_sizes = Vec::new();
+    let mut session_ids = Vec::new();
+    loop {
+        let path = match &cursor {
+            Some(cursor) => format!("/api/playback-sessions?limit=100&cursor={cursor}"),
+            None => "/api/playback-sessions?limit=100".to_string(),
+        };
+        let response = app.get(&path);
+        assert_eq!(response.status, 200, "{}", response.body);
+        let page: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        let sessions = page["sessions"].as_array().unwrap();
+        page_sizes.push(sessions.len());
+        session_ids.extend(
+            sessions
+                .iter()
+                .map(|session| session["id"].as_str().unwrap().to_string()),
+        );
+        if page["has_more"].as_bool().unwrap() {
+            cursor = Some(page["next_cursor"].as_str().unwrap().to_string());
+        } else {
+            assert!(page["next_cursor"].is_null());
+            break;
+        }
+    }
+    assert_eq!(page_sizes, vec![100, 100, 5]);
+    assert_eq!(session_ids.len(), 205);
+    assert_eq!(
+        session_ids
+            .iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        205,
+        "keyset pagination must not duplicate or skip Sessions, including timestamp ties"
+    );
+    assert_eq!(
+        session_ids.first().map(String::as_str),
+        Some("fixture-session-205")
+    );
+
+    let mut cursor = None::<String>;
+    let mut full_listen_ids = Vec::new();
+    loop {
+        let path = match &cursor {
+            Some(cursor) => format!("/api/full-listens?limit=100&cursor={cursor}"),
+            None => "/api/full-listens?limit=100".to_string(),
+        };
+        let response = app.get(&path);
+        assert_eq!(response.status, 200, "{}", response.body);
+        let page: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        full_listen_ids.extend(
+            page["full_listens"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|full_listen| full_listen["id"].as_i64().unwrap()),
+        );
+        if page["has_more"].as_bool().unwrap() {
+            cursor = Some(page["next_cursor"].as_str().unwrap().to_string());
+        } else {
+            assert!(page["next_cursor"].is_null());
+            break;
+        }
+    }
+    assert_eq!(full_listen_ids.len(), 205);
+    assert_eq!(
+        full_listen_ids
+            .iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        205
+    );
+
+    for path in [
+        "/api/playback-sessions?cursor=v1.not-a-number",
+        "/api/playback-sessions?cursor=v1.999999",
+        "/api/playback-sessions?limit=101",
+        "/api/full-listens?cursor=v1.999999",
+    ] {
+        assert_eq!(app.get(path).status, 400, "invalid query: {path}");
+    }
+    pool.close().await;
 }
