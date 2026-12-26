@@ -21,6 +21,7 @@ from datetime import datetime, timedelta, timezone
 ROOT = Path(__file__).resolve().parent.parent
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 ELEMENT_KEY = "element-6066-11e4-a52e-4f735466cecf"
+TAB = "\ue004"
 SPACE = "\ue00d"
 
 
@@ -303,12 +304,15 @@ class Browser:
         element = self.element(selector)
         request_json(f"{self.session}/element/{element}/click", "POST", {})
 
-    def send_keys(self, selector, text):
-        element = self.element(selector)
+    def key_chord(self, *keys):
+        actions = [{"type": "keyDown", "value": key} for key in keys]
+        actions.extend(
+            {"type": "keyUp", "value": key} for key in reversed(keys)
+        )
         request_json(
-            f"{self.session}/element/{element}/value",
+            f"{self.session}/actions",
             "POST",
-            {"text": text, "value": list(text)},
+            {"actions": [{"type": "key", "id": "keyboard", "actions": actions}]},
         )
 
     def set_window_size(self, width, height=800):
@@ -598,8 +602,18 @@ def exercise_browser(browser, app, data_dir, album_id, tracks):
     # Native disclosures are keyboard operable and retain ascending Full Listen
     # order, including post-Album/Mix recommendations under the original pick.
     track_summary = ".recent-session[data-session-id='browser-track-session'] summary"
+    track_link = ".recent-session[data-session-id='browser-track-session'] h3 a"
     assert not card_by_id(recent_cards(browser), "browser-track-session")["open"]
-    browser.send_keys(track_summary, SPACE)
+    browser.execute("document.querySelector(arguments[0]).focus();", track_link)
+    browser.key_chord(TAB)
+    wait_until(
+        lambda: browser.execute(
+            "return document.activeElement === document.querySelector(arguments[0]);",
+            track_summary,
+        ),
+        "keyboard focus on Full Listen disclosure",
+    )
+    browser.key_chord(SPACE)
     wait_until(
         lambda: card_by_id(recent_cards(browser), "browser-track-session")["open"],
         "keyboard Full Listen disclosure",
@@ -632,7 +646,7 @@ def exercise_browser(browser, app, data_dir, album_id, tracks):
     mark_player(browser)
     browser.click(".recent-pagination a[rel='next']")
     wait_until(
-        lambda: browser.execute("return location.pathname === '/recent' && location.search.includes('cursor='');")
+        lambda: browser.execute("return location.pathname === '/recent' && location.search.includes('cursor=');")
         and len(recent_cards(browser)) == 8,
         "second Recent Session page",
     )
@@ -834,7 +848,7 @@ def main():
                 "geckodriver readiness",
                 timeout=30,
             )
-            browser = Browser(driver_port, firefox)
+            browser = Browser(driver_port, os.environ.get("FIREFOX"))
             exercise_browser(browser, app, data_dir, album_id, tracks)
             print(
                 "Recent Sessions browser acceptance passed: empty states, manual "
