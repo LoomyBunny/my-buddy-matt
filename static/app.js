@@ -264,7 +264,7 @@
       return {
         volume: normalizeVolume(parsed.volume),
         muted: parsed.muted,
-        lastNonZeroVolume: lastNonZero > 0 ? lastNonZero : 100,
+        lastNonZeroVolume: clampVolume(lastNonZero) > 0 ? lastNonZero : 100,
       };
     } catch (error) {
       return null;
@@ -288,10 +288,18 @@
 
   function syncVolumeControls() {
     var exactVolume = normalizeVolume(audio.volume * 100);
+    if (clampVolume(exactVolume) === 0) {
+      // The slider has whole-percent steps. A native or restored value that
+      // rounds to its zero endpoint must be real silence before it is shown
+      // or persisted, rather than an audible fraction behind a zero slider.
+      audio.volume = 0;
+      audio.muted = true;
+      exactVolume = 0;
+    }
     var sliderVolume = clampVolume(exactVolume);
     var displayedVolume = formatVolume(exactVolume);
     var muted = audio.muted || audio.volume === 0;
-    if (audio.volume > 0) {
+    if (exactVolume > 0) {
       lastNonZeroVolume = exactVolume;
     }
     if (volumeSlider) {
@@ -334,7 +342,7 @@
       }
       next = clampVolume(next);
       var current = normalizeVolume(audio.volume * 100);
-      if (current > 0) {
+      if (clampVolume(current) > 0) {
         lastNonZeroVolume = current;
       }
       audio.volume = next / 100;
@@ -351,12 +359,13 @@
     muteToggle.addEventListener("click", function () {
       var current = normalizeVolume(audio.volume * 100);
       if (audio.muted || audio.volume === 0) {
-        var restored = lastNonZeroVolume > 0 ? lastNonZeroVolume : 100;
+        var restored =
+          clampVolume(lastNonZeroVolume) > 0 ? lastNonZeroVolume : 100;
         audio.volume = restored / 100;
         audio.muted = false;
         lastNonZeroVolume = restored;
       } else {
-        if (current > 0) {
+        if (clampVolume(current) > 0) {
           lastNonZeroVolume = current;
         }
         audio.muted = true;
@@ -367,10 +376,6 @@
   }
 
   audio.addEventListener("volumechange", function () {
-    if (audio.volume === 0 && !audio.muted) {
-      audio.muted = true;
-      return;
-    }
     syncVolumeControls();
     persistVolumePreference();
   });

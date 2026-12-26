@@ -261,7 +261,10 @@ class Browser:
 
 def assert_volume(browser, volume, muted):
     state = browser.volume_state()
-    assert abs(state["volume"] - volume / 100) < 0.001, state
+    if volume == 0:
+        assert state["volume"] == 0, state
+    else:
+        assert abs(state["volume"] - volume / 100) < 0.001, state
     assert state["muted"] is muted, state
     assert state["slider"] == str(volume), state
     expected_output = f"{volume}%" + (" (muted)" if muted else "")
@@ -365,46 +368,59 @@ def exercise_volume_browser(browser, base_url, counter):
     browser.click("#player-mute")
     assert_volume(browser, 23, False)
 
+    # A native value that rounds to slider zero is silence, not an audible
+    # fractional volume hidden behind a zero slider. Unmute still restores the
+    # last audible nonzero volume rather than the rejected fractional value.
     browser.execute(
         "const audio = document.getElementById('player-audio');"
         "audio.volume = 0.004; audio.muted = false;"
     )
     wait_until(
-        lambda: browser.volume_state()["valueText"] == "0.4 percent",
-        "fractional native volume",
+        lambda: browser.volume_state()["volume"] == 0
+        and browser.volume_state()["muted"],
+        "native zero volume synchronization",
     )
-    state = browser.volume_state()
-    assert abs(state["volume"] - 0.004) < 0.0001, state
-    assert not state["muted"] and state["slider"] == "0", state
-    assert state["output"] == "0.4%" and state["pressed"] == "false", state
+    assert_volume(browser, 0, True)
     wait_until(
-        lambda: 0 < browser.execute(
-            "return JSON.parse(localStorage.getItem('my-buddy-matt:volume')).volume"
-        ) < 1,
-        "fractional volume persistence",
+        lambda: browser.execute(
+            "const preference = JSON.parse(localStorage.getItem('my-buddy-matt:volume'));"
+            "return preference.volume === 0 && preference.muted;"
+        ),
+        "native zero volume persistence",
     )
     browser.click("#player-mute")
-    state = browser.volume_state()
-    assert abs(state["volume"] - 0.004) < 0.0001 and state["muted"], state
-    assert state["output"] == "0.4% (muted)" and state["pressed"] == "true", state
-    browser.click("#player-mute")
-    state = browser.volume_state()
-    assert abs(state["volume"] - 0.004) < 0.0001 and not state["muted"], state
-    browser.refresh()
-    state = browser.volume_state()
-    assert abs(state["volume"] - 0.004) < 0.0001 and not state["muted"], state
-    assert state["slider"] == "0" and state["valueText"] == "0.4 percent", state
+    assert_volume(browser, 23, False)
 
     browser.execute(
         "const audio = document.getElementById('player-audio');"
         "audio.volume = 0.00001; audio.muted = false;"
     )
     wait_until(
-        lambda: browser.volume_state()["valueText"] == "<0.01 percent",
-        "very low native volume",
+        lambda: browser.volume_state()["volume"] == 0
+        and browser.volume_state()["muted"],
+        "very low native volume synchronization",
     )
-    state = browser.volume_state()
-    assert state["output"] == "<0.01%" and not state["muted"], state
+    assert_volume(browser, 0, True)
+    browser.click("#player-mute")
+    assert_volume(browser, 23, False)
+
+    browser.execute(
+        "localStorage.setItem('my-buddy-matt:volume', arguments[0])",
+        json.dumps({"volume": 0.4, "muted": False, "lastNonZeroVolume": 65}),
+    )
+    browser.refresh()
+    assert_volume(browser, 0, True)
+    browser.click("#player-mute")
+    assert_volume(browser, 65, False)
+
+    browser.execute(
+        "localStorage.setItem('my-buddy-matt:volume', arguments[0])",
+        json.dumps({"volume": 0, "muted": True, "lastNonZeroVolume": 0.4}),
+    )
+    browser.refresh()
+    assert_volume(browser, 0, True)
+    browser.click("#player-mute")
+    assert_volume(browser, 100, False)
 
     browser.execute("window.__originalPlayer = document.getElementById('player')")
     browser.set_window_size(375, 480)
