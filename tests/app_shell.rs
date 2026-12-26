@@ -1825,6 +1825,11 @@ fn player_volume_controls_are_available_before_selection_and_outside_htmx_swaps(
         )
     );
     assert!(page.body.contains(">Mute</button>"));
+    assert!(
+        page.body
+            .contains("id=\"player-skip\" type=\"button\" aria-label=\"Skip Track\" disabled")
+    );
+    assert!(page.body.contains(">Skip Track</button>"));
 
     let volume_start = page
         .body
@@ -1846,6 +1851,7 @@ fn player_volume_controls_are_available_before_selection_and_outside_htmx_swaps(
     let fragment = app.get("/library/fragment");
     assert_eq!(fragment.status, 200);
     assert!(!fragment.body.contains("id=\"player-volume\""));
+    assert!(!fragment.body.contains("id=\"player-skip\""));
     assert!(!fragment.body.contains("<footer id=\"player\""));
 
     for path in ["/mixes", "/recent"] {
@@ -1858,6 +1864,7 @@ fn player_volume_controls_are_available_before_selection_and_outside_htmx_swaps(
         assert_eq!(htmx_fragment.status, 200);
         assert!(!htmx_fragment.body.contains("<footer id=\"player\""));
         assert!(!htmx_fragment.body.contains("id=\"player-volume\""));
+        assert!(!htmx_fragment.body.contains("id=\"player-skip\""));
     }
     assert_eq!(app.get("/static/app.js").status, 200);
     assert_eq!(app.get("/static/styles.css").status, 200);
@@ -2447,6 +2454,14 @@ async fn mixes_page_renders_four_candidates_and_saves_nothing_before_play() {
 
     // Every playable candidate button carries its identity and generation key.
     assert_play_triggers_expose_identity(&page.body);
+    assert_eq!(
+        count_occurrences(
+            &page.body,
+            "class=\"track-play context-play\" data-play-mix data-mix-generation-key="
+        ),
+        4,
+        "every non-empty Candidate needs a dedicated Mix-context control"
+    );
     assert!(page.body.contains("data-track-artists=\"Alpha Artist\""));
     assert!(page.body.contains("data-track-album=\"Alpha Album\""));
     assert!(page.body.contains("data-track-artists=\"Beta Artist\""));
@@ -2750,6 +2765,12 @@ async fn mix_candidate_save_is_separate_and_mix_plays_are_session_scoped() {
     assert!(detail.body.contains(&format!("Saved Mix #{mix_id}")));
     assert!(detail.body.contains("immutable snapshot"));
     assert!(detail.body.contains("data-mix-play-count=\"2\""));
+    assert!(
+        detail
+            .body
+            .contains(&format!("data-play-mix data-mix-id=\"{mix_id}\""))
+    );
+    assert_play_triggers_expose_identity(&detail.body);
     assert!(detail.body.contains("Alpha Song"));
     assert!(detail.body.contains("Beta Song"));
     assert!(!detail.body.contains("Gamma Song"));
@@ -3420,6 +3441,14 @@ fn artist_grid_and_headers_render_deterministic_placeholders_and_player_metadata
 
     let javascript = app.get("/static/app.js");
     assert!(javascript.body.contains("data-album-placeholder"));
+    assert!(javascript.body.contains("/api/recommendations/local"));
+    assert!(javascript.body.contains("limit: null"));
+    assert!(javascript.body.contains("/full-listen"));
+    assert!(javascript.body.contains("/api/mix-candidates/save"));
+    assert!(
+        !javascript.body.contains("/api/play-events"),
+        "the player must not emit the superseded raw Play Event stream"
+    );
     assert!(
         !javascript.body.contains("function placeholderHash"),
         "the browser should consume server SVG rather than duplicate Unicode logic"
@@ -3527,6 +3556,12 @@ fn player_status_markup_and_album_track_triggers_expose_identity() {
     assert_eq!(dashboard.status, 200);
     assert!(dashboard.body.contains("data-playback-state=\"idle\""));
     assert!(dashboard.body.contains("id=\"player-status\""));
+    assert!(dashboard.body.contains("id=\"player-skip\""));
+    assert!(
+        dashboard
+            .body
+            .contains("aria-label=\"Skip Track\" disabled")
+    );
     assert!(dashboard.body.contains("role=\"status\""));
     assert!(dashboard.body.contains("aria-live=\"polite\""));
     assert!(dashboard.body.contains("aria-atomic=\"true\""));
@@ -3571,6 +3606,20 @@ fn player_status_markup_and_album_track_triggers_expose_identity() {
             .contains("data-track-artists=\"Artist One, Artist Two\"")
     );
     assert!(album_page.body.contains("data-track-album=\"Album flac\""));
+    let album_id = album_href
+        .strip_prefix("/albums/")
+        .expect("Album path should contain its ID");
+    assert!(album_page.body.contains("data-play-album"));
+    assert!(
+        album_page
+            .body
+            .contains(&format!("data-album-id=\"{album_id}\""))
+    );
+    assert_eq!(
+        count_occurrences(&album_page.body, "data-play-track"),
+        1,
+        "the individual Track button must remain a Track-only selection"
+    );
     assert_eq!(
         count_occurrences(&album_page.body, "<footer id=\"player\""),
         1
@@ -3592,6 +3641,8 @@ fn player_status_markup_and_album_track_triggers_expose_identity() {
             .contains("data-track-artists=\"Artist One, Artist Two\"")
     );
     assert!(track_page.body.contains("data-track-album=\"Album flac\""));
+    assert!(!track_page.body.contains("data-play-album"));
+    assert!(!track_page.body.contains("data-play-mix"));
     assert_eq!(
         count_occurrences(&track_page.body, "<footer id=\"player\""),
         1
