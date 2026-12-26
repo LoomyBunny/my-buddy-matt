@@ -1,0 +1,59 @@
+# syntax=docker/dockerfile:1
+
+# BuildKit variant of Dockerfile with persistent Cargo caches. Apart from the
+# explicitly copied final binary, cache mount contents never enter an image.
+# TARGETPLATFORM keeps architecture-specific targets separate during
+# multi-platform builds.
+FROM rust:1-bookworm AS dependencies
+
+ARG TARGETPLATFORM
+WORKDIR /build
+
+COPY Cargo.toml Cargo.lock ./
+RUN mkdir -p src \
+    && printf 'fn main() {}\n' > src/main.rs
+RUN --mount=type=cache,id=my-buddy-matt-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=my-buddy-matt-cargo-git,target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,id=my-buddy-matt-target-$TARGETPLATFORM,target=/build/target,sharing=locked \
+    cargo build --release --locked \
+    && cargo clean --release -p my-buddy-matt \
+    && test ! -e target/release/my-buddy-matt
+
+FROM dependencies AS application
+
+ARG TARGETPLATFORM
+WORKDIR /build
+
+# Inherit the manifests and dependency-stage ordering. These real inputs are
+# ordinary layers, never cache mounts, so every embedded input invalidates the
+# application build. Cleaning only this package first prevents a persistent
+# target cache from treating older source mtimes as fresh.
+COPY migrations ./migrations
+COPY templates ./templates
+COPY static ./static
+COPY src ./src
+
+# Copy the real binary out of the target cache mount into the stage filesystem.
+# The runtime stage has no access to the dependency stage or its placeholder.
+RUN --mount=type=cache,id=my-buddy-matt-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=my-buddy-matt-cargo-git,target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,id=my-buddy-matt-target-$TARGETPLATFORM,target=/build/target,sharing=locked \
+    cargo clean --release -p my-buddy-matt \
+    && cargo build --release --locked \
+    && mkdir -p /out \
+    && cp target/release/my-buddy-matt /out/my-buddy-matt
+
+FROM debian:bookworm-slim AS runtime
+
+RUN mkdir -p /data /music
+
+COPY --from=application /out/my-buddy-matt /usr/local/bin/my-buddy-matt
+
+ENV MUSIC_DIR=/music \
+    DATA_DIR=/data \
+    PORT=8080
+
+VOLUME ["/data"]
+EXPOSE 8080
+
+ENTRYPOINT ["/usr/local/bin/my-buddy-matt"]

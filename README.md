@@ -84,6 +84,10 @@ node scripts/player-status-browser-test.mjs
 Set `BIN`, `FIREFOX` (an absolute executable path), `GECKODRIVER`, or `FFMPEG`
 to override the default tool locations.
 
+See [Container build caching](docs/container-builds.md) for fast incremental
+Docker builds, optional BuildKit cache mounts, and the repeatable cache
+verification workflow.
+
 ### Container smoke test
 
 Builds the image and verifies the empty-library page, the read-only music mount,
