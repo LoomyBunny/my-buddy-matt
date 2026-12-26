@@ -47,6 +47,8 @@
           data-track-id="{{ track.id }}"
           data-track-url="{{ track.track_url }}"
           data-track-title="{{ track.title }}"
+          data-track-artists="{{ track.artist_names }}"
+          data-track-album="{{ track.album_title }}"
           data-track-duration-ms="{{ track.duration_ms }}"
           data-mix-generation-key="{{ candidate.generation_key }}">Play</button>
         <a href="/tracks/{{ track.id }}" hx-get="/tracks/{{ track.id }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">{{ track.title }}</a>

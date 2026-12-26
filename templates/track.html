@@ -13,7 +13,7 @@
         <h2>{{ track.title }}</h2>
         {% if available %}
         <p class="track-actions">
-          <button type="button" class="track-play" data-play-track data-track-id="{{ track.id }}" data-track-url="/tracks/{{ track.id }}/audio" data-track-title="{{ track.title }}" data-track-duration-ms="{{ track.duration_ms }}">Play Track</button>
+          <button type="button" class="track-play" data-play-track data-track-id="{{ track.id }}" data-track-url="/tracks/{{ track.id }}/audio" data-track-title="{{ track.title }}" data-track-artists="{{ artist_names }}" data-track-album="{{ track.album_title }}" data-track-duration-ms="{{ track.duration_ms }}">Play Track</button>
         </p>
         {% else %}
         <p class="empty-note">No Media Files are currently available for this retained Track.</p>

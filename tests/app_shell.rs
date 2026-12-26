@@ -397,6 +397,37 @@ fn track_id_from_audio_url(url: &str) -> i64 {
         .unwrap()
 }
 
+fn play_trigger_tags(body: &str) -> Vec<&str> {
+    body.match_indices("<button")
+        .filter_map(|(index, _)| {
+            let button = &body[index..];
+            let end = button.find('>').expect("play button should be closed");
+            let tag = &button[..=end];
+            tag.contains("data-play-track").then_some(tag)
+        })
+        .collect()
+}
+
+fn assert_play_triggers_expose_identity(body: &str) {
+    let tags = play_trigger_tags(body);
+    assert!(!tags.is_empty(), "page should contain playback triggers");
+    for tag in tags {
+        for attribute in [
+            "data-track-id=",
+            "data-track-url=",
+            "data-track-title=",
+            "data-track-artists=",
+            "data-track-album=",
+            "data-track-duration-ms=",
+        ] {
+            assert!(
+                tag.contains(attribute),
+                "playback trigger is missing {attribute}: {tag}"
+            );
+        }
+    }
+}
+
 fn count_occurrences(body: &str, needle: &str) -> usize {
     body.match_indices(needle).count()
 }
@@ -1953,7 +1984,12 @@ async fn mixes_page_renders_four_candidates_and_saves_nothing_before_play() {
         "both Tracks should be Discovery-eligible"
     );
 
-    // Every playable candidate button carries a generation key.
+    // Every playable candidate button carries its identity and generation key.
+    assert_play_triggers_expose_identity(&page.body);
+    assert!(page.body.contains("data-track-artists=\"Alpha Artist\""));
+    assert!(page.body.contains("data-track-album=\"Alpha Album\""));
+    assert!(page.body.contains("data-track-artists=\"Beta Artist\""));
+    assert!(page.body.contains("data-track-album=\"Beta Album\""));
     let generation_key = mix_generation_key(&page.body, "discovery");
     assert!(!generation_key.is_empty());
     assert!(page.body.contains("Candidate only · not saved"));
@@ -2130,6 +2166,11 @@ async fn mix_save_on_started_play_is_idempotent_and_recent_plays_link_the_mix() 
     assert!(detail.body.contains("Alpha Song"));
     assert!(detail.body.contains("Beta Song"));
     assert!(detail.body.contains(&format!("data-mix-id=\"{mix_id}\"")));
+    assert_play_triggers_expose_identity(&detail.body);
+    assert!(detail.body.contains("data-track-artists=\"Alpha Artist\""));
+    assert!(detail.body.contains("data-track-album=\"Alpha Album\""));
+    assert!(detail.body.contains("data-track-artists=\"Beta Artist\""));
+    assert!(detail.body.contains("data-track-album=\"Beta Album\""));
 
     // Recent Plays shows the events with the Mix link.
     let recent = app.get("/recent");
@@ -2712,4 +2753,97 @@ async fn mix_selector_ignores_enrichment_from_non_preferred_source() {
         "stale enrichment is retained for provenance, just not selected"
     );
     pool.close().await;
+}
+
+#[test]
+fn player_status_markup_and_album_track_triggers_expose_identity() {
+    let fixture = TestFixture::new();
+    write_tagged_flac(
+        &fixture.music_dir.join("song.flac"),
+        "Title flac",
+        &["Artist One", "Artist Two"],
+        Some("Album flac"),
+        Some("Artist One"),
+        Some(1),
+        Some(1),
+        Some(2024),
+        Some("Rock"),
+    );
+    let app = TestApp::start(&fixture.data_dir, &fixture.music_dir);
+    app.wait_until_scan_completed();
+
+    let index = app.get("/");
+    assert_eq!(index.status, 200);
+    assert!(index.body.contains("data-playback-state=\"idle\""));
+    assert!(index.body.contains("id=\"player-status\""));
+    assert!(index.body.contains("role=\"status\""));
+    assert!(index.body.contains("aria-live=\"polite\""));
+    assert!(index.body.contains("aria-atomic=\"true\""));
+    assert!(index.body.contains("aria-label=\"Current Track\""));
+    assert!(index.body.contains("id=\"player-artists\""));
+    assert!(index.body.contains("id=\"player-album\""));
+    assert!(index.body.contains("role=\"timer\" aria-live=\"off\""));
+    assert!(
+        index
+            .body
+            .contains("<label for=\"player-seek\">Seek</label>")
+    );
+    assert!(index.body.contains("aria-valuetext=\"No Track selected\""));
+    assert!(index.body.contains("Idle — no Track selected"));
+    let main_end = index
+        .body
+        .find("</main>")
+        .expect("main content should close");
+    let player_start = index
+        .body
+        .find("<footer id=\"player\"")
+        .expect("full page should include the player");
+    assert!(
+        main_end < player_start,
+        "the persistent player must stay outside the HTMX content region"
+    );
+
+    let artist_href = link_to(&index.body, "Artist One");
+    let artist_page = app.get(&artist_href);
+    let album_href = link_to(&artist_page.body, "Album flac");
+    let album_page = app.get(&album_href);
+    assert_eq!(album_page.status, 200);
+    assert_play_triggers_expose_identity(&album_page.body);
+    assert!(
+        album_page
+            .body
+            .contains("data-track-artists=\"Artist One, Artist Two\"")
+    );
+    assert!(album_page.body.contains("data-track-album=\"Album flac\""));
+    assert_eq!(
+        count_occurrences(&album_page.body, "<footer id=\"player\""),
+        1
+    );
+
+    let album_fragment = http_get_hx(app.port, &album_href).unwrap();
+    assert_eq!(album_fragment.status, 200);
+    assert_play_triggers_expose_identity(&album_fragment.body);
+    assert!(!album_fragment.body.contains("id=\"player-status\""));
+    assert!(!album_fragment.body.contains("<footer id=\"player\""));
+
+    let track_href = link_to(&album_page.body, "Title flac");
+    let track_page = app.get(&track_href);
+    assert_eq!(track_page.status, 200);
+    assert_play_triggers_expose_identity(&track_page.body);
+    assert!(
+        track_page
+            .body
+            .contains("data-track-artists=\"Artist One, Artist Two\"")
+    );
+    assert!(track_page.body.contains("data-track-album=\"Album flac\""));
+    assert_eq!(
+        count_occurrences(&track_page.body, "<footer id=\"player\""),
+        1
+    );
+
+    let track_fragment = http_get_hx(app.port, &track_href).unwrap();
+    assert_eq!(track_fragment.status, 200);
+    assert_play_triggers_expose_identity(&track_fragment.body);
+    assert!(!track_fragment.body.contains("id=\"player-status\""));
+    assert!(!track_fragment.body.contains("<footer id=\"player\""));
 }

@@ -1,11 +1,15 @@
 (function () {
   "use strict";
 
+  var player = document.getElementById("player");
   var audio = document.getElementById("player-audio");
   var toggle = document.getElementById("player-toggle");
   var trackLabel = document.getElementById("player-track");
+  var artistsLabel = document.getElementById("player-artists");
+  var albumLabel = document.getElementById("player-album");
   var timeLabel = document.getElementById("player-time");
   var seek = document.getElementById("player-seek");
+  var statusLabel = document.getElementById("player-status");
   var errorLabel = document.getElementById("player-error");
 
   var scanDetailsOpen = false;
@@ -55,8 +59,8 @@
     return;
   }
 
-  var currentTitle = "No Track selected";
   var currentTrack = null;
+  var playbackState = "idle";
   var seeking = false;
   var playbackGeneration = 0;
   var startedEmitted = false;
@@ -65,7 +69,7 @@
   var thresholdProgressSent = false;
 
   function hasTrack() {
-    return Boolean(audio.getAttribute("src"));
+    return Boolean(currentTrack);
   }
 
   function duration() {
@@ -198,96 +202,196 @@
     }
   }
 
+  function defaultStatusMessage(state) {
+    var title = currentTrack ? currentTrack.title : "No Track selected";
+    var messages = {
+      idle: "Idle — no Track selected",
+      loading: currentTrack ? "Loading " + title + "…" : "Loading Track…",
+      playing: currentTrack ? "Playing " + title : "Playing",
+      paused: currentTrack ? "Paused " + title : "Paused",
+      ended: currentTrack ? "Ended " + title : "Ended",
+      error: currentTrack ? "Playback error — " + title : "Playback error",
+    };
+    return messages[state] || state;
+  }
+
+  function setPlaybackState(state, message) {
+    if (["idle", "loading", "playing", "paused", "ended", "error"].indexOf(state) === -1) {
+      return;
+    }
+    var previousState = playbackState;
+    var nextMessage = message || defaultStatusMessage(state);
+    playbackState = state;
+    if (player) {
+      player.setAttribute("data-playback-state", state);
+    }
+    if (statusLabel && statusLabel.textContent !== nextMessage) {
+      statusLabel.textContent = nextMessage;
+    }
+    if (player && previousState !== state && typeof CustomEvent === "function") {
+      player.dispatchEvent(
+        new CustomEvent("player:statuschange", {
+          bubbles: true,
+          detail: {
+            state: state,
+            previousState: previousState,
+            track: currentTrack
+              ? {
+                  id: currentTrack.id,
+                  title: currentTrack.title,
+                  artists: currentTrack.artists,
+                  album: currentTrack.album,
+                }
+              : null,
+            positionMs: currentPositionMs(),
+            durationMs: currentDurationMs(),
+          },
+        })
+      );
+    }
+  }
+
   function showError(message) {
+    seeking = false;
     if (errorLabel) {
       errorLabel.textContent = message;
       errorLabel.hidden = false;
     }
+    var title = currentTrack ? currentTrack.title : "Track";
+    setPlaybackState("error", "Playback error — " + title + ": " + message);
+  }
+
+  function syncTrackIdentity() {
+    var title = currentTrack ? currentTrack.title : "No Track selected";
+    var artists = currentTrack ? currentTrack.artists || "" : "";
+    var album = currentTrack ? currentTrack.album || "" : "";
+    if (trackLabel) {
+      trackLabel.textContent = title;
+    }
+    if (artistsLabel) {
+      artistsLabel.textContent = artists ? "Artists: " + artists : "";
+      artistsLabel.hidden = !artists;
+    }
+    if (albumLabel) {
+      albumLabel.textContent = album ? "Album: " + album : "";
+      albumLabel.hidden = !album;
+    }
   }
 
   function updateProgress(position) {
+    var current =
+      typeof position === "number" && Number.isFinite(position)
+        ? Math.max(0, position)
+        : Number.isFinite(audio.currentTime)
+          ? Math.max(0, audio.currentTime)
+          : 0;
+    var total = duration();
     if (timeLabel) {
-      var current =
-        typeof position === "number" && Number.isFinite(position)
-          ? position
-          : Number.isFinite(audio.currentTime)
-            ? audio.currentTime
-            : 0;
-      var total = duration();
       timeLabel.textContent =
         formatTime(current) + " / " + (total === null ? "--:--" : formatTime(total));
+      timeLabel.setAttribute("aria-label", "Playback time: " + timeLabel.textContent);
     }
 
     if (!seek) {
       return;
     }
 
-    var total = duration();
-    if (total !== null) {
+    seek.setAttribute(
+      "aria-label",
+      currentTrack ? "Seek " + currentTrack.title : "Seek"
+    );
+    if (total !== null && total > 0) {
       seek.max = String(total);
       if (!seeking) {
-        var current = Number.isFinite(audio.currentTime) ? audio.currentTime : 0;
         seek.value = String(Math.min(current, total));
       }
       seek.setAttribute(
         "aria-valuetext",
-        formatTime(Number(seek.value)) + " of " + formatTime(total)
+        formatTime(Number(seek.value)) + " elapsed of " + formatTime(total)
       );
     } else {
-      seek.value = "0";
-      seek.removeAttribute("aria-valuetext");
+      seek.max = "100";
+      if (!seeking) {
+        seek.value = "0";
+      }
+      seek.setAttribute(
+        "aria-valuetext",
+        currentTrack ? "Duration unavailable" : "No Track selected"
+      );
     }
 
     seek.disabled =
-      !hasTrack() ||
-      Boolean(audio.error) ||
-      Boolean(errorLabel && !errorLabel.hidden) ||
-      total === null ||
-      total <= 0;
+      !hasTrack() || playbackState === "error" || total === null || total <= 0;
   }
 
   function syncControls() {
     var selected = hasTrack();
+    var action = "Play";
+    if (selected && playbackState === "error") {
+      action = "Retry";
+    } else if (selected && playbackState === "ended") {
+      action = "Replay";
+    } else if (selected && !audio.paused) {
+      action = "Pause";
+    }
     toggle.disabled = !selected;
-    toggle.textContent = selected && !audio.paused ? "Pause" : "Play";
+    toggle.textContent = action;
+    toggle.setAttribute(
+      "aria-label",
+      action + (currentTrack ? " " + currentTrack.title : "")
+    );
+    syncTrackIdentity();
 
     if (!selected) {
-      currentTitle = "No Track selected";
-      if (trackLabel) {
-        trackLabel.textContent = currentTitle;
-      }
       clearError();
+      setPlaybackState("idle");
     }
 
     updateProgress();
   }
 
+  function playbackErrorMessage() {
+    if (audio.error) {
+      switch (audio.error.code) {
+        case 2:
+          return "The Track file could not be loaded. It may be missing or the connection was interrupted.";
+        case 3:
+          return "The Track file could not be decoded. It may be damaged.";
+        case 4:
+          return "The Track file is unavailable or its codec is not supported by this browser.";
+      }
+    }
+    return "This Track cannot be played. The file may be unavailable or the browser may not support its codec.";
+  }
+
   function playbackFailed(error) {
     if (error && error.name === "AbortError") {
-      syncControls();
-      return;
-    }
-    if (error && error.name === "NotAllowedError") {
-      if (trackLabel) {
-        trackLabel.textContent = currentTitle + " — press Play to start playback";
+      if (audio.paused && !audio.ended && playbackState !== "error") {
+        setPlaybackState("paused");
       }
-    } else {
-      showError(
-        "This Track cannot be played. The file may be unavailable or the browser may not support its codec."
+    } else if (error && error.name === "NotAllowedError") {
+      setPlaybackState(
+        "paused",
+        currentTrack
+          ? "Paused — " + currentTrack.title + "; press Play to start"
+          : "Paused; press Play to start"
       );
+    } else {
+      showError(playbackErrorMessage());
     }
     syncControls();
   }
 
   function startPlayback() {
+    if (!currentTrack) {
+      return;
+    }
     playbackGeneration += 1;
     var generation = playbackGeneration;
+    clearError();
+    setPlaybackState("loading");
     if (audio.error) {
       audio.load();
-    }
-    clearError();
-    if (trackLabel) {
-      trackLabel.textContent = currentTitle;
     }
 
     var playback;
@@ -308,7 +412,7 @@
     }
   }
 
-  function playTrack(url, title, trackId, durationMs, mixGenerationKey, mixId) {
+  function playTrack(selection) {
     var previousTrack = currentTrack;
     if (previousTrack && startedEmitted && !completedEmitted) {
       if (audio.ended) {
@@ -329,36 +433,31 @@
       }
     }
 
-    var id = Number(trackId);
+    playbackGeneration += 1;
+    var id = Number(selection.trackId);
     if (!Number.isFinite(id) || id <= 0) {
-      id = trackIdFromUrl(url);
+      id = trackIdFromUrl(selection.url);
     }
-    var total = Number(durationMs);
+    var total = Number(selection.durationMs);
     currentTrack = {
       id: id,
-      url: url,
-      title: title || "Track",
+      url: selection.url,
+      title: selection.title || "Track",
+      artists: selection.artists || "",
+      album: selection.album || "",
       durationMs: Number.isFinite(total) && total >= 0 ? total : 0,
-      mixGenerationKey: mixGenerationKey || null,
-      mixId: Number(mixId) > 0 ? Number(mixId) : null,
+      mixGenerationKey: selection.mixGenerationKey || null,
+      mixId: Number(selection.mixId) > 0 ? Number(selection.mixId) : null,
     };
-    currentTitle = currentTrack.title;
     resetPlaybackFlags();
     seeking = false;
     clearError();
-    audio.src = url;
+    syncTrackIdentity();
+    setPlaybackState("loading");
+    audio.src = selection.url;
     audio.load();
-    if (trackLabel) {
-      trackLabel.textContent = currentTitle;
-    }
-    if (timeLabel) {
-      timeLabel.textContent = "0:00 / --:--";
-    }
-    if (seek) {
-      seek.value = "0";
-      seek.disabled = true;
-    }
     syncControls();
+    updateProgress(0);
     startPlayback();
   }
 
@@ -374,14 +473,16 @@
       return;
     }
     event.preventDefault();
-    playTrack(
-      url,
-      trigger.getAttribute("data-track-title"),
-      trigger.getAttribute("data-track-id"),
-      trigger.getAttribute("data-track-duration-ms"),
-      trigger.getAttribute("data-mix-generation-key"),
-      trigger.getAttribute("data-mix-id")
-    );
+    playTrack({
+      url: url,
+      title: trigger.getAttribute("data-track-title"),
+      trackId: trigger.getAttribute("data-track-id"),
+      durationMs: trigger.getAttribute("data-track-duration-ms"),
+      artists: trigger.getAttribute("data-track-artists"),
+      album: trigger.getAttribute("data-track-album"),
+      mixGenerationKey: trigger.getAttribute("data-mix-generation-key"),
+      mixId: trigger.getAttribute("data-mix-id"),
+    });
   });
 
   toggle.addEventListener("click", function () {
@@ -422,20 +523,42 @@
     });
   }
 
+  audio.addEventListener("loadstart", function () {
+    if (hasTrack() && !audio.error) {
+      setPlaybackState("loading");
+      syncControls();
+    }
+  });
   audio.addEventListener("play", function () {
     markStarted();
-    if (trackLabel) {
-      trackLabel.textContent = currentTitle;
+    setPlaybackState(audio.readyState >= 3 ? "playing" : "loading");
+    syncControls();
+  });
+  audio.addEventListener("playing", function () {
+    if (hasTrack()) {
+      setPlaybackState("playing");
+      syncControls();
+    }
+  });
+  audio.addEventListener("pause", function () {
+    if (hasTrack() && audio.paused && !audio.ended && playbackState !== "error") {
+      setPlaybackState("paused");
     }
     syncControls();
   });
-  audio.addEventListener("pause", syncControls);
   audio.addEventListener("ended", function () {
     if (!audio.ended) {
       return;
     }
     completePlayback();
+    setPlaybackState("ended");
     syncControls();
+  });
+  audio.addEventListener("waiting", function () {
+    if (hasTrack() && !audio.paused && !audio.ended && !audio.error) {
+      setPlaybackState("loading");
+      syncControls();
+    }
   });
   audio.addEventListener("timeupdate", function () {
     if (!seeking) {
@@ -444,17 +567,27 @@
     emitProgress(false);
   });
   audio.addEventListener("loadedmetadata", function () {
-    var total = currentDurationMs();
-    if (currentTrack && total > 0) {
-      currentTrack.durationMs = total;
+    var total = duration();
+    if (currentTrack && total !== null && total > 0) {
+      currentTrack.durationMs = Math.round(total * 1000);
     }
     syncControls();
   });
-  audio.addEventListener("durationchange", syncControls);
+  audio.addEventListener("durationchange", function () {
+    var total = duration();
+    if (currentTrack && total !== null && total > 0) {
+      currentTrack.durationMs = Math.round(total * 1000);
+    }
+    syncControls();
+  });
   audio.addEventListener("seeking", function () {
-    updateProgress();
+    if (hasTrack()) {
+      seeking = true;
+      updateProgress();
+    }
   });
   audio.addEventListener("seeked", function () {
+    seeking = false;
     syncControls();
     emitProgress(true);
   });
@@ -462,9 +595,7 @@
     if (!hasTrack()) {
       return;
     }
-    showError(
-      "This Track cannot be played. The file may be unavailable or the browser may not support its codec."
-    );
+    showError(playbackErrorMessage());
     syncControls();
   });
 
