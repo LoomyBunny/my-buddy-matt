@@ -8,8 +8,11 @@ use std::time::{Duration, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use lofty::prelude::*;
 use lofty::tag::{ItemKey, Tag};
+use sha2::{Digest, Sha256};
 use sqlx::{Sqlite, SqlitePool, Transaction};
 use unicode_casefold::UnicodeCaseFold;
+
+use crate::metadata_tags::TagObservation;
 use unicode_normalization::UnicodeNormalization;
 
 pub const UNKNOWN_ARTIST: &str = "Unknown Artist";
@@ -63,6 +66,8 @@ struct ExtractedMetadata {
     identity_key: Option<String>,
     identity_diagnostic: Option<String>,
     fidelity_rank: i64,
+    content_sha256: String,
+    identifier_observations: Vec<TagObservation>,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -294,9 +299,9 @@ async fn process_audio_file(
 
     let file_size = metadata.len() as i64;
     let modified_ns = modified_ns(&metadata);
-    let existing = sqlx::query_as::<_, (i64, i64, i64, i64, Option<String>, i64)>(
+    let existing = sqlx::query_as::<_, (i64, i64, i64, i64, Option<String>, i64, i64)>(
         "SELECT mf.id, mf.track_id, mf.file_size, mf.modified_ns, t.normalized_identity_key, \
-         mf.genres_version \
+         mf.genres_version, mf.identifier_version \
          FROM media_files mf JOIN tracks t ON t.id = mf.track_id \
          WHERE mf.path = ?",
     )
@@ -305,10 +310,12 @@ async fn process_audio_file(
     .await
     .with_context(|| format!("failed to look up Media File {relative}"))?;
 
-    if let Some((_, _, existing_size, existing_modified, _, genres_version)) = &existing
+    if let Some((_, _, existing_size, existing_modified, _, genres_version, identifier_version)) =
+        &existing
         && *existing_size == file_size
         && *existing_modified == modified_ns
         && *genres_version > 0
+        && *identifier_version > 0
     {
         summary.unchanged += 1;
         seen_paths.insert(relative);
@@ -385,18 +392,21 @@ async fn persist_media_file(
             sqlx::query(
                 "UPDATE media_files SET \
                    file_size = ?, modified_ns = ?, identity_diagnostic = ?, fidelity_rank = ?, \
-                   genres_version = 1, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
+                   genres_version = 1, identifier_version = 1, content_sha256 = ?, \
+                   updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
                  WHERE id = ?",
             )
             .bind(pending.file_size)
             .bind(pending.modified_ns)
             .bind(&pending.extracted.identity_diagnostic)
             .bind(pending.extracted.fidelity_rank)
+            .bind(&pending.extracted.content_sha256)
             .bind(media_file_id)
             .execute(&mut **tx)
             .await
             .with_context(|| format!("failed to update Media File {}", pending.relative_path))?;
             replace_media_file_genres(tx, media_file_id, &pending.extracted.genres).await?;
+            replace_identifier_observations(tx, media_file_id, &pending).await?;
             summary.updated += 1;
             refresh_preferred(tx, track_id).await?;
             refresh_track_genre(tx, track_id).await?;
@@ -440,8 +450,9 @@ async fn insert_media_file(
 ) -> Result<()> {
     let media_file_id = sqlx::query(
         "INSERT INTO media_files \
-         (track_id, path, identity_diagnostic, file_size, modified_ns, fidelity_rank, genres_version) \
-         VALUES (?, ?, ?, ?, ?, ?, 1)",
+         (track_id, path, identity_diagnostic, file_size, modified_ns, fidelity_rank, \
+          genres_version, identifier_version, content_sha256) \
+         VALUES (?, ?, ?, ?, ?, ?, 1, 1, ?)",
     )
     .bind(track_id)
     .bind(&pending.relative_path)
@@ -449,11 +460,52 @@ async fn insert_media_file(
     .bind(pending.file_size)
     .bind(pending.modified_ns)
     .bind(pending.extracted.fidelity_rank)
+    .bind(&pending.extracted.content_sha256)
     .execute(&mut **tx)
     .await
     .with_context(|| format!("failed to insert Media File {}", pending.relative_path))?
     .last_insert_rowid();
     replace_media_file_genres(tx, media_file_id, &pending.extracted.genres).await?;
+    replace_identifier_observations(tx, media_file_id, pending).await?;
+    Ok(())
+}
+
+async fn replace_identifier_observations(
+    tx: &mut Transaction<'_, Sqlite>,
+    media_file_id: i64,
+    pending: &PendingMediaFile,
+) -> Result<()> {
+    sqlx::query("DELETE FROM media_file_identifier_observations WHERE media_file_id = ?")
+        .bind(media_file_id)
+        .execute(&mut **tx)
+        .await
+        .context("failed to clear previous identifier observations")?;
+    for observation in &pending.extracted.identifier_observations {
+        sqlx::query(
+            "INSERT INTO media_file_identifier_observations \
+             (media_file_id, value_order, tag_format, namespace, key, value, value_hex, \
+              identifier_kind, is_valid, validation_error, file_size, modified_ns, \
+              content_sha256, scanned_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \
+                     strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
+        )
+        .bind(media_file_id)
+        .bind(observation.value_order as i64)
+        .bind(&observation.tag_format)
+        .bind(&observation.namespace)
+        .bind(&observation.key)
+        .bind(&observation.value)
+        .bind(&observation.value_hex)
+        .bind(observation.identifier_kind.as_str())
+        .bind(observation.is_valid)
+        .bind(&observation.validation_error)
+        .bind(pending.file_size)
+        .bind(pending.modified_ns)
+        .bind(&pending.extracted.content_sha256)
+        .execute(&mut **tx)
+        .await
+        .with_context(|| format!("failed to store identifier observation for Media File {media_file_id}"))?;
+    }
     Ok(())
 }
 
@@ -940,6 +992,17 @@ fn fidelity_rank(path: &Path, properties: &lofty::properties::FileProperties) ->
 fn extract_metadata(path: &Path) -> Result<ExtractedMetadata> {
     let tagged_file = lofty::read_from_path(path)
         .with_context(|| format!("could not read audio tags from {}", path.display()))?;
+    let content_sha256 = format!(
+        "{:x}",
+        Sha256::digest(fs::read(path).with_context(|| {
+            format!("could not hash Media File {}", path.display())
+        })?)
+    );
+    let identifier_observations = crate::metadata_tags::extract_identifier_observations(
+        path,
+        tagged_file.file_type(),
+        &tagged_file,
+    )?;
     let properties = tagged_file.properties();
     let duration_ms = properties.duration().as_millis() as i64;
     let fidelity_rank = fidelity_rank(path, properties);
@@ -971,6 +1034,8 @@ fn extract_metadata(path: &Path) -> Result<ExtractedMetadata> {
             identity_key,
             identity_diagnostic,
             fidelity_rank,
+            content_sha256,
+            identifier_observations,
         });
     };
 
@@ -1026,6 +1091,8 @@ fn extract_metadata(path: &Path) -> Result<ExtractedMetadata> {
         identity_key,
         identity_diagnostic,
         fidelity_rank,
+        content_sha256,
+        identifier_observations,
     })
 }
 
