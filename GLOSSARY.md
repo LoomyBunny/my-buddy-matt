@@ -9,7 +9,7 @@ A single running deployment of the app, owned by one **Host** and serving one **
 _Avoid_: Server, node
 
 **User**:
-A listener identity on an **Instance** that owns **Play Events** and **Mixes**. An instance starts with one default User, the **Host**; later, Host and **Member** accounts are Users.
+An identity on an **Instance** that owns **Playback Sessions**, **Full Listens**, and **Mixes**. An Instance starts with one default User, the **Host**; later, Host and **Member** accounts are Users.
 _Avoid_: Account, listener
 
 **Host**:
@@ -60,18 +60,34 @@ _Avoid_: Song, audio file, Media File
 The normalized combination of a **Track**'s title, **Album**, and ordered **Artist** credits. **Media Files** with the same **Track Identity** represent the same **Track**, regardless of path, encoding, or duration.
 _Avoid_: Path identity, fingerprint identity, duration identity
 
-**Play Event**:
-A recorded interaction between a **User** and a **Track** — started, progress, completed, or skipped — with its timestamp and playback position expressed as a percentage of the **Track**'s duration.
-_Avoid_: Listen, scrobble
+**Playback Session**:
+A period of playback begun by a **User**'s explicit selection of a **Track**, **Album**, or **Mix** and ended by another explicit selection, a full browser reload, or exhaustion of the **Playback Queue**. Auto-played Tracks belong to the same Session; HTMX navigation does not end it.
+_Avoid_: Play Event, listening session
+
+**Playback Queue**:
+The fixed, Session-local sequence of **Tracks** formed when a **Playback Session** starts, with selected **Album** or **Mix** Tracks first and locally ranked Tracks afterward. A Track is not repeated within a Session.
+_Avoid_: Dynamic queue, endless queue
+
+**Track Playback**:
+One playback of a **Track** within a **Playback Session**, from its selection or auto-play until another Track begins or the Session ends. At most one **Full Listen** can be earned per Track Playback.
+_Avoid_: Play Event, song play
 
 **Full Listen**:
-A logical indication that a **User** has heard at least 50% of a **Track**. Two related but distinct measurements exist: the `full_listen` column on a **Play Event** marks the *earliest-ever* qualifying event (a one-time milestone — "have I ever fully heard this?"), while Mix eligibility counts *every* qualifying **Play Event** in a time window (a frequency — "how many times have I fully heard this recently?"). Both derive from the same threshold: `position_ms * 2 >= duration_ms`.
-_Avoid_: Complete play
+An indication that a **Track Playback** has accumulated actual playback of at least 50% of the **Track**'s media duration. Repeated passages count; pauses, buffering, and seeks do not, and playback speed is measured as media content heard rather than wall-clock time.
+_Avoid_: Complete play, position threshold
+
+**Mix Play**:
+A **Full Listen** attributed to a **Mix** when its **Track** belongs to that Mix and occurs in a **Playback Session** where the **User** selected that Mix. Listens outside the Mix and unrelated post-Mix recommendations do not count.
+_Avoid_: Mix view, global Track-play derivation
+
+**Recent**:
+The **User**-facing history of **Playback Sessions** containing at least one **Full Listen**, ordered by each Session's latest Full Listen and grouped under the original manual selection.
+_Avoid_: Recent Plays, Play Event history
 
 **Mix Candidate**:
 An ephemeral, unsaved generated playlist of **Tracks** shown to a **User**. Viewing or refreshing a Candidate saves nothing; Candidates are discarded when unused. Four daily kinds exist: Popular 30, Popular 90, Deep Cuts, and Discovery.
 _Avoid_: Generated playlist, temporary playlist, draft Mix
 
 **Mix**:
-A saved, immutable snapshot of a **Mix Candidate**, created when the **User** first plays a Track from that Candidate. Stores its selection inputs (including sonic metadata and weights) and its resulting track list. Subsequent **Play Events** on Tracks in the Mix associate with it.
+A saved, immutable snapshot of a **Mix Candidate**, created when the **User** first plays a Track from that Candidate. It stores its selection inputs (including sonic metadata and weights) and resulting track list; **Mix Plays** are attributed through **Playback Sessions**.
 _Avoid_: Generated playlist, temporary playlist
