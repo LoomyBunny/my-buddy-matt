@@ -32,11 +32,6 @@
     <span class="mix-day">{{ candidate.day }}</span>
       <p class="mix-theme">Theme: <strong>{{ candidate.theme }}</strong></p>
       <p>{{ candidate.description }}</p>
-      {% if !candidate.tracks.is_empty() %}
-      <p class="track-actions">
-        <button type="button" class="track-play context-play" data-play-mix data-mix-generation-key="{{ candidate.generation_key }}" aria-label="Play Mix {{ candidate.kind_label }}">Play Mix</button>
-      </p>
-      {% endif %}
       {% match candidate.saved_mix_id %}
       {% when Some with (id) %}<a href="{{ candidate.saved_url }}">Saved Mix #{{ id }} · immutable snapshot</a>
       {% when None %}<span class="mix-unsaved">Candidate only · not saved</span>

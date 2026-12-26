@@ -703,6 +703,57 @@ def exercise_blocked_storage(browser, base_url):
     assert_volume(browser, 55, False)
 
 
+def exercise_blocked_autoplay(browser, base_url, counter):
+    browser.navigate(f"{base_url}mixes")
+    wait_until(
+        lambda: browser.execute("return Boolean(document.querySelector('[data-play-track]'))"),
+        "Candidate Tracks for blocked autoplay",
+    )
+    saves_before = counter.path_count("/api/mix-candidates/save")
+    browser.execute(
+        "const audio = document.getElementById('player-audio');"
+        "window.__nativePlay = audio.play;"
+        "audio.play = function () {"
+        "  return Promise.reject(new DOMException('Blocked for browser test', 'NotAllowedError'));"
+        "};"
+    )
+    browser.click("[data-play-track]")
+    wait_until(
+        lambda: browser.execute(
+            "const player = document.getElementById('player');"
+            "const audio = document.getElementById('player-audio');"
+            "return player.getAttribute('data-queue-state') === 'ready'"
+            " && player.getAttribute('data-playback-state') === 'paused'"
+            " && audio.paused;"
+        ),
+        "autoplay-blocked Candidate playback",
+    )
+    time.sleep(0.3)
+    assert counter.path_count("/api/mix-candidates/save") == saves_before, (
+        "blocked playback must not save a Candidate"
+    )
+
+    # Restore native playback: an explicit user Play is a confirmed playing
+    # boundary and may save.
+    browser.execute(
+        "const audio = document.getElementById('player-audio');"
+        "audio.play = window.__nativePlay;"
+    )
+    browser.click("#player-toggle")
+    wait_until(
+        lambda: browser.execute(
+            "const audio = document.getElementById('player-audio');"
+            "return !audio.paused && audio.currentTime > 0;"
+        ),
+        "explicit playback after autoplay block",
+    )
+    wait_until(
+        lambda: counter.path_count("/api/mix-candidates/save") > saves_before,
+        "Candidate save after confirmed playing",
+    )
+    browser.click("#player-toggle")
+
+
 def main():
     binary = Path(os.environ.get("BIN", ROOT / "target/debug/my-buddy-matt"))
     if os.environ.get("SKIP_BUILD") != "1":
@@ -776,14 +827,19 @@ def main():
             browser = Browser(driver_port)
             exercise_volume_browser(browser, base_url, proxy.counter)
             browser.close()
+            browser.close()
             browser = Browser(driver_port, storage_enabled=False)
             exercise_blocked_storage(browser, base_url)
+            browser.close()
+            browser = Browser(driver_port)
+            exercise_blocked_autoplay(browser, base_url, proxy.counter)
             assert music_snapshot(music_dir) == snapshot_before, "Media Files changed"
             print(
                 "browser smoke test passed: Candidate saving and local Queue playback, volume/mute, "
                 "keyboard, native events, responsive layout, HTMX Session preservation, "
                 "reload Session destruction with volume persistence, invalid/blocked storage, "
-                "no raw Play Events or extra audio requests, read-only Media Files"
+                "NotAllowedError Candidate safety, no raw Play Events or extra audio requests, "
+                "read-only Media Files"
             )
         except Exception:
             print(f"application log: {temporary_path / 'app.log'}", file=__import__("sys").stderr)

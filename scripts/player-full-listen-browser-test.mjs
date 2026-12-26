@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { access, mkdir, mkdtemp, rm } from "node:fs/promises";
+import { access, mkdir, mkdtemp, rename, rm } from "node:fs/promises";
 import http from "node:http";
 import net from "node:net";
 import path from "node:path";
@@ -178,6 +178,8 @@ async function playerState() {
       listenedMs: Number(player.getAttribute("data-listened-ms")),
       fullListenState: player.getAttribute("data-full-listen-state"),
       skipDisabled: document.getElementById("player-skip").disabled,
+      toggle: document.getElementById("player-toggle").textContent,
+      toggleDisabled: document.getElementById("player-toggle").disabled,
       seekDisabled: document.getElementById("player-seek").disabled,
       currentTime: audio.currentTime,
       duration: Number.isFinite(audio.duration) ? audio.duration : null,
@@ -226,6 +228,38 @@ async function setVolume(value) {
     slider.dispatchEvent(new Event("input", { bubbles: true }));
     return true;
   `);
+}
+
+async function stopPeriodicSamplingForBoundary() {
+  return execute(`
+    if (!window.__boundaryStopTimeupdate) {
+      window.__boundaryStopTimeupdate = function (event) {
+        event.stopImmediatePropagation();
+      };
+      window.addEventListener("timeupdate", window.__boundaryStopTimeupdate, true);
+    }
+    for (let id = 0; id < 10000; id += 1) {
+      window.clearInterval(id);
+      if (typeof window.cancelAnimationFrame === "function") {
+        window.cancelAnimationFrame(id);
+      }
+    }
+    const audio = document.getElementById("player-audio");
+    const player = document.getElementById("player");
+    audio.playbackRate = 16;
+    const listened = Number(player.getAttribute("data-listened-ms"));
+    window.__boundaryTarget = audio.currentTime + Math.max(0, 4000 - listened) / 1000 + 0.08;
+    return { before: listened, target: window.__boundaryTarget };
+  `);
+}
+
+async function waitForBoundaryTarget() {
+  await waitForScript(`
+    const audio = document.getElementById("player-audio");
+    const player = document.getElementById("player");
+    return audio.currentTime >= window.__boundaryTarget &&
+      Number(player.getAttribute("data-listened-ms")) < 4000;
+  `, "real media crossing before the boundary sample", 15000);
 }
 
 function matchingRequests(prefix) {
@@ -639,6 +673,10 @@ try {
   assert.equal(state.sessionId, "");
   assert.deepEqual(state.queueIds, []);
   assert.equal(state.skipDisabled, true);
+  assert.equal(state.seekDisabled, true, "explicit-skip exhaustion must disable seeking");
+  assert.equal(state.paused, true, "skipping the final Track must pause audio");
+  assert.equal(state.toggle, "Replay");
+  assert.equal(state.toggleDisabled, false, "Replay may start a new Session");
   assert.match(state.status, /Playback Queue exhausted/);
   assert.equal(new Set(albumQueue).size, 4);
   assert.deepEqual([...albumQueue].sort((a, b) => a - b), [...initialQueue].sort((a, b) => a - b));
@@ -653,6 +691,37 @@ try {
       .map((button) => Number(button.getAttribute("data-track-id")));
   `);
   assert.equal(candidateIds.length, 4);
+
+  // Missing media must fail before any Candidate save, even though Queue
+  // preparation and the local recommendation request have already completed.
+  const failedCandidateId = await execute(`
+    return Number(document.querySelector('[data-mix-kind="popular_30"] [data-play-track]')
+      .getAttribute("data-track-id"));
+  `);
+  const titleToFile = {
+    "Album A One": "a1.ogg",
+    "Album A Two": "a2.ogg",
+    "Album B One": "b1.ogg",
+    "Album B Two": "b2.ogg",
+  };
+  const mediaEntries = await execute(`
+    return Array.from(document.querySelectorAll("[data-play-track]")).map((button) => [
+      Number(button.getAttribute("data-track-id")),
+      button.getAttribute("data-track-title")
+    ]);
+  `);
+  const allMediaFiles = new Map(mediaEntries.map(([id, title]) => [id, titleToFile[title]]));
+  const failedFile = path.join(musicDir, allMediaFiles.get(failedCandidateId));
+  const missingFile = path.join(tempDir, "missing-candidate.ogg");
+  await rename(failedFile, missingFile);
+  const saveCountBeforeFailure = matchingRequests("/api/mix-candidates/save").length;
+  await click(`[data-mix-kind="popular_30"] [data-play-track][data-track-id="${failedCandidateId}"]`);
+  await waitForScript(`return document.getElementById("player").getAttribute("data-playback-state") === "error";`, "missing Candidate audio failure");
+  await delay(300);
+  assert.equal(matchingRequests("/api/mix-candidates/save").length, saveCountBeforeFailure, "failed audio must not save a Candidate");
+  assert.equal((await api("/api/full-listens?limit=100")).full_listens.length, 1);
+  await rename(missingFile, failedFile);
+
   await click(`[data-mix-kind="discovery"] [data-play-track][data-track-id="${candidateIds[0]}"]`);
   state = await waitForPlaying("Candidate Track-only Session");
   assert.equal(state.selectionKind, "track");
@@ -664,23 +733,7 @@ try {
   const mixId = firstSaveResponse.mix_id;
   assert.equal(firstSaveResponse.created, true);
   assert.equal((await api("/api/full-listens?limit=100")).full_listens.length, 1, "Candidate saving is independent of Full Listens");
-  assert.equal(jsonBody(matchingRequests("/api/recommendations/local")[3]).selection.kind, "track");
-
-  // Dedicated Candidate Play Mix reuses the idempotent save, selects Mix
-  // context, and starts at the first Track in saved Candidate order.
-  await waitForScript(`return Boolean(document.querySelector('[data-mix-kind="discovery"] [data-play-mix]').getAttribute("data-mix-id"));`, "saved Mix ID on Candidate control");
-  await click(`[data-mix-kind="discovery"] [data-play-mix]`);
-  state = await waitForPlaying("dedicated Candidate Play Mix");
-  assert.equal(state.selectionKind, "mix");
-  assert.equal(state.selectionId, mixId);
-  assert.deepEqual(state.queueIds.slice(0, candidateIds.length), candidateIds);
-  assert.equal(state.queueIndex, 0);
-  assert.equal(matchingRequests("/api/mix-candidates/save").length, 1);
-  const candidateMixRecommendation = jsonBody(matchingRequests("/api/recommendations/local")[4]);
-  assert.equal(candidateMixRecommendation.selection.kind, "mix");
-  assert.equal(candidateMixRecommendation.selection.id, mixId);
-  assert.deepEqual(candidateMixRecommendation.exclude_track_ids, candidateIds);
-  assert.equal(candidateMixRecommendation.limit, null);
+  assert.equal(jsonBody(matchingRequests("/api/recommendations/local")[4]).selection.kind, "track");
 
   // Saved Mix Track buttons are also Track-only; dedicated Play Mix restores
   // the immutable saved order rather than inferring context from the button.
@@ -755,7 +808,137 @@ try {
   `);
   assert.deepEqual(outbound, []);
 
-  console.log("Focused Full Listen browser verification passed: accumulation, seeks/pause/buffering/rates, retry idempotency, fixed Album/Mix/Track Queues, skips, exhaustion, HTMX/reload, Candidate saving, and exact-zero volume.");
+  // Explicit-skip exhaustion is also a hard boundary. Replay must create a
+  // new Session/Track Playback rather than resume the old media or Queue.
+  let explicitSession = null;
+  let explicitPlayback = null;
+  for (;;) {
+    state = await playerState();
+    if (state.queueExhausted) break;
+    explicitSession = state.sessionId;
+    explicitPlayback = state.playbackId;
+    const previousIndex = state.queueIndex;
+    await click("#player-skip");
+    await waitForScript(`
+      return document.getElementById("player").getAttribute("data-queue-exhausted") === "true" ||
+        document.getElementById("player").getAttribute("data-queue-index") !== ${JSON.stringify(String(previousIndex))};
+    `, "explicit-skip exhaustion boundary");
+    if (!(await playerState()).queueExhausted) await waitForPlaying("Track before final explicit skip");
+  }
+  state = await playerState();
+  assert.equal(state.paused, true);
+  assert.equal(state.seekDisabled, true);
+  assert.equal(state.sessionId, "");
+  await click("#player-toggle");
+  state = await waitForPlaying("Replay after explicit-skip exhaustion");
+  assert.notEqual(state.sessionId, explicitSession);
+  assert.notEqual(state.playbackId, explicitPlayback);
+  assert.equal(state.selectionKind, "track");
+  assert.ok(state.currentTime < 1, "Replay must not resume the skipped Track Playback");
+  await pausePlayback();
+
+  // Suppress periodic/timeupdate sampling while real media advances across the
+  // threshold, then seek. The currentTime boundary must sample the old position
+  // before applying the seek destination.
+  state = await playerState();
+  const directBoundarySession = state.sessionId;
+  const directBoundaryPlayback = state.playbackId;
+  const directBoundaryTrack = Number(state.src.match(/\/tracks\/(\d+)\/audio/)[1]);
+  const directRequestCount = fullListenRequests().length;
+  await click("#player-toggle");
+  await waitForPlaying("playback before direct-seek threshold boundary");
+  await stopPeriodicSamplingForBoundary();
+  await waitForBoundaryTarget();
+  const directBoundary = await execute(`
+    const audio = document.getElementById("player-audio");
+    const player = document.getElementById("player");
+    const before = Number(player.getAttribute("data-listened-ms"));
+    const position = audio.currentTime;
+    audio.currentTime = 0;
+    return {
+      before: before,
+      after: Number(player.getAttribute("data-listened-ms")),
+      position: position,
+      target: window.__boundaryTarget
+    };
+  `);
+  assert.ok(directBoundary.before < 4000, JSON.stringify(directBoundary));
+  assert.ok(directBoundary.position >= directBoundary.target - 0.1, JSON.stringify(directBoundary));
+  assert.ok(directBoundary.after >= 4000, JSON.stringify(directBoundary));
+  await waitForScript(`return document.getElementById("player").getAttribute("data-full-listen-state") === "recorded";`, "direct-seek boundary Full Listen");
+  await pausePlayback();
+  assert.equal(fullListenRequests().length, directRequestCount + 1);
+  const directRequest = fullListenRequests()[fullListenRequests().length - 1];
+  const directPayload = jsonBody(directRequest);
+  assert.equal(directRequest.upstreamStatus, 201);
+  assert.equal(directRequest.path, `/api/playback-sessions/${directBoundarySession}/track-playbacks/${directBoundaryPlayback}/full-listen`);
+  assert.equal(directPayload.session.starting_track_playback_id, directBoundaryPlayback);
+  assert.equal(directPayload.track_id, directBoundaryTrack);
+  assert.ok(directPayload.listened_ms >= 4000, JSON.stringify(directPayload));
+  assert.ok(directPayload.position_ms >= Math.round(directBoundary.position * 1000) - 100, JSON.stringify(directPayload));
+  assert.equal((await api("/api/full-listens?limit=100")).full_listens.length, 2);
+
+  // Restore the player's normal sampling before the independent unload case.
+  await driver("POST", `/session/${sessionId}/refresh`, {});
+  await waitForScript(`return document.readyState === "complete" && Boolean(document.querySelector(".track-detail [data-play-track]"));`, "player reset after direct-seek boundary");
+
+  // The same deterministic crossing immediately before unload must be flushed
+  // with keepalive before the Session ends, then stored across a real reload.
+  await click(".track-detail [data-play-track]");
+  state = await waitForPlaying("playback before unload threshold boundary");
+  const unloadSession = state.sessionId;
+  const unloadPlayback = state.playbackId;
+  const unloadRequestCount = fullListenRequests().length;
+  await execute(`
+    window.__boundaryOriginalFetch = window.fetch;
+    window.fetch = function (input, options) {
+      if (String(input).includes("/full-listen")) {
+        window.__boundaryKeepalive = Boolean(options && options.keepalive);
+      }
+      return window.__boundaryOriginalFetch(input, options);
+    };
+    return true;
+  `);
+  await stopPeriodicSamplingForBoundary();
+  await waitForBoundaryTarget();
+  const unloadBoundary = await execute(`
+    const audio = document.getElementById("player-audio");
+    const player = document.getElementById("player");
+    const before = Number(player.getAttribute("data-listened-ms"));
+    const position = audio.currentTime;
+    window.dispatchEvent(new Event("beforeunload"));
+    return {
+      before: before,
+      after: Number(player.getAttribute("data-listened-ms")),
+      position: position,
+      target: window.__boundaryTarget,
+      keepalive: Boolean(window.__boundaryKeepalive)
+    };
+  `);
+  assert.ok(unloadBoundary.before < 4000, JSON.stringify(unloadBoundary));
+  assert.ok(unloadBoundary.position >= unloadBoundary.target - 0.1, JSON.stringify(unloadBoundary));
+  assert.ok(unloadBoundary.after >= 4000, JSON.stringify(unloadBoundary));
+  assert.equal(unloadBoundary.keepalive, true, "final Full Listen must use fetch keepalive");
+  await driver("POST", `/session/${sessionId}/refresh`, {});
+  await waitForScript(`return document.readyState === "complete" && Boolean(document.getElementById("player"));`, "reload after final listening sample");
+  state = await playerState();
+  assert.equal(state.state, "idle");
+  assert.equal(state.sessionId, "");
+  assert.equal(state.queueState, "idle");
+  assert.equal(state.src, "");
+  await waitForNode(() => fullListenRequests().length === unloadRequestCount + 1 &&
+    fullListenRequests()[fullListenRequests().length - 1].upstreamStatus === 201,
+  "keepalive Full Listen stored across reload");
+  const unloadRequest = fullListenRequests()[fullListenRequests().length - 1];
+  const unloadPayload = jsonBody(unloadRequest);
+  assert.equal(unloadRequest.path, `/api/playback-sessions/${unloadSession}/track-playbacks/${unloadPlayback}/full-listen`);
+  assert.equal(unloadPayload.session.starting_track_playback_id, unloadPlayback);
+  assert.ok(unloadPayload.listened_ms >= 4000, JSON.stringify(unloadPayload));
+  assert.ok(unloadPayload.position_ms >= Math.round(unloadBoundary.position * 1000) - 100, JSON.stringify(unloadPayload));
+  assert.equal((await api("/api/full-listens?limit=100")).full_listens.length, 3);
+  assert.equal(matchingRequests("/api/play-events").length, 0);
+
+  console.log("Focused Full Listen browser verification passed: accumulation, threshold seek/unload boundaries, retry idempotency, fixed Album/Mix/Track Queues, skips, exhaustion, HTMX/reload, Candidate saving, and exact-zero volume.");
 } catch (error) {
   console.error(error.stack || error);
   if (appLog) console.error(`App output:\n${appLog}`);

@@ -2455,12 +2455,9 @@ async fn mixes_page_renders_four_candidates_and_saves_nothing_before_play() {
     // Every playable candidate button carries its identity and generation key.
     assert_play_triggers_expose_identity(&page.body);
     assert_eq!(
-        count_occurrences(
-            &page.body,
-            "class=\"track-play context-play\" data-play-mix data-mix-generation-key="
-        ),
-        4,
-        "every non-empty Candidate needs a dedicated Mix-context control"
+        count_occurrences(&page.body, "data-play-mix"),
+        0,
+        "an unsaved Candidate must not offer a saved-Mix Queue before confirmed playback"
     );
     assert!(page.body.contains("data-track-artists=\"Alpha Artist\""));
     assert!(page.body.contains("data-track-album=\"Alpha Album\""));

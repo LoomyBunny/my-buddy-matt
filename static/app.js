@@ -391,6 +391,7 @@
   var playbackGeneration = 0;
   var sessionGeneration = 0;
   var ignoreNextPause = false;
+  var unloadFinalized = false;
   var mixCandidateSaves = Object.create(null);
 
   function hasTrack() {
@@ -525,7 +526,7 @@
   }
 
   function markMixSaved(generationKey, mixId) {
-    document.querySelectorAll("[data-play-mix][data-mix-generation-key]").forEach(function (trigger) {
+    document.querySelectorAll("[data-mix-generation-key]").forEach(function (trigger) {
       if (trigger.getAttribute("data-mix-generation-key") === generationKey) {
         trigger.setAttribute("data-mix-id", String(mixId));
       }
@@ -556,6 +557,28 @@
       }
     });
     return promise;
+  }
+
+  function saveCandidateForConfirmedPlayback() {
+    var playback = currentTrackPlayback;
+    var session = activeSession;
+    if (!playback || !session || !session.active || session.queueState !== "ready" ||
+        playback.mixSaveRequested || !playback.mixGenerationKey ||
+        audio.paused || audio.ended || audio.error || audio.readyState < 3) {
+      return;
+    }
+    // A playing event with live, ready media is the first confirmed playback.
+    // Queue preparation, blocked play promises, and missing/failed audio never
+    // reach this boundary and therefore cannot save an ephemeral Candidate.
+    playback.mixSaveRequested = true;
+    saveMixCandidate(playback.mixGenerationKey, playback.trackId).catch(function () {
+      if (currentTrackPlayback === playback) {
+        // Permanent failures can be retried by a later confirmed playing event
+        // or manual pick; retryable network failures are handled inside the
+        // idempotent request itself.
+        playback.mixSaveRequested = false;
+      }
+    });
   }
 
   function captureFullListen() {
@@ -620,13 +643,19 @@
     });
   }
 
-  function sampleAccumulator(finalSample) {
+  function sampleAccumulator(finalSample, positionOverride) {
     var playback = currentTrackPlayback;
     if (!playback) {
       return;
     }
-    var position = currentPositionMs();
-    var canSample = playback.accumulating && !seeking && !audio.seeking && !playback.buffering;
+    var hasBoundaryPosition = Number.isFinite(positionOverride);
+    var position = hasBoundaryPosition
+      ? Math.max(0, Math.round(positionOverride))
+      : currentPositionMs();
+    // An explicit boundary position is captured before a seek/reset. Normal
+    // samples still require continuous, unbuffered, advancing playback.
+    var canSample = playback.accumulating && !playback.buffering &&
+      (hasBoundaryPosition || (!seeking && !audio.seeking));
     var delta = 0;
     if (canSample && (finalSample || (!audio.paused && !audio.ended))) {
       delta = position - playback.lastPositionMs;
@@ -644,9 +673,70 @@
     }
     if (delta > 0) {
       syncSessionData();
+    }
+    if (delta > 0 || finalSample) {
       captureFullListen();
     }
   }
+
+  function finishContentSample(positionOverride) {
+    var playback = currentTrackPlayback;
+    if (!playback) {
+      return;
+    }
+    var position = Number.isFinite(positionOverride)
+      ? positionOverride
+      : (seeking || audio.seeking ? playback.lastPositionMs : currentPositionMs());
+    if (playback.accumulating && !playback.buffering) {
+      // Capture the old, valid media position before clearing the boundary.
+      // During a native seek, lastPositionMs is the latest pre-seek frame;
+      // the destination reported by audio.currentTime is never sampled.
+      sampleAccumulator(true, position);
+    }
+    playback.accumulating = false;
+    // Also flush evidence that crossed on an earlier sample but could not yet
+    // be submitted (for example, while duration metadata was unavailable).
+    captureFullListen();
+  }
+
+  function installCurrentTimeBoundary() {
+    if (typeof HTMLMediaElement === "undefined") {
+      return;
+    }
+    var descriptor = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, "currentTime");
+    if (!descriptor || !descriptor.get || !descriptor.set) {
+      return;
+    }
+    try {
+      Object.defineProperty(audio, "currentTime", {
+        configurable: true,
+        enumerable: descriptor.enumerable,
+        get: function () {
+          return descriptor.get.call(audio);
+        },
+        set: function (value) {
+          // The native setter changes the official playback position before
+          // firing seeking. Sample the old position first so a threshold
+          // crossed since the last timer/frame is not lost or replaced by the
+          // seek destination. All player and script-initiated seeks use this
+          // boundary; native seeking below retains the latest pre-seek frame.
+          if (!seeking && !audio.seeking) {
+            finishContentSample(currentPositionMs());
+          }
+          if (currentTrackPlayback) {
+            currentTrackPlayback.accumulating = false;
+          }
+          seeking = true;
+          descriptor.set.call(audio, value);
+        },
+      });
+    } catch (error) {
+      // Browsers that do not allow an instance override still use the explicit
+      // slider/reset/unload boundaries and pre-seek animation-frame sample.
+    }
+  }
+
+  installCurrentTimeBoundary();
 
   function formatTime(value) {
     if (!Number.isFinite(value) || value < 0) {
@@ -729,10 +819,10 @@
   }
 
   function showError(message) {
-    seeking = false;
     if (currentTrackPlayback) {
-      currentTrackPlayback.accumulating = false;
+      finishContentSample(currentTrackPlayback.lastPositionMs);
     }
+    seeking = false;
     if (errorLabel) {
       errorLabel.textContent = message;
       errorLabel.hidden = false;
@@ -801,7 +891,9 @@
     }
 
     seek.disabled =
-      !hasTrack() || !currentTrackPlayback || playbackState === "error" || total === null || total <= 0;
+      !hasTrack() || !activeSession || !activeSession.active ||
+      activeSession.queueState !== "ready" || !currentTrackPlayback ||
+      playbackState === "error" || total === null || total <= 0;
   }
 
   function syncControls() {
@@ -814,7 +906,9 @@
     } else if (selected && !audio.paused) {
       action = "Pause";
     }
-    toggle.disabled = !selected || !currentTrackPlayback;
+    var replayAvailable = Boolean(selected && playbackState === "ended" &&
+      activeSession && !activeSession.active && activeSession.queueState === "exhausted");
+    toggle.disabled = !selected || (!currentTrackPlayback && !replayAvailable);
     toggle.textContent = action;
     toggle.setAttribute(
       "aria-label",
@@ -874,7 +968,8 @@
   }
 
   function startPlayback() {
-    if (!currentTrack || !currentTrackPlayback) {
+    if (!currentTrack || !currentTrackPlayback || !activeSession ||
+        !activeSession.active || activeSession.queueState !== "ready") {
       return;
     }
     playbackGeneration += 1;
@@ -957,14 +1052,22 @@
   }
 
   function finishSession(queueState) {
-    if (currentTrackPlayback) {
-      currentTrackPlayback.accumulating = false;
-    }
+    finishContentSample();
     if (activeSession) {
       activeSession.active = false;
       activeSession.queue = [];
       activeSession.queueState = queueState;
     }
+    // Exhaustion is a hard playback boundary for both natural ends and
+    // explicit skips. In particular, skipping the final Track must not leave
+    // the old media playing after its Session and Queue have been destroyed.
+    playbackGeneration += 1;
+    if (!audio.paused) {
+      ignoreNextPause = true;
+      audio.pause();
+    }
+    seeking = false;
+    currentTrackPlayback = null;
     syncControls();
   }
 
@@ -978,6 +1081,9 @@
     currentTrack = session.queue[index];
     currentTrackPlayback = {
       id: trackPlaybackId,
+      trackId: currentTrack.id,
+      mixGenerationKey: options.mixGenerationKey || null,
+      mixSaveRequested: false,
       listenedMs: 0,
       lastPositionMs: 0,
       reportedDurationMs: 0,
@@ -994,13 +1100,6 @@
     syncControls();
     updateProgress(0);
 
-    if (options.mixGenerationKey) {
-      // Candidate saving is independent of Session/Full Listen submission.
-      saveMixCandidate(options.mixGenerationKey, currentTrack.id).catch(function () {
-        // Playback continues; a later manual pick can retry the idempotent save.
-      });
-    }
-
     playbackGeneration += 1;
     audio.src = currentTrack.url;
     audio.load();
@@ -1012,10 +1111,7 @@
     if (!session || !session.active) {
       return;
     }
-    if (currentTrackPlayback) {
-      sampleAccumulator(true);
-      currentTrackPlayback.accumulating = false;
-    }
+    finishContentSample();
     var nextIndex = session.index + 1;
     if (nextIndex < session.queue.length) {
       if (!audio.paused) {
@@ -1040,10 +1136,7 @@
       return;
     }
 
-    if (currentTrackPlayback && !seeking) {
-      sampleAccumulator(true);
-      currentTrackPlayback.accumulating = false;
-    }
+    finishContentSample();
     if (activeSession) {
       activeSession.active = false;
       activeSession.queue = [];
@@ -1080,17 +1173,7 @@
     syncControls();
     updateProgress(0);
 
-    var preparation = Promise.resolve();
-    if (selection.kind === "mix" && options.mixGenerationKey && !(session.selection.id > 0)) {
-      preparation = saveMixCandidate(options.mixGenerationKey, context[0].id).then(function (result) {
-        if (isCurrentSession(session, generation)) {
-          session.selection = { kind: "mix", id: Number(result.mix_id) };
-          syncSessionData();
-        }
-      });
-    }
-
-    preparation.then(function () {
+    Promise.resolve().then(function () {
       if (!isCurrentSession(session, generation)) {
         return null;
       }
@@ -1167,34 +1250,34 @@
       var mixContainer = mixTrigger.closest(".mix-detail") || mixTrigger.closest(".mix-card");
       var mixContext = contextTracks(mixContainer);
       var mixId = Number(mixTrigger.getAttribute("data-mix-id"));
-      var generationKey = mixTrigger.getAttribute("data-mix-generation-key");
-      if (mixContext.length > 0 && (mixId > 0 || generationKey)) {
+      if (mixContext.length > 0 && mixId > 0) {
         event.preventDefault();
-        beginManualSession(
-          { kind: "mix", id: mixId > 0 ? mixId : 0 },
-          mixContext,
-          { mixGenerationKey: generationKey }
-        );
+        beginManualSession({ kind: "mix", id: mixId }, mixContext, {});
       }
     }
   });
 
   toggle.addEventListener("click", function () {
-    if (!hasTrack() || !currentTrackPlayback) {
+    if (!hasTrack()) {
       return;
     }
-    if (audio.paused) {
-      if (audio.ended && currentTrack) {
-        // Exhaustion ended the old Session. Replay is a new manual Track pick,
-        // never a repeat within the destroyed Queue.
-        beginManualSession(
-          { kind: "track", id: currentTrack.id },
-          [currentTrack],
-          {}
-        );
-      } else {
-        startPlayback();
-      }
+    if (playbackState === "ended" && activeSession && !activeSession.active) {
+      // Replay is a new manual Track pick with new Session/Track Playback IDs,
+      // never a resume of the exhausted Session or its destroyed Queue.
+      beginManualSession(
+        { kind: "track", id: currentTrack.id },
+        [currentTrack],
+        { mixGenerationKey: currentTrack.mixGenerationKey }
+      );
+      return;
+    }
+    if (!activeSession || !activeSession.active || !currentTrackPlayback) {
+      return;
+    }
+    if (audio.ended) {
+      advanceQueue();
+    } else if (audio.paused) {
+      startPlayback();
     } else {
       audio.pause();
     }
@@ -1216,6 +1299,9 @@
       if (seek.disabled) {
         return;
       }
+      // Capture content up to the old position before applying the slider's
+      // destination. The native currentTime boundary also covers script seeks.
+      finishContentSample(currentPositionMs());
       seeking = true;
       if (currentTrackPlayback) {
         currentTrackPlayback.accumulating = false;
@@ -1242,10 +1328,12 @@
 
   audio.addEventListener("loadstart", function () {
     if (currentTrackPlayback) {
-      currentTrackPlayback.accumulating = false;
+      finishContentSample(currentTrackPlayback.lastPositionMs);
       currentTrackPlayback.buffering = true;
       currentTrackPlayback.lastPositionMs = currentPositionMs();
-      setPlaybackState("loading");
+      if (playbackState !== "paused") {
+        setPlaybackState("loading");
+      }
       syncControls();
     }
   });
@@ -1268,6 +1356,7 @@
       currentTrackPlayback.accumulating = !seeking && !audio.seeking;
       setPlaybackState("playing");
       syncControls();
+      saveCandidateForConfirmedPlayback();
     }
   });
   audio.addEventListener("pause", function () {
@@ -1276,8 +1365,7 @@
       return;
     }
     if (currentTrackPlayback) {
-      sampleAccumulator(true);
-      currentTrackPlayback.accumulating = false;
+      finishContentSample();
       currentTrackPlayback.lastPositionMs = currentPositionMs();
     }
     if (hasTrack() && audio.paused && !audio.ended && playbackState !== "error") {
@@ -1289,15 +1377,12 @@
     if (!audio.ended || !currentTrackPlayback) {
       return;
     }
-    sampleAccumulator(true);
-    currentTrackPlayback.accumulating = false;
     advanceQueue();
   });
   audio.addEventListener("waiting", function () {
     if (currentTrackPlayback && !audio.paused && !audio.ended && !audio.error) {
-      sampleAccumulator(true);
+      finishContentSample();
       currentTrackPlayback.buffering = true;
-      currentTrackPlayback.accumulating = false;
       currentTrackPlayback.lastPositionMs = currentPositionMs();
       setPlaybackState("loading");
       syncControls();
@@ -1329,21 +1414,23 @@
     sampleAccumulator(false);
   });
   audio.addEventListener("seeking", function () {
-    seeking = true;
     if (currentTrackPlayback) {
-      // Do not sample across this boundary: currentTime may already contain
-      // the seek destination, which is not listening evidence.
-      currentTrackPlayback.accumulating = false;
+      // Script seeks were already sampled by the currentTime setter. For a
+      // native seek, retain only the latest pre-seek frame; currentTime may
+      // already be the destination and must never become listening evidence.
+      finishContentSample(currentTrackPlayback.lastPositionMs);
       currentTrackPlayback.lastPositionMs = currentPositionMs();
       updateProgress();
     }
+    seeking = true;
   });
   audio.addEventListener("seeked", function () {
     seeking = false;
     if (currentTrackPlayback) {
       currentTrackPlayback.lastPositionMs = currentPositionMs();
       currentTrackPlayback.buffering = audio.readyState < 3;
-      currentTrackPlayback.accumulating = !audio.paused && !audio.ended &&
+      currentTrackPlayback.accumulating = Boolean(activeSession && activeSession.active &&
+        activeSession.queueState === "ready") && !audio.paused && !audio.ended &&
         !currentTrackPlayback.buffering;
     }
     syncControls();
@@ -1356,23 +1443,39 @@
     syncControls();
   });
 
-  // Timers only sample the media position; they never add wall-clock listening
-  // time. This also catches threshold crossings between coarse timeupdate events.
+  // Animation frames provide a recent pre-boundary position; the timer is a
+  // background-tab fallback. Neither adds wall time—both sample media position.
+  function sampleAnimationFrame() {
+    if (currentTrackPlayback && currentTrackPlayback.accumulating) {
+      sampleAccumulator(false);
+    }
+    window.requestAnimationFrame(sampleAnimationFrame);
+  }
+  if (typeof window.requestAnimationFrame === "function") {
+    window.requestAnimationFrame(sampleAnimationFrame);
+  }
   window.setInterval(function () {
     if (currentTrackPlayback && currentTrackPlayback.accumulating) {
       sampleAccumulator(false);
     }
   }, 100);
 
-  window.addEventListener("beforeunload", function () {
-    if (currentTrackPlayback) {
-      currentTrackPlayback.accumulating = false;
+  function finalizeForUnload() {
+    if (unloadFinalized) {
+      return;
     }
+    unloadFinalized = true;
+    // Submit any newly crossed threshold before ending the Session. The Full
+    // Listen request uses fetch keepalive and retains its idempotency payload.
+    finishContentSample();
+    playbackGeneration += 1;
     if (activeSession) {
       activeSession.active = false;
       activeSession.queue = [];
     }
-  });
+  }
+  window.addEventListener("beforeunload", finalizeForUnload);
+  window.addEventListener("pagehide", finalizeForUnload);
 
   syncControls();
 })();
