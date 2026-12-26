@@ -461,10 +461,39 @@ impl PilotFixture {
         track_id
     }
 
-    async fn seed_full_listen(&self) {
+    async fn seed_mix_play(&self) -> i64 {
+        let cache = MixCache::new();
+        let candidates = daily_candidates(
+            &self.pool,
+            &cache,
+            self.host_id,
+            &MixWeights::default(),
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+        let candidate = candidates
+            .iter()
+            .find(|candidate| {
+                candidate
+                    .tracks
+                    .iter()
+                    .any(|track| track.id == self.track_id)
+            })
+            .expect("a playable candidate contains the fixture Track");
+        let saved = save_candidate_for_playback(
+            &self.pool,
+            &cache,
+            self.host_id,
+            &candidate.generation_key,
+            self.track_id,
+        )
+        .await
+        .unwrap();
         let request: FullListenRequest = serde_json::from_value(json!({
-            "session": {"selection": {"kind": "album", "id": self.album_id},
-                "starting_track_id": self.track_id, "starting_track_playback_id": "starting-playback",
+            "session": {"selection": {"kind": "mix", "id": saved.mix_id},
+                "starting_track_id": self.track_id, "starting_track_playback_id": "mix-starting-playback",
                 "started_at": "2026-12-26T10:00:00Z"},
             "track_id": self.track_id, "duration_ms": 180_000, "listened_ms": 90_000,
             "position_ms": 90_000, "crossed_at": "2026-12-26T10:01:30Z"
@@ -472,12 +501,13 @@ impl PilotFixture {
         playback::record_full_listen(
             &self.pool,
             self.host_id,
-            "session-1",
-            "starting-playback",
+            "mix-session-1",
+            "mix-starting-playback",
             request,
         )
         .await
         .unwrap();
+        saved.mix_id
     }
 
     async fn product_snapshot(&self) -> Value {
@@ -787,8 +817,14 @@ async fn stored_mix_snapshot(pool: &SqlitePool, mix_id: i64) -> Value {
 #[tokio::test]
 async fn exact_verification_is_complete_cached_offline_and_preserves_history() {
     let fixture = PilotFixture::new(true).await;
-    fixture.seed_full_listen().await;
+    let mix_id = fixture.seed_mix_play().await;
     let before = fixture.product_snapshot().await;
+    assert_eq!(
+        before["mix_play_ownership"].as_array().map(Vec::len),
+        Some(1),
+        "zero-change proof must contain a real context-scoped Mix Play"
+    );
+    assert_eq!(before["mix_play_ownership"][0][5], json!(mix_id));
     let transport = core_mock();
     let service = fixture.service(
         transport.clone(),
@@ -825,6 +861,7 @@ async fn exact_verification_is_complete_cached_offline_and_preserves_history() {
         baseline.playback_session_count, 1,
         "count actual stored Session rows"
     );
+    assert_eq!(baseline.mix_play_count, 1);
     assert_eq!(baseline.verification.unwrap().state, "confirmed");
     let offline = service
         .verify(fixture.album_id, fixture.host_id, None, false)
@@ -3097,7 +3134,7 @@ async fn complete_vorbis_valid_conflicting_releases_are_visible() {
 async fn supplementary_is_unused_in_mix_candidates_explanations_and_saved_contents() {
     let fixture = PilotFixture::new(true).await;
     fixture.add_second_album().await;
-    fixture.seed_full_listen().await;
+    let mix_id = fixture.seed_mix_play().await;
     let weights = MixWeights::default();
     let cache = MixCache::new();
     let before = daily_candidates(
@@ -3112,21 +3149,19 @@ async fn supplementary_is_unused_in_mix_candidates_explanations_and_saved_conten
     .unwrap();
     assert_eq!(before.len(), 4);
     assert!(before.iter().all(|candidate| !candidate.tracks.is_empty()));
-    let first = &before[0];
-    let saved = save_candidate_for_playback(
-        &fixture.pool,
-        &cache,
-        fixture.host_id,
-        &first.generation_key,
-        first.tracks[0].id,
-    )
-    .await
-    .unwrap();
-    let saved_before = load_saved_mix(&fixture.pool, saved.mix_id, fixture.host_id)
+    let saved_before = load_saved_mix(&fixture.pool, mix_id, fixture.host_id)
         .await
         .unwrap()
         .unwrap();
-    let stored_before = stored_mix_snapshot(&fixture.pool, saved.mix_id).await;
+    assert_eq!(saved_before.mix_play_count, 1);
+    let stored_before = stored_mix_snapshot(&fixture.pool, mix_id).await;
+    let product_before = fixture.product_snapshot().await;
+    assert!(
+        product_before["mix_play_ownership"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|row| row[5] == json!(mix_id))),
+        "supplementary non-use proof must include the saved Mix's actual Mix Play"
+    );
 
     let service = fixture.service(core_mock(), Arc::new(FakeClock::new()), Duration::ZERO);
     service
@@ -3156,15 +3191,20 @@ async fn supplementary_is_unused_in_mix_candidates_explanations_and_saved_conten
         candidate_snapshot(&before),
         "supplementary data changed Mix ranking, candidates, or explanations"
     );
-    let saved_after = load_saved_mix(&fixture.pool, saved.mix_id, fixture.host_id)
+    let saved_after = load_saved_mix(&fixture.pool, mix_id, fixture.host_id)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(saved_snapshot(&saved_after), saved_snapshot(&saved_before));
-    let stored_after = stored_mix_snapshot(&fixture.pool, saved.mix_id).await;
+    let stored_after = stored_mix_snapshot(&fixture.pool, mix_id).await;
     assert_eq!(
         stored_after, stored_before,
         "supplementary data changed immutable saved-Mix contents"
+    );
+    assert_eq!(
+        fixture.product_snapshot().await,
+        product_before,
+        "supplementary caching changed identity, listening, Mix Play ownership, or saved Mixes"
     );
     let saved_rendered = saved_snapshot(&saved_after).to_string();
     assert!(!saved_rendered.contains("4.73"));
@@ -3351,6 +3391,10 @@ async fn incomplete_identifier_snapshots_are_quarantined_and_block_verification(
             .observations
             .iter()
             .all(|observation| observation.state == "quarantined")
+    );
+    assert!(
+        partial.scanned_at.is_none(),
+        "incomplete imports must not inherit a fabricated identifier scan time"
     );
 
     let verified = service
@@ -3558,46 +3602,53 @@ async fn exact_duration_and_credit_evidence_is_independent_and_required() {
 
 #[tokio::test]
 async fn recording_credit_names_and_joinphrases_are_compared() {
-    let fixture = PilotFixture::new(true).await;
-    let transport = Arc::new(MockTransport::new(|request| {
-        let url = request.url.as_str();
-        if url.contains(&format!("/release/{RELEASE}")) {
-            Ok(response(
-                request,
-                200,
-                release_json(
-                    RELEASE,
-                    RELEASE_TRACK,
-                    RECORDING,
-                    "Album",
-                    "Song",
-                    1,
-                    180_000,
-                    false,
-                ),
-            ))
-        } else if url.contains(&format!("/recording/{RECORDING}")) {
-            let mut value: Value = serde_json::from_str(&recording_json(RECORDING)).unwrap();
-            value["artist-credit"][0]["joinphrase"] = Value::String(" & ".into());
-            Ok(response(request, 200, value.to_string()))
-        } else if url.contains(&format!("/artist/{ARTIST}")) {
-            Ok(response(request, 200, artist_json()))
-        } else {
-            Ok(response(request, 404, "{}".into()))
-        }
-    }));
-    let service = fixture.service(transport, Arc::new(FakeClock::new()), Duration::ZERO);
-    let verified = service
-        .verify(fixture.album_id, fixture.host_id, None, false)
-        .await
-        .unwrap();
-    assert_eq!(verified.state, "conflict");
-    assert!(
-        verified
-            .evidence
-            .iter()
-            .any(|issue| issue.contains("joinphrases"))
-    );
+    for (field, changed, expected) in [
+        ("joinphrase", " & ", "joinphrases"),
+        ("name", "Different Credited Name", "credited names"),
+    ] {
+        let fixture = PilotFixture::new(true).await;
+        let transport = Arc::new(MockTransport::new(move |request| {
+            let url = request.url.as_str();
+            if url.contains(&format!("/release/{RELEASE}")) {
+                Ok(response(
+                    request,
+                    200,
+                    release_json(
+                        RELEASE,
+                        RELEASE_TRACK,
+                        RECORDING,
+                        "Album",
+                        "Song",
+                        1,
+                        180_000,
+                        false,
+                    ),
+                ))
+            } else if url.contains(&format!("/recording/{RECORDING}")) {
+                let mut value: Value = serde_json::from_str(&recording_json(RECORDING)).unwrap();
+                value["artist-credit"][0][field] = Value::String(changed.into());
+                Ok(response(request, 200, value.to_string()))
+            } else if url.contains(&format!("/artist/{ARTIST}")) {
+                Ok(response(request, 200, artist_json()))
+            } else {
+                Ok(response(request, 404, "{}".into()))
+            }
+        }));
+        let service = fixture.service(transport, Arc::new(FakeClock::new()), Duration::ZERO);
+        let verified = service
+            .verify(fixture.album_id, fixture.host_id, None, false)
+            .await
+            .unwrap();
+        assert_eq!(verified.state, "conflict", "field {field}");
+        assert!(
+            verified
+                .evidence
+                .iter()
+                .any(|issue| issue.contains(expected)),
+            "field {field} lacked {expected:?}: {:?}",
+            verified.evidence
+        );
+    }
 }
 
 #[tokio::test]
@@ -3671,7 +3722,38 @@ async fn malformed_remote_ids_store_visible_conflict_and_demote_tracks() {
 #[tokio::test]
 async fn repeated_recording_with_unique_positions_can_form_one_to_one_mapping() {
     let fixture = PilotFixture::new(true).await;
-    fixture.add_track_to_album("Song", 2, 180_000).await;
+    let second_track_id = fixture.add_track_to_album("Song", 2, 180_000).await;
+    let second_media_file_id =
+        sqlx::query_scalar::<_, i64>("SELECT id FROM media_files WHERE track_id = ?")
+            .bind(second_track_id)
+            .fetch_one(&fixture.pool)
+            .await
+            .unwrap();
+    sqlx::query(
+        "DELETE FROM media_file_identifier_observations \
+         WHERE media_file_id = ? AND identifier_kind = 'release_track'",
+    )
+    .bind(fixture.media_file_id)
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
+    fixture
+        .add_observation(second_media_file_id, 0, "recording", RECORDING, true)
+        .await;
+    let release_track_declarations = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM media_file_identifier_observations o \
+         JOIN media_files mf ON mf.id = o.media_file_id \
+         WHERE mf.track_id IN (?, ?) AND o.identifier_kind = 'release_track'",
+    )
+    .bind(fixture.track_id)
+    .bind(second_track_id)
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        release_track_declarations, 0,
+        "fixture must exercise Recording-only selection"
+    );
     let transport = Arc::new(MockTransport::new(|request| {
         let url = request.url.as_str();
         if url.contains(&format!("/release/{RELEASE}")) {
@@ -3710,6 +3792,14 @@ async fn repeated_recording_with_unique_positions_can_form_one_to_one_mapping() 
         .await
         .unwrap();
     assert_eq!(verified.state, "confirmed", "{:?}", verified.evidence);
+    assert_eq!(verified.tracks.len(), 2);
+    assert!(
+        verified.tracks.iter().all(|track| {
+            track.state == "confirmed" && track.recording_mbid.as_deref() == Some(RECORDING)
+        }),
+        "each Recording-only declaration must map by its own exact position: {:?}",
+        verified.tracks
+    );
 }
 
 #[tokio::test]

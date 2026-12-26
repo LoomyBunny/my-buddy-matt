@@ -1306,6 +1306,32 @@ mod tests {
         tag
     }
 
+    fn syncsafe_bytes(size: usize) -> [u8; 4] {
+        let size = size as u32;
+        [
+            ((size >> 21) & 0x7f) as u8,
+            ((size >> 14) & 0x7f) as u8,
+            ((size >> 7) & 0x7f) as u8,
+            (size & 0x7f) as u8,
+        ]
+    }
+
+    fn v3_frame(id: &str, content: &[u8]) -> Vec<u8> {
+        let mut frame = id.as_bytes().to_vec();
+        frame.extend_from_slice(&(content.len() as u32).to_be_bytes());
+        frame.extend_from_slice(&[0, 0]);
+        frame.extend_from_slice(content);
+        frame
+    }
+
+    fn v4_frame_with_flags(id: &str, flags: u8, encoded_content: &[u8]) -> Vec<u8> {
+        let mut frame = id.as_bytes().to_vec();
+        frame.extend_from_slice(&syncsafe_bytes(encoded_content.len()));
+        frame.extend_from_slice(&[0, flags]);
+        frame.extend_from_slice(encoded_content);
+        frame
+    }
+
     #[test]
     fn id3_preserves_duplicate_frames_and_null_separated_artist_order() {
         const A: &str = "44444444-4444-4444-8444-444444444444";
@@ -1505,6 +1531,71 @@ mod tests {
     }
 
     #[test]
+    fn complete_v23_tag_unsynchronisation_preserves_frame_size_walking() {
+        const ARTIST: &str = "44444444-4444-4444-8444-444444444444";
+        const TRACK: &str = "33333333-3333-4333-8333-333333333333";
+        let mut first = vec![1];
+        first.extend_from_slice(&utf16le("MusicBrainz Artist Id", true));
+        first.extend_from_slice(&[0, 0]);
+        first.extend_from_slice(&utf16le(ARTIST, true));
+        let mut second = vec![3];
+        second.extend_from_slice(b"MusicBrainz Release Track Id\0");
+        second.extend_from_slice(TRACK.as_bytes());
+        let decoded_body: Vec<u8> = vec![v3_frame("TXXX", &first), v3_frame("TXXX", &second)]
+            .into_iter()
+            .flatten()
+            .collect();
+        let encoded_body = unsynchronised(&decoded_body);
+        assert!(encoded_body.len() > decoded_body.len());
+        let mut bytes = vec![b'I', b'D', b'3', 3, 0, 0x80];
+        bytes.extend_from_slice(&syncsafe_bytes(encoded_body.len()));
+        bytes.extend_from_slice(&encoded_body);
+
+        let mut observations = Vec::new();
+        let report = parse_id3_tag(&bytes, 0, &mut observations).unwrap();
+        assert!(report.complete, "{:?}", report.diagnostics);
+        let values: Vec<&str> = observations
+            .iter()
+            .map(|observation| observation.value.as_str())
+            .collect();
+        assert_eq!(values, vec![ARTIST, TRACK]);
+    }
+
+    #[test]
+    fn complete_v24_encoded_offsets_and_combined_frame_fields_reach_later_frames() {
+        const ARTIST: &str = "44444444-4444-4444-8444-444444444444";
+        const TRACK: &str = "33333333-3333-4333-8333-333333333333";
+        let mut first_content = vec![1];
+        first_content.extend_from_slice(&utf16le("MusicBrainz Artist Id", true));
+        first_content.extend_from_slice(&[0, 0]);
+        first_content.extend_from_slice(&utf16le(ARTIST, true));
+        let mut first_payload = vec![7]; // Group identifier.
+        first_payload.extend_from_slice(&syncsafe_bytes(first_content.len()));
+        first_payload.extend_from_slice(&first_content);
+        let first_encoded = unsynchronised(&first_payload);
+        let first = v4_frame_with_flags("TXXX", 0x40 | 0x01 | 0x02, &first_encoded);
+
+        let mut second_content = vec![3];
+        second_content.extend_from_slice(b"MusicBrainz Release Track Id\0");
+        second_content.extend_from_slice(TRACK.as_bytes());
+        let second_encoded = unsynchronised(&second_content);
+        let second = v4_frame_with_flags("TXXX", 0x02, &second_encoded);
+        let encoded_body: Vec<u8> = vec![first, second].into_iter().flatten().collect();
+        let mut bytes = vec![b'I', b'D', b'3', 4, 0, 0x80];
+        bytes.extend_from_slice(&syncsafe_bytes(encoded_body.len()));
+        bytes.extend_from_slice(&encoded_body);
+
+        let mut observations = Vec::new();
+        let report = parse_id3_tag(&bytes, 0, &mut observations).unwrap();
+        assert!(report.complete, "{:?}", report.diagnostics);
+        let values: Vec<&str> = observations
+            .iter()
+            .map(|observation| observation.value.as_str())
+            .collect();
+        assert_eq!(values, vec![ARTIST, TRACK]);
+    }
+
+    #[test]
     fn utf16_values_inherit_description_byte_order() {
         const A: &str = "44444444-4444-4444-8444-444444444444";
         const B: &str = "55555555-5555-4555-8555-555555555555";
@@ -1523,6 +1614,33 @@ mod tests {
             .map(|observation| observation.value.as_str())
             .collect();
         assert_eq!(values, vec![A, B]);
+    }
+
+    #[test]
+    fn mixed_utf16_byte_orders_are_quarantined() {
+        const ID: &str = "44444444-4444-4444-8444-444444444444";
+        let mut content = vec![1];
+        content.extend_from_slice(&utf16le("MusicBrainz Artist Id", true));
+        content.extend_from_slice(&[0, 0]);
+        content.extend_from_slice(&[0xfe, 0xff]);
+        for unit in ID.encode_utf16() {
+            content.extend_from_slice(&unit.to_be_bytes());
+        }
+        let bytes = test_tag(vec![test_frame("TXXX", &content)]);
+        let mut observations = Vec::new();
+        let report = parse_id3_tag(&bytes, 0, &mut observations).unwrap();
+        assert!(!report.complete);
+        assert!(
+            report
+                .diagnostics
+                .join("\n")
+                .contains("mixed UTF-16 byte orders"),
+            "{:?}",
+            report.diagnostics
+        );
+        assert_eq!(observations.len(), 1);
+        assert_eq!(observations[0].identifier_kind, IdentifierKind::Unparsed);
+        assert!(!observations[0].is_valid);
     }
 
     #[test]
@@ -1553,19 +1671,68 @@ mod tests {
     }
 
     #[test]
+    fn encoded_supported_and_unclassifiable_frames_are_visible_without_unknown_raw_caching() {
+        const TRACK: &str = "33333333-3333-4333-8333-333333333333";
+        const RECORDING: &str = "22222222-2222-4222-8222-222222222222";
+        let mut supported_content = UFID_OWNER.as_bytes().to_vec();
+        supported_content.push(0);
+        supported_content.extend_from_slice(RECORDING.as_bytes());
+        let mut supported = test_frame("UFID", &supported_content);
+        supported[9] = 0x08;
+        let unknown_content = [3, 0xff, 0xfe, 0x00];
+        let mut unknown = test_frame("TXXX", &unknown_content);
+        unknown[9] = 0x08;
+        let bytes = test_tag(vec![
+            supported,
+            unknown,
+            test_txxx("MusicBrainz Release Track Id", TRACK),
+        ]);
+
+        let mut observations = Vec::new();
+        let report = parse_id3_tag(&bytes, 0, &mut observations).unwrap();
+        assert!(!report.complete);
+        let diagnostics = report.diagnostics.join("\n");
+        assert!(
+            diagnostics.contains("compressed or encrypted"),
+            "{diagnostics}"
+        );
+        assert!(
+            diagnostics.contains("could not be classified"),
+            "{diagnostics}"
+        );
+        assert_eq!(observations.len(), 2);
+        assert_eq!(observations[0].identifier_kind, IdentifierKind::Unparsed);
+        assert_eq!(observations[0].namespace, "UFID");
+        assert_eq!(observations[0].key, UFID_OWNER);
+        assert_eq!(observations[0].value_hex, hex(&supported_content));
+        assert!(
+            observations
+                .iter()
+                .all(|observation| observation.value_hex != hex(&unknown_content)),
+            "unclassifiable raw bytes must be withheld"
+        );
+        assert_eq!(observations[1].value, TRACK);
+        assert!(observations[1].is_valid);
+    }
+
+    #[test]
     fn apic_and_unrelated_frames_are_not_cached_as_identity_evidence() {
         const TRACK: &str = "33333333-3333-4333-8333-333333333333";
         let mut apic = test_frame("APIC", b"SECRET-IMAGE-BYTES");
         apic[9] = 0x08;
         let mut unrelated = test_txxx("Unrelated", "encoded");
         unrelated[9] = 0x08;
+        let mut unrelated_ufid = test_frame("UFID", b"https://example.com\0SECRET-UFID");
+        unrelated_ufid[9] = 0x08;
         let bytes = test_tag(vec![
             apic,
             unrelated,
+            unrelated_ufid,
             test_txxx("MusicBrainz Release Track Id", TRACK),
         ]);
         let mut observations = Vec::new();
-        parse_id3_tag(&bytes, 0, &mut observations).unwrap();
+        let report = parse_id3_tag(&bytes, 0, &mut observations).unwrap();
+        assert!(report.complete, "{:?}", report.diagnostics);
         assert_eq!(observations.len(), 1);
         assert!(
             observations
@@ -1575,6 +1742,8 @@ mod tests {
         assert!(!observations.iter().any(|observation| {
             observation.value.contains("SECRET-IMAGE-BYTES")
                 || observation.value_hex.contains(&hex(b"SECRET-IMAGE-BYTES"))
+                || observation.value.contains("SECRET-UFID")
+                || observation.value_hex.contains(&hex(b"SECRET-UFID"))
                 || observation.value == "encoded"
         }));
         assert_eq!(observations[0].value, TRACK);
