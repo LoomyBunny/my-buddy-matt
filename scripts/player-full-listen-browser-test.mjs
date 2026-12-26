@@ -178,6 +178,8 @@ async function playerState() {
       listenedMs: Number(player.getAttribute("data-listened-ms")),
       fullListenState: player.getAttribute("data-full-listen-state"),
       skipDisabled: document.getElementById("player-skip").disabled,
+      toggle: document.getElementById("player-toggle").textContent,
+      toggleDisabled: document.getElementById("player-toggle").disabled,
       seekDisabled: document.getElementById("player-seek").disabled,
       currentTime: audio.currentTime,
       duration: Number.isFinite(audio.duration) ? audio.duration : null,
@@ -639,6 +641,10 @@ try {
   assert.equal(state.sessionId, "");
   assert.deepEqual(state.queueIds, []);
   assert.equal(state.skipDisabled, true);
+  assert.equal(state.seekDisabled, true, "explicit-skip exhaustion must disable seeking");
+  assert.equal(state.paused, true, "skipping the final Track must pause audio");
+  assert.equal(state.toggle, "Replay");
+  assert.equal(state.toggleDisabled, false, "Replay may start a new Session");
   assert.match(state.status, /Playback Queue exhausted/);
   assert.equal(new Set(albumQueue).size, 4);
   assert.deepEqual([...albumQueue].sort((a, b) => a - b), [...initialQueue].sort((a, b) => a - b));
@@ -754,6 +760,35 @@ try {
       .filter((url) => new URL(url).origin !== location.origin);
   `);
   assert.deepEqual(outbound, []);
+
+  // Explicit-skip exhaustion is also a hard boundary. Replay must create a
+  // new Session/Track Playback rather than resume the old media or Queue.
+  let explicitSession = null;
+  let explicitPlayback = null;
+  for (;;) {
+    state = await playerState();
+    if (state.queueExhausted) break;
+    explicitSession = state.sessionId;
+    explicitPlayback = state.playbackId;
+    const previousIndex = state.queueIndex;
+    await click("#player-skip");
+    await waitForScript(`
+      return document.getElementById("player").getAttribute("data-queue-exhausted") === "true" ||
+        document.getElementById("player").getAttribute("data-queue-index") !== ${JSON.stringify(String(previousIndex))};
+    `, "explicit-skip exhaustion boundary");
+    if (!(await playerState()).queueExhausted) await waitForPlaying("Track before final explicit skip");
+  }
+  state = await playerState();
+  assert.equal(state.paused, true);
+  assert.equal(state.seekDisabled, true);
+  assert.equal(state.sessionId, "");
+  await click("#player-toggle");
+  state = await waitForPlaying("Replay after explicit-skip exhaustion");
+  assert.notEqual(state.sessionId, explicitSession);
+  assert.notEqual(state.playbackId, explicitPlayback);
+  assert.equal(state.selectionKind, "track");
+  assert.ok(state.currentTime < 1, "Replay must not resume the skipped Track Playback");
+  await pausePlayback();
 
   console.log("Focused Full Listen browser verification passed: accumulation, seeks/pause/buffering/rates, retry idempotency, fixed Album/Mix/Track Queues, skips, exhaustion, HTMX/reload, Candidate saving, and exact-zero volume.");
 } catch (error) {

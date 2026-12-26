@@ -801,7 +801,9 @@
     }
 
     seek.disabled =
-      !hasTrack() || !currentTrackPlayback || playbackState === "error" || total === null || total <= 0;
+      !hasTrack() || !activeSession || !activeSession.active ||
+      activeSession.queueState !== "ready" || !currentTrackPlayback ||
+      playbackState === "error" || total === null || total <= 0;
   }
 
   function syncControls() {
@@ -814,7 +816,9 @@
     } else if (selected && !audio.paused) {
       action = "Pause";
     }
-    toggle.disabled = !selected || !currentTrackPlayback;
+    var replayAvailable = Boolean(selected && playbackState === "ended" &&
+      activeSession && !activeSession.active && activeSession.queueState === "exhausted");
+    toggle.disabled = !selected || (!currentTrackPlayback && !replayAvailable);
     toggle.textContent = action;
     toggle.setAttribute(
       "aria-label",
@@ -874,7 +878,8 @@
   }
 
   function startPlayback() {
-    if (!currentTrack || !currentTrackPlayback) {
+    if (!currentTrack || !currentTrackPlayback || !activeSession ||
+        !activeSession.active || activeSession.queueState !== "ready") {
       return;
     }
     playbackGeneration += 1;
@@ -965,6 +970,16 @@
       activeSession.queue = [];
       activeSession.queueState = queueState;
     }
+    // Exhaustion is a hard playback boundary for both natural ends and
+    // explicit skips. In particular, skipping the final Track must not leave
+    // the old media playing after its Session and Queue have been destroyed.
+    playbackGeneration += 1;
+    if (!audio.paused) {
+      ignoreNextPause = true;
+      audio.pause();
+    }
+    seeking = false;
+    currentTrackPlayback = null;
     syncControls();
   }
 
@@ -1180,21 +1195,26 @@
   });
 
   toggle.addEventListener("click", function () {
-    if (!hasTrack() || !currentTrackPlayback) {
+    if (!hasTrack()) {
       return;
     }
-    if (audio.paused) {
-      if (audio.ended && currentTrack) {
-        // Exhaustion ended the old Session. Replay is a new manual Track pick,
-        // never a repeat within the destroyed Queue.
-        beginManualSession(
-          { kind: "track", id: currentTrack.id },
-          [currentTrack],
-          {}
-        );
-      } else {
-        startPlayback();
-      }
+    if (playbackState === "ended" && activeSession && !activeSession.active) {
+      // Replay is a new manual Track pick with new Session/Track Playback IDs,
+      // never a resume of the exhausted Session or its destroyed Queue.
+      beginManualSession(
+        { kind: "track", id: currentTrack.id },
+        [currentTrack],
+        { mixGenerationKey: currentTrack.mixGenerationKey }
+      );
+      return;
+    }
+    if (!activeSession || !activeSession.active || !currentTrackPlayback) {
+      return;
+    }
+    if (audio.ended) {
+      advanceQueue();
+    } else if (audio.paused) {
+      startPlayback();
     } else {
       audio.pause();
     }

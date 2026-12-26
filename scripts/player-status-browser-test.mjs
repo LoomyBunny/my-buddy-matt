@@ -520,6 +520,12 @@ try {
     playbackBeforeNaturalEnd,
   );
 
+  const sessionBeforeExhaustion = await execute(
+    `return document.getElementById("player").getAttribute("data-session-id");`,
+  );
+  const playbackBeforeExhaustion = await execute(
+    `return document.getElementById("player").getAttribute("data-track-playback-id");`,
+  );
   await sendKeys(await element("#player-seek"), "\uE010");
   await waitForScript(
     `return document.getElementById("player").getAttribute("data-playback-state") === "ended" && document.getElementById("player").getAttribute("data-queue-exhausted") === "true";`,
@@ -529,10 +535,29 @@ try {
   assert.equal(state.title, "First Track");
   assert.match(state.status, /Playback Queue exhausted.*First Track/);
   assert.equal(state.toggle, "Replay");
+  assert.equal(state.toggleDisabled, false, "Replay may start a new Session");
   assert.equal(state.skipDisabled, true);
+  assert.equal(state.seekDisabled, true, "exhausted media must not be seekable");
+  assert.equal(state.audio.paused, true, "natural exhaustion must leave audio paused");
   assert.equal(state.sessionId, "");
   assert.equal(state.queueTrackIds, "");
   assert.ok(Math.abs(state.audio.currentTime - state.audio.duration) < 0.2);
+
+  await click("#player-toggle");
+  await waitForScript(
+    `return document.getElementById("player").getAttribute("data-queue-state") === "ready" && document.getElementById("player").getAttribute("data-playback-state") === "playing";`,
+    "Replay starting a new Session",
+  );
+  assert.notEqual(
+    await execute(`return document.getElementById("player").getAttribute("data-session-id");`),
+    sessionBeforeExhaustion,
+  );
+  assert.notEqual(
+    await execute(`return document.getElementById("player").getAttribute("data-track-playback-id");`),
+    playbackBeforeExhaustion,
+  );
+  assert.equal(await execute(`return document.getElementById("player").getAttribute("data-selection-kind");`), "track");
+  assert.ok((await snapshotPlayer()).audio.currentTime < 1, "Replay must not resume the exhausted Track Playback");
 
   await rm(secondFile);
   await click("button[data-play-track]");
