@@ -583,7 +583,9 @@ fn recent_full_listen_crossings(section: &str) -> Vec<&str> {
         .match_indices(ROW_MARKER)
         .map(|(index, _)| {
             let row = &section[index..];
-            let time = row.find(TIME_MARKER).expect("Full Listen should have a time");
+            let time = row
+                .find(TIME_MARKER)
+                .expect("Full Listen should have a time");
             let value = &row[time + TIME_MARKER.len()..];
             let end = value.find('"').expect("Full Listen time should end");
             &value[..end]
@@ -1716,13 +1718,8 @@ async fn recent_session_preserves_album_start_when_starting_track_is_skipped() {
         250,
         500,
     );
-    let post_album = put_full_listen(
-        app.port,
-        "album-session",
-        "album-auto-2",
-        &post_album_body,
-    )
-    .unwrap();
+    let post_album =
+        put_full_listen(app.port, "album-session", "album-auto-2", &post_album_body).unwrap();
     assert_eq!(post_album.status, 201, "{}", post_album.body);
 
     let session: serde_json::Value =
@@ -2915,7 +2912,10 @@ async fn mix_candidate_save_is_separate_and_mix_plays_are_session_scoped() {
     let outside_section = recent_session_section(&recent.body, "outside-session");
     assert!(outside_section.contains(">Alpha Song</a>"));
     assert!(outside_section.contains(" - Alpha Artist +0</span>"));
-    assert_eq!(recent_full_listen_titles(outside_section), vec!["Alpha Song"]);
+    assert_eq!(
+        recent_full_listen_titles(outside_section),
+        vec!["Alpha Song"]
+    );
 
     let mix_section = recent_session_section(&recent.body, "mix-session");
     let mix_title = mix_session["selection"]["title"].as_str().unwrap();
@@ -3633,10 +3633,7 @@ fn artist_grid_and_headers_render_deterministic_placeholders_and_player_metadata
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dashboard_recent_preview_is_limited_to_five_sessions() {
     let fixture = TestFixture::new();
-    for (file, title, number) in [
-        ("track.flac", "Track", 1),
-        ("other.flac", "Other Track", 2),
-    ] {
+    for (file, title, number) in [("track.flac", "Track", 1), ("other.flac", "Other Track", 2)] {
         write_tagged_flac(
             &fixture.music_dir.join(file),
             title,
@@ -4316,7 +4313,11 @@ async fn recent_queries_use_explicit_cursor_pagination_beyond_one_hundred() {
         html_session_ids.extend(ids.into_iter().map(str::to_string));
         if response.body.contains(">Older Sessions</a>") {
             let next = link_to(&response.body, "Older Sessions").replace("&amp;", "&");
-            assert!(response.body.contains("hx-get=\"/recent?limit=100&amp;cursor="));
+            assert!(
+                response
+                    .body
+                    .contains("hx-get=\"/recent?limit=100&amp;cursor=")
+            );
             path = next;
         } else {
             assert!(response.body.contains(">Newest Sessions</a>"));
@@ -4333,14 +4334,21 @@ async fn recent_queries_use_explicit_cursor_pagination_beyond_one_hundred() {
         205,
         "rendered keyset links must not duplicate or omit Sessions"
     );
-    assert_eq!(html_session_ids.first().map(String::as_str), Some("fixture-session-205"));
+    assert_eq!(
+        html_session_ids.first().map(String::as_str),
+        Some("fixture-session-205")
+    );
 
     let fragment = http_get_hx(app.port, "/recent?limit=100").unwrap();
     assert_eq!(fragment.status, 200);
     assert!(fragment.body.contains("<main id=\"content\">"));
     assert!(!fragment.body.contains("<!doctype html>"));
     assert!(!fragment.body.contains("id=\"sidebar\""));
-    assert!(fragment.body.contains("hx-get=\"/recent?limit=100&amp;cursor="));
+    assert!(
+        fragment
+            .body
+            .contains("hx-get=\"/recent?limit=100&amp;cursor=")
+    );
     pool.close().await;
 }
 
@@ -4633,10 +4641,7 @@ async fn recent_cursor_uses_the_same_latest_full_listen_row_for_ordering() {
             &rendered.body,
             "out-of-order-session"
         )),
-        vec![
-            "2026-12-25T09:00:00.000Z",
-            "2026-12-25T12:00:00.000Z"
-        ],
+        vec!["2026-12-25T09:00:00.000Z", "2026-12-25T12:00:00.000Z"],
         "the expandable Full Listens retain their ascending crossing order"
     );
     pool.close().await;
