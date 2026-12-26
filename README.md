@@ -49,6 +49,7 @@ docker compose up -d
 | `PORT`               | `8080`   | HTTP listen port (publish the same port on the host) |
 | `MUSICBRAINZ_BASE_URL` | `https://musicbrainz.org/ws/2` | WS/2 root used only by explicit pilot actions |
 | `MUSICBRAINZ_CURL`   | `curl`   | curl executable used for production HTTPS transport |
+| `EXPECTED_AUTHORITIES` | loopback addresses with the configured `PORT` | Comma-separated `host[:port]` allowlist required on MusicBrainz POST Origin and Host; set your public Instance authority explicitly |
 | `MIX_SIZE`           | `25`     | Target Tracks per Mix candidate (filled with any available tracks if eligible tracks are fewer) |
 | `MIX_GENRE_WEIGHT`   | `0.45`   | Genre affinity weight in Mix ranking            |
 | `MIX_HISTORY_WEIGHT` | `0.35`   | Local listening history weight                  |

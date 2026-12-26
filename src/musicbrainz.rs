@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, Datelike, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -38,7 +38,9 @@ const RAW_MODIFICATION: &str =
 const SUPPLEMENTARY_MODIFICATION: &str = "None; raw response retained byte-for-byte. Supplementary fields are not extracted, displayed, or used in Mixes or recommendations.";
 const DERIVED_MODIFICATION: &str = "Core fields only were normalized for exact comparison. Raw responses and local Tags, Track Identity, Full Listens, Playback Sessions, Mix Plays, saved Mixes, and Media Files are unchanged.";
 const TRANSPORT_ERROR_MODIFICATION: &str = "No HTTP response was received. raw_body is empty; the locally generated error is recorded only in provenance_json.transport_error.";
-const SEARCH_SUPPLEMENTARY_MODIFICATION: &str = "Raw search response contains derived or supplementary fields and is retained under CC BY-NC-SA 3.0. Those fields are unused and undisplayed; only explicit core candidate fields are read.";
+const NO_RESPONSE_LICENSE_CLASS: &str = "NO-HTTP-RESPONSE";
+const PARTIAL_RESPONSE_MODIFICATION: &str = "A response began but the transfer failed. Partial status, headers, and body are retained; the body may be incomplete. The local transport error is recorded in provenance_json.transport_error.";
+const SEARCH_SUPPLEMENTARY_MODIFICATION: &str = "Raw search response, search-index envelope, and derived data are conservatively retained under CC BY-NC-SA 3.0. Supplementary fields are unused and undisplayed; only explicit core candidate fields are read.";
 
 pub trait MusicBrainzTransport: Send + Sync + 'static {
     fn get(&self, request: TransportRequest) -> std::result::Result<TransportResponse, String>;
@@ -56,6 +58,8 @@ pub struct TransportResponse {
     pub body: Vec<u8>,
     pub final_url: String,
     pub headers: Vec<(String, String)>,
+    pub transport_error: Option<String>,
+    pub response_started: bool,
 }
 
 impl TransportResponse {
@@ -65,6 +69,8 @@ impl TransportResponse {
             body: body.as_bytes().to_vec(),
             final_url: final_url.to_string(),
             headers: Vec::new(),
+            transport_error: None,
+            response_started: true,
         }
     }
 
@@ -76,8 +82,27 @@ impl TransportResponse {
     }
 }
 
-/// Production HTTPS transport. Tests always inject a mock transport.
-pub struct CurlTransport;
+/// Production HTTPS transport. Tests always inject a mock transport or a
+/// local curl fixture; no test requires a real provider.
+pub struct CurlTransport {
+    command: String,
+}
+
+impl Default for CurlTransport {
+    fn default() -> Self {
+        Self {
+            command: std::env::var("MUSICBRAINZ_CURL").unwrap_or_else(|_| "curl".into()),
+        }
+    }
+}
+
+impl CurlTransport {
+    pub fn new(command: impl Into<String>) -> Self {
+        Self {
+            command: command.into(),
+        }
+    }
+}
 
 impl MusicBrainzTransport for CurlTransport {
     fn get(&self, request: TransportRequest) -> std::result::Result<TransportResponse, String> {
@@ -94,57 +119,154 @@ impl MusicBrainzTransport for CurlTransport {
             let _ = std::fs::remove_dir_all(&directory);
             result
         };
-        let output =
-            match Command::new(std::env::var("MUSICBRAINZ_CURL").unwrap_or_else(|_| "curl".into()))
-                .arg("--disable")
-                .arg("--proto")
-                .arg("=https")
-                .arg("--proto-redir")
-                .arg("=https")
-                .arg("--silent")
-                .arg("--show-error")
-                .arg("--max-time")
-                .arg("30")
-                .arg("--user-agent")
-                .arg(&request.user_agent)
-                .arg("--header")
-                .arg("Accept: application/json")
-                .arg("--dump-header")
-                .arg(&headers_path)
-                .arg("--output")
-                .arg(&body_path)
-                .arg("--write-out")
-                .arg("%{http_code}\n%{url_effective}")
-                .arg(&request.url)
-                .output()
-            {
-                Ok(output) => output,
-                Err(error) => return cleanup(Err(format!("could not execute curl: {error}"))),
-            };
-        if !output.status.success() {
-            return cleanup(Err(format!(
+        let output = match Command::new(&self.command)
+            .arg("--disable")
+            .arg("--proto")
+            .arg("=https")
+            .arg("--proto-redir")
+            .arg("=https")
+            .arg("--silent")
+            .arg("--show-error")
+            .arg("--max-time")
+            .arg("30")
+            .arg("--user-agent")
+            .arg(&request.user_agent)
+            .arg("--header")
+            .arg("Accept: application/json")
+            .arg("--dump-header")
+            .arg(&headers_path)
+            .arg("--output")
+            .arg(&body_path)
+            .arg("--write-out")
+            .arg("%{http_code}\n%{url_effective}")
+            .arg(&request.url)
+            .output()
+        {
+            Ok(output) => output,
+            Err(error) => return cleanup(Err(format!("could not execute curl: {error}"))),
+        };
+        let mut transport_error = (!output.status.success()).then(|| {
+            format!(
                 "curl failed: {}",
                 String::from_utf8_lossy(&output.stderr).trim()
-            )));
-        }
+            )
+        });
         cleanup((|| {
             let metadata = String::from_utf8_lossy(&output.stdout);
             let mut lines = metadata.lines();
-            let status = lines
-                .next()
-                .and_then(|value| value.parse::<u16>().ok())
-                .ok_or_else(|| "curl returned invalid HTTP metadata".to_string())?;
-            let final_url = lines.next().unwrap_or(&request.url).to_string();
-            let body = std::fs::read(&body_path).map_err(|error| error.to_string())?;
-            let raw_headers = std::fs::read(&headers_path).map_err(|error| error.to_string())?;
+            let mut status = match lines.next() {
+                Some(value) => match value.parse::<u16>() {
+                    Ok(status) if status != 0 => status,
+                    Ok(_) => {
+                        record_transport_error(
+                            &mut transport_error,
+                            "curl returned invalid HTTP status metadata: status was zero".into(),
+                        );
+                        0
+                    }
+                    Err(error) => {
+                        record_transport_error(
+                            &mut transport_error,
+                            format!("curl returned invalid HTTP status metadata: {error}"),
+                        );
+                        0
+                    }
+                },
+                None => {
+                    record_transport_error(
+                        &mut transport_error,
+                        "curl returned no HTTP status metadata".into(),
+                    );
+                    0
+                }
+            };
+            let final_url = match lines.next() {
+                Some(url) if !url.trim().is_empty() => url.to_string(),
+                _ => {
+                    record_transport_error(
+                        &mut transport_error,
+                        "curl returned no effective URL metadata".into(),
+                    );
+                    request.url.clone()
+                }
+            };
+            let body = match std::fs::read(&body_path) {
+                Ok(body) => body,
+                Err(error) => {
+                    record_transport_error(
+                        &mut transport_error,
+                        format!("could not read curl body dump: {error}"),
+                    );
+                    Vec::new()
+                }
+            };
+            let raw_headers = match std::fs::read(&headers_path) {
+                Ok(headers) => headers,
+                Err(error) => {
+                    record_transport_error(
+                        &mut transport_error,
+                        format!("could not read curl header dump: {error}"),
+                    );
+                    Vec::new()
+                }
+            };
+            let header_status = parse_curl_status(&raw_headers);
+            match (status, header_status) {
+                (0, Some(recovered)) => status = recovered,
+                (current, Some(recovered)) if current != recovered => {
+                    record_transport_error(
+                        &mut transport_error,
+                        format!(
+                            "curl status metadata mismatch: write-out {current}, header dump {recovered}"
+                        ),
+                    );
+                    status = recovered;
+                }
+                _ => {}
+            }
+            let response_started = status != 0 || !raw_headers.is_empty() || !body.is_empty();
+            if let Some(error) = transport_error.clone()
+                && !response_started
+            {
+                return Err(error);
+            }
             Ok(TransportResponse {
                 status,
                 body,
                 final_url,
                 headers: parse_curl_headers(&String::from_utf8_lossy(&raw_headers)),
+                transport_error,
+                response_started,
             })
         })())
     }
+}
+
+fn record_transport_error(slot: &mut Option<String>, message: String) {
+    if let Some(existing) = slot {
+        existing.push_str("; ");
+        existing.push_str(&message);
+    } else {
+        *slot = Some(message);
+    }
+}
+
+fn parse_curl_status(raw: &[u8]) -> Option<u16> {
+    String::from_utf8_lossy(raw)
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            let version = parts.next()?;
+            if !version.starts_with("HTTP/") {
+                return None;
+            }
+            parts
+                .next()?
+                .parse::<u16>()
+                .ok()
+                .filter(|status| *status != 0)
+        })
+        .next_back()
 }
 
 fn parse_curl_headers(raw: &str) -> Vec<(String, String)> {
@@ -189,6 +311,7 @@ struct ServiceInner {
 #[derive(Default)]
 struct RetryState {
     next_attempt: Option<tokio::time::Instant>,
+    initialized: bool,
 }
 
 struct RequestSerializer {
@@ -239,7 +362,7 @@ impl MusicBrainzService {
     }
 
     pub fn production(pool: SqlitePool) -> Self {
-        Self::new(pool, Arc::new(CurlTransport))
+        Self::new(pool, Arc::new(CurlTransport::default()))
     }
 
     #[doc(hidden)]
@@ -272,16 +395,63 @@ impl MusicBrainzService {
         &self.inner.pool
     }
 
-    async fn global_retry_delay(&self) -> Option<Duration> {
-        let state = self.inner.retry_state.lock().await;
-        state.next_attempt.and_then(|next| {
+    async fn global_retry_delay(&self) -> Result<Option<Duration>> {
+        let mut state = self.inner.retry_state.lock().await;
+        if !state.initialized {
+            // Reconstruct the durable global delay after a process restart. The
+            // latest persisted transient expiry applies across every Album/entity.
+            let provider_retry = sqlx::query_scalar::<_, Option<String>>(
+                "SELECT retry_after_at FROM musicbrainz_provider_retry_state WHERE provider = ?",
+            )
+            .bind(PROVIDER)
+            .fetch_optional(self.pool())
+            .await?
+            .flatten();
+            let response_retry = sqlx::query_scalar::<_, Option<String>>(
+                "SELECT MAX(expires_at) FROM musicbrainz_raw_responses \
+                 WHERE response_kind = 'transient'",
+            )
+            .fetch_one(self.pool())
+            .await?;
+            state.initialized = true;
+            let latest = match (provider_retry, response_retry) {
+                (Some(provider), Some(response)) => {
+                    let provider = parse_timestamp(&provider)?;
+                    let response = parse_timestamp(&response)?;
+                    Some(provider.max(response))
+                }
+                (Some(provider), None) => Some(parse_timestamp(&provider)?),
+                (None, Some(response)) => Some(parse_timestamp(&response)?),
+                (None, None) => None,
+            };
+            if let Some(latest) = latest {
+                let delay = (latest - self.now()).to_std().unwrap_or(Duration::ZERO);
+                if !delay.is_zero() {
+                    state.next_attempt = Some(tokio::time::Instant::now() + delay);
+                }
+            }
+        }
+        Ok(state.next_attempt.and_then(|next| {
             let remaining = next.saturating_duration_since(tokio::time::Instant::now());
             (!remaining.is_zero()).then_some(remaining)
-        })
+        }))
     }
 
-    async fn record_global_retry(&self, delay: Duration) {
+    async fn record_global_retry(&self, delay: Duration) -> Result<()> {
+        let retry_after_at = self.now() + chrono::Duration::from_std(delay)?;
+        sqlx::query(
+            "INSERT INTO musicbrainz_provider_retry_state (provider, retry_after_at, updated_at) \
+             VALUES (?, ?, ?) ON CONFLICT(provider) DO UPDATE SET \
+               retry_after_at = excluded.retry_after_at, updated_at = excluded.updated_at \
+             WHERE excluded.retry_after_at > musicbrainz_provider_retry_state.retry_after_at",
+        )
+        .bind(PROVIDER)
+        .bind(format_timestamp(retry_after_at))
+        .bind(format_timestamp(self.now()))
+        .execute(self.pool())
+        .await?;
         let mut state = self.inner.retry_state.lock().await;
+        state.initialized = true;
         let candidate = tokio::time::Instant::now() + delay;
         if state
             .next_attempt
@@ -290,6 +460,7 @@ impl MusicBrainzService {
         {
             state.next_attempt = Some(candidate);
         }
+        Ok(())
     }
 }
 
@@ -476,6 +647,12 @@ impl RawResponseRow {
 }
 
 #[derive(Debug, Clone, Copy)]
+struct TransportError<'a> {
+    message: &'a str,
+    response_started: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
 struct ResponseLicense {
     class: &'static str,
     url: &'static str,
@@ -495,8 +672,8 @@ impl RequestVariant {
     fn core(entity: EntityType) -> Self {
         let (name, query) = match entity {
             EntityType::Release => (
-                "release-core-v1",
-                "inc=artist-credits+recordings&fmt=json".into(),
+                "release-core-v2",
+                "inc=artist-credits+recordings+labels&fmt=json".into(),
             ),
             EntityType::Artist => ("artist-core-v1", "fmt=json".into()),
             EntityType::Recording => (
@@ -554,41 +731,43 @@ impl RequestVariant {
     fn license_for_response(
         &self,
         key: &CacheKey,
-        body: &[u8],
-        transport_error: Option<&str>,
+        _body: &[u8],
+        transport_error: Option<TransportError<'_>>,
     ) -> ResponseLicense {
-        let mut license = ResponseLicense {
+        if let Some(error) = transport_error {
+            return if error.response_started {
+                let (class, url) = if key.entity_type == EntityType::ReleaseSearch.as_str() {
+                    (SUPPLEMENTARY_LICENSE_CLASS, SUPPLEMENTARY_LICENSE_URL)
+                } else {
+                    (self.license_class, self.license_url)
+                };
+                ResponseLicense {
+                    class,
+                    url,
+                    modification: PARTIAL_RESPONSE_MODIFICATION,
+                }
+            } else {
+                ResponseLicense {
+                    class: NO_RESPONSE_LICENSE_CLASS,
+                    url: "",
+                    modification: TRANSPORT_ERROR_MODIFICATION,
+                }
+            };
+        }
+        if key.entity_type == EntityType::ReleaseSearch.as_str() {
+            // Search indexes, envelopes, and derived statistics are supplementary;
+            // an allowlist of core-looking fields cannot make the raw response CC0.
+            return ResponseLicense {
+                class: SUPPLEMENTARY_LICENSE_CLASS,
+                url: SUPPLEMENTARY_LICENSE_URL,
+                modification: SEARCH_SUPPLEMENTARY_MODIFICATION,
+            };
+        }
+        ResponseLicense {
             class: self.license_class,
             url: self.license_url,
             modification: self.modification,
-        };
-        if key.entity_type == EntityType::ReleaseSearch.as_str() {
-            let supplementary = serde_json::from_slice::<Value>(body)
-                .map(|value| contains_supplementary_field(&value))
-                .unwrap_or(true);
-            if supplementary {
-                license.class = SUPPLEMENTARY_LICENSE_CLASS;
-                license.url = SUPPLEMENTARY_LICENSE_URL;
-                license.modification = SEARCH_SUPPLEMENTARY_MODIFICATION;
-            }
         }
-        if transport_error.is_some() {
-            license.modification = TRANSPORT_ERROR_MODIFICATION;
-        }
-        license
-    }
-}
-
-fn contains_supplementary_field(value: &Value) -> bool {
-    match value {
-        Value::Object(object) => object.iter().any(|(key, value)| {
-            matches!(
-                key.as_str(),
-                "tags" | "genres" | "ratings" | "rating" | "annotation" | "annotations" | "score"
-            ) || contains_supplementary_field(value)
-        }),
-        Value::Array(values) => values.iter().any(contains_supplementary_field),
-        _ => false,
     }
 }
 
@@ -762,11 +941,12 @@ impl MusicBrainzService {
         kind: CacheKind,
         status: u16,
         body: Vec<u8>,
+        headers: Vec<(String, String)>,
         source_url: String,
         final_url: String,
         variant: &RequestVariant,
         retry_after: Option<Duration>,
-        transport_error: Option<&str>,
+        transport_error: Option<TransportError<'_>>,
     ) -> Result<CachedResponse> {
         let fetched_at = self.now();
         let expires_at = match kind {
@@ -800,11 +980,13 @@ impl MusicBrainzService {
         let provenance = json!({
             "provider": PROVIDER, "entity_type": key.entity_type, "mbid": key.mbid,
             "request_variant": key.request_variant, "version": version,
-            "source_url": source_url, "final_url": final_url,
+            "source_url": source_url, "final_url": final_url, "headers": headers,
             "fetched_at": format_timestamp(fetched_at), "license_class": license.class,
             "license_url": license.url, "redirected": redirected,
             "modification": license.modification, "user_id": user_id,
-            "user_agent": self.inner.user_agent, "transport_error": transport_error,
+            "user_agent": self.inner.user_agent,
+            "transport_error": transport_error.map(|error| error.message),
+            "response_started": transport_error.map(|error| error.response_started).unwrap_or(true),
             "supplementary_product_use": "unused-and-undisplayed",
         });
         sqlx::query(
@@ -826,7 +1008,7 @@ impl MusicBrainzService {
         .bind(&final_url)
         .bind(format_timestamp(fetched_at))
         .bind(expires_at.map(format_timestamp))
-        .bind(retry_after.map(|duration| duration.as_secs_f64().ceil() as i64))
+        .bind(retry_after.map(|duration| retry_delay_seconds(duration) as i64))
         .bind(license.class)
         .bind(license.url)
         .bind(redirected)
@@ -845,7 +1027,7 @@ impl MusicBrainzService {
             final_url,
             fetched_at,
             expires_at,
-            retry_after_seconds: retry_after.map(|duration| duration.as_secs_f64().ceil() as i64),
+            retry_after_seconds: retry_after.map(|duration| retry_delay_seconds(duration) as i64),
             license_class: license.class.into(),
             license_url: license.url.into(),
             redirected,
@@ -891,7 +1073,7 @@ impl MusicBrainzService {
         }
 
         for attempt in 0..2 {
-            if let Some(retry_after) = self.global_retry_delay().await {
+            if let Some(retry_after) = self.global_retry_delay().await? {
                 return Err(FetchFailure::Transient {
                     message: "MusicBrainz Retry-After is active across Albums and entities".into(),
                     retry_after,
@@ -907,6 +1089,37 @@ impl MusicBrainzService {
                 .call(self.inner.transport.clone(), request)
                 .await
             {
+                Ok(response) if response.transport_error.is_some() => {
+                    let message = response.transport_error.clone().unwrap_or_default();
+                    let retry_after = retry_after(&response, now);
+                    self.record_global_retry(retry_after).await?;
+                    self.store_response(
+                        album_id,
+                        user_id,
+                        &logical,
+                        CacheKind::Transient,
+                        response.status,
+                        response.body,
+                        response.headers,
+                        source_url.clone(),
+                        response.final_url,
+                        &variant,
+                        Some(retry_after),
+                        Some(TransportError {
+                            message: &message,
+                            response_started: response.response_started,
+                        }),
+                    )
+                    .await?;
+                    if attempt == 0 {
+                        tokio::time::sleep(retry_after).await;
+                        continue;
+                    }
+                    return Err(FetchFailure::Transient {
+                        message,
+                        retry_after,
+                    });
+                }
                 Ok(response) if response.status == 200 => {
                     return self
                         .store_response(
@@ -916,6 +1129,7 @@ impl MusicBrainzService {
                             CacheKind::Success,
                             response.status,
                             response.body,
+                            response.headers,
                             source_url,
                             response.final_url,
                             &variant,
@@ -938,6 +1152,7 @@ impl MusicBrainzService {
                             CacheKind::Redirect,
                             response.status,
                             response.body,
+                            response.headers,
                             source_url,
                             final_url,
                             &variant,
@@ -956,6 +1171,7 @@ impl MusicBrainzService {
                             CacheKind::NotFound,
                             response.status,
                             response.body,
+                            response.headers,
                             source_url,
                             response.final_url,
                             &variant,
@@ -967,7 +1183,7 @@ impl MusicBrainzService {
                 }
                 Ok(response) if response.status == 429 || response.status >= 500 => {
                     let retry_after = retry_after(&response, now);
-                    self.record_global_retry(retry_after).await;
+                    self.record_global_retry(retry_after).await?;
                     self.store_response(
                         album_id,
                         user_id,
@@ -975,6 +1191,7 @@ impl MusicBrainzService {
                         CacheKind::Transient,
                         response.status,
                         response.body,
+                        response.headers,
                         source_url.clone(),
                         response.final_url,
                         &variant,
@@ -999,7 +1216,7 @@ impl MusicBrainzService {
                 }
                 Err(message) => {
                     let retry_after = Duration::from_secs(1);
-                    self.record_global_retry(retry_after).await;
+                    self.record_global_retry(retry_after).await?;
                     self.store_response(
                         album_id,
                         user_id,
@@ -1007,11 +1224,15 @@ impl MusicBrainzService {
                         CacheKind::Transient,
                         0,
                         Vec::new(),
+                        Vec::new(),
                         source_url.clone(),
                         source_url.clone(),
                         &variant,
                         Some(retry_after),
-                        Some(&message),
+                        Some(TransportError {
+                            message: &message,
+                            response_started: false,
+                        }),
                     )
                     .await?;
                     if attempt == 0 {
@@ -1046,13 +1267,95 @@ fn retry_after(response: &TransportResponse, now: DateTime<Utc>) -> Duration {
     let Some(value) = response.header("Retry-After") else {
         return Duration::from_secs(1);
     };
-    if let Ok(seconds) = value.trim().parse::<u64>() {
+    let value = value.trim();
+    if let Ok(seconds) = value.parse::<u64>() {
         return Duration::from_secs(seconds);
     }
-    DateTime::parse_from_rfc2822(value.trim())
-        .ok()
-        .and_then(|date| (date.with_timezone(&Utc) - now).to_std().ok())
-        .unwrap_or(Duration::from_secs(1))
+    match parse_http_date(value, now) {
+        Some(date) => (date - now).to_std().unwrap_or(Duration::ZERO),
+        None => Duration::from_secs(1),
+    }
+}
+
+fn parse_http_date(value: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    if let Some(date) = parse_rfc850(value, now) {
+        return Some(date);
+    }
+    if let Ok(date) = DateTime::parse_from_rfc2822(value) {
+        return Some(date.with_timezone(&Utc));
+    }
+    if let Ok(date) = chrono::NaiveDateTime::parse_from_str(value, "%a %b %e %H:%M:%S %Y") {
+        return Some(date.and_utc());
+    }
+    None
+}
+
+fn parse_rfc850(value: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    let (weekday, rest) = value.split_once(", ")?;
+    let weekday = parse_weekday(weekday)?;
+    let mut parts = rest.split_whitespace();
+    let date = parts.next()?;
+    let time = parts.next()?;
+    if parts.next() != Some("GMT") || parts.next().is_some() {
+        return None;
+    }
+    let (day, month, short_year) = date.split_once('-').and_then(|(day, rest)| {
+        let (month, year) = rest.split_once('-')?;
+        Some((
+            day.parse::<u32>().ok()?,
+            parse_month(month)?,
+            year.parse::<u32>().ok()?,
+        ))
+    })?;
+    let time = chrono::NaiveTime::parse_from_str(time, "%H:%M:%S").ok()?;
+    // RFC 9110 rolls timestamps more than 50 years in the future back 100
+    // years; it does not expire valid past timestamps at a symmetric cutoff.
+    let latest = now.checked_add_months(chrono::Months::new(600))?;
+    let century = (now.year() / 100) * 100;
+    let base_year = century + short_year as i32;
+    (base_year - 100..=base_year + 100)
+        .filter(|year| year.rem_euclid(100) == short_year as i32)
+        .filter_map(|year| {
+            let date = chrono::NaiveDate::from_ymd_opt(year, month, day)?.and_time(time);
+            let date = date.and_utc();
+            (date.weekday() == weekday && date <= latest).then_some(date)
+        })
+        .min_by_key(|date| (*date - now).num_seconds().abs())
+}
+
+fn parse_weekday(value: &str) -> Option<chrono::Weekday> {
+    Some(match value {
+        "Monday" => chrono::Weekday::Mon,
+        "Tuesday" => chrono::Weekday::Tue,
+        "Wednesday" => chrono::Weekday::Wed,
+        "Thursday" => chrono::Weekday::Thu,
+        "Friday" => chrono::Weekday::Fri,
+        "Saturday" => chrono::Weekday::Sat,
+        "Sunday" => chrono::Weekday::Sun,
+        _ => return None,
+    })
+}
+
+fn parse_month(value: &str) -> Option<u32> {
+    Some(match value {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    })
+}
+
+pub fn retry_delay_seconds(delay: Duration) -> u64 {
+    delay.as_secs_f64().ceil().max(1.0) as u64
 }
 fn validate_mbid(value: &str) -> std::result::Result<(), String> {
     let bytes = value.as_bytes();
@@ -1113,6 +1416,7 @@ pub struct Baseline {
     pub media_file_count: i64,
     pub identifier_imported_file_count: i64,
     pub identifier_pending_file_count: i64,
+    pub identifier_incomplete_file_count: i64,
     pub tracks_with_full_listens: i64,
     pub full_listen_count: i64,
     pub playback_session_count: i64,
@@ -1124,6 +1428,7 @@ pub struct Baseline {
     pub ambiguous_track_count: i64,
     pub malformed_identifier_count: i64,
     pub conflicts: Vec<String>,
+    pub diagnostics: Vec<String>,
     pub files: Vec<BaselineFile>,
     pub verification: Option<VerificationView>,
 }
@@ -1159,6 +1464,7 @@ pub struct ObservationView {
     pub modified_ns: i64,
     pub content_sha256: String,
     pub scanned_at: String,
+    pub identifier_version: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1250,6 +1556,7 @@ struct ObservationRow {
     modified_ns: i64,
     content_sha256: String,
     scanned_at: String,
+    identifier_version: i64,
 }
 
 impl ObservationRow {
@@ -1265,13 +1572,27 @@ impl ObservationRow {
             value: self.value.clone(),
             value_hex: self.value_hex.clone(),
             identifier_kind: self.identifier_kind.clone(),
-            state: "declared",
+            state: if self.identifier_version != 1 {
+                "quarantined"
+            } else if self.kind() == Some(IdentifierKind::Unparsed)
+                && crate::metadata_tags::is_supported_identifier_namespace(
+                    &self.namespace,
+                    &self.key,
+                )
+            {
+                "conflict"
+            } else if self.kind() == Some(IdentifierKind::Unparsed) {
+                "diagnostic"
+            } else {
+                "declared"
+            },
             is_valid: self.is_valid,
             validation_error: self.validation_error.clone(),
             file_size: self.file_size,
             modified_ns: self.modified_ns,
             content_sha256: self.content_sha256.clone(),
             scanned_at: self.scanned_at.clone(),
+            identifier_version: self.identifier_version,
         }
     }
 }
@@ -1293,6 +1614,7 @@ struct ObservationDbRow {
     modified_ns: i64,
     content_sha256: String,
     scanned_at: String,
+    identifier_version: i64,
 }
 
 impl From<ObservationDbRow> for ObservationRow {
@@ -1313,6 +1635,7 @@ impl From<ObservationDbRow> for ObservationRow {
             modified_ns: row.modified_ns,
             content_sha256: row.content_sha256,
             scanned_at: row.scanned_at,
+            identifier_version: row.identifier_version,
         }
     }
 }
@@ -1338,6 +1661,19 @@ struct LocalAlbum {
     observations: Vec<ObservationRow>,
 }
 
+fn current_identifier_album(album: &LocalAlbum) -> LocalAlbum {
+    let mut current = album.clone();
+    current
+        .observations
+        .retain(|observation| observation.identifier_version == 1);
+    for track in &mut current.tracks {
+        track
+            .observations
+            .retain(|observation| observation.identifier_version == 1);
+    }
+    current
+}
+
 #[derive(Debug, sqlx::FromRow)]
 struct LocalTrackRow {
     id: i64,
@@ -1349,7 +1685,11 @@ struct LocalTrackRow {
 }
 
 impl MusicBrainzService {
-    async fn load_album(&self, album_id: i64) -> Result<Option<LocalAlbum>> {
+    async fn load_album(
+        &self,
+        album_id: i64,
+        include_incomplete: bool,
+    ) -> Result<Option<LocalAlbum>> {
         let Some((title, album_artist)) = sqlx::query_as::<_, (String, String)>(
             "SELECT a.title, ar.name FROM albums a JOIN artists ar ON ar.id = a.album_artist_id \
              WHERE a.id = ?",
@@ -1379,7 +1719,7 @@ impl MusicBrainzService {
         for (track_id, name) in artist_rows {
             artists.entry(track_id).or_default().push(name);
         }
-        let observations = self.load_observations(album_id).await?;
+        let observations = self.load_observations(album_id, include_incomplete).await?;
         let mut by_track: HashMap<i64, Vec<ObservationRow>> = HashMap::new();
         for observation in &observations {
             by_track
@@ -1409,31 +1749,71 @@ impl MusicBrainzService {
         }))
     }
 
-    async fn load_observations(&self, album_id: i64) -> Result<Vec<ObservationRow>> {
-        let rows = sqlx::query_as::<_, ObservationDbRow>(
+    async fn load_observations(
+        &self,
+        album_id: i64,
+        include_incomplete: bool,
+    ) -> Result<Vec<ObservationRow>> {
+        let version_filter = if include_incomplete {
+            ""
+        } else {
+            "AND mf.identifier_version = 1"
+        };
+        let sql = format!(
             "SELECT o.media_file_id, mf.track_id, o.value_order, o.tag_format, o.namespace, \
                     o.key, o.value, o.value_hex, o.identifier_kind, o.is_valid, \
-                    o.validation_error, o.file_size, o.modified_ns, o.content_sha256, o.scanned_at \
+                    o.validation_error, o.file_size, o.modified_ns, o.content_sha256, o.scanned_at, \
+                    mf.identifier_version \
              FROM media_file_identifier_observations o \
              JOIN media_files mf ON mf.id = o.media_file_id JOIN tracks t ON t.id = mf.track_id \
-             WHERE t.album_id = ? ORDER BY mf.id, o.value_order",
+             WHERE t.album_id = ? {version_filter} ORDER BY mf.id, o.value_order"
+        );
+        let rows = sqlx::query_as::<_, ObservationDbRow>(&sql)
+            .bind(album_id)
+            .fetch_all(self.pool())
+            .await?;
+        Ok(rows.into_iter().map(ObservationRow::from).collect())
+    }
+
+    async fn identifier_import_issues(&self, album_id: i64) -> Result<Vec<String>> {
+        let rows = sqlx::query_as::<_, (String, i64, Option<String>)>(
+            "SELECT mf.path, mf.identifier_version, mf.identity_diagnostic \
+             FROM media_files mf JOIN tracks t ON t.id = mf.track_id \
+             WHERE t.album_id = ? AND mf.identifier_version <> 1 ORDER BY mf.path, mf.id",
         )
         .bind(album_id)
         .fetch_all(self.pool())
         .await?;
-        Ok(rows.into_iter().map(ObservationRow::from).collect())
+        Ok(rows
+            .into_iter()
+            .map(|(path, version, diagnostic)| {
+                let state = if version == 0 { "pending" } else { "incomplete" };
+                let diagnostic = diagnostic
+                    .filter(|message| !message.trim().is_empty())
+                    .map(|message| format!(" Diagnostic: {message}"))
+                    .unwrap_or_default();
+                format!(
+                    "Media File {path} identifier import is {state} (version {version}); observations are quarantined and a complete local rescan is required before verification.{diagnostic}"
+                )
+            })
+            .collect())
     }
 
     /// Offline only. There is no transport path in this method.
     pub async fn baseline(&self, album_id: i64, user_id: i64) -> MbResult<Baseline> {
         let album = self
-            .load_album(album_id)
+            .load_album(album_id, true)
             .await?
             .ok_or_else(|| MusicBrainzError::NotFound("Album not found".into()))?;
-        let conflicts = declaration_conflicts(&album);
-        let malformed_identifier_count =
-            album.observations.iter().filter(|o| !o.is_valid).count() as i64;
-        let ambiguous_track_count = album
+        let current_album = current_identifier_album(&album);
+        let mut conflicts = declaration_conflicts(&current_album);
+        conflicts.extend(self.identifier_import_issues(album_id).await?);
+        let malformed_identifier_count = current_album
+            .observations
+            .iter()
+            .filter(|o| !o.is_valid)
+            .count() as i64;
+        let ambiguous_track_count = current_album
             .tracks
             .iter()
             .filter(|track| {
@@ -1527,7 +1907,7 @@ impl MusicBrainzService {
                 .filter(|observation| observation.media_file_id == media_file_id)
                 .cloned()
                 .collect();
-            let scanned_at = (identifier_version > 0).then(|| {
+            let scanned_at = (identifier_version == 1).then(|| {
                 observations
                     .first()
                     .map(|o| o.scanned_at.clone())
@@ -1550,9 +1930,25 @@ impl MusicBrainzService {
         }
         let identifier_imported_file_count = files
             .iter()
-            .filter(|file| file.identifier_version > 0)
+            .filter(|file| file.identifier_version == 1)
             .count() as i64;
-        let identifier_pending_file_count = files.len() as i64 - identifier_imported_file_count;
+        let identifier_pending_file_count = files
+            .iter()
+            .filter(|file| file.identifier_version == 0)
+            .count() as i64;
+        let identifier_incomplete_file_count = files
+            .iter()
+            .filter(|file| file.identifier_version >= 2)
+            .count() as i64;
+        let diagnostics = sqlx::query_as::<_, (String,)>(
+            "SELECT se.message FROM scan_errors se \
+             JOIN media_files mf ON mf.path = se.path \
+             JOIN tracks t ON t.id = mf.track_id \
+             WHERE t.album_id = ? ORDER BY se.rowid",
+        )
+        .bind(album_id)
+        .fetch_all(self.pool())
+        .await?;
         Ok(Baseline {
             album_id: album.id,
             generated_at: format_timestamp(self.now()),
@@ -1561,14 +1957,17 @@ impl MusicBrainzService {
             media_file_count: files.len() as i64,
             identifier_imported_file_count,
             identifier_pending_file_count,
+            identifier_incomplete_file_count,
             tracks_with_full_listens,
             full_listen_count,
             playback_session_count,
             mix_play_count,
-            mbid_file_coverage: coverage_count(&album, |kind| kind.is_mbid()),
-            isrc_file_coverage: coverage_count(&album, |kind| kind == IdentifierKind::Isrc),
-            barcode_file_coverage: coverage_count(&album, |kind| kind == IdentifierKind::Barcode),
-            acoustid_file_coverage: coverage_count(&album, |kind| {
+            mbid_file_coverage: coverage_count(&current_album, |kind| kind.is_mbid()),
+            isrc_file_coverage: coverage_count(&current_album, |kind| kind == IdentifierKind::Isrc),
+            barcode_file_coverage: coverage_count(&current_album, |kind| {
+                kind == IdentifierKind::Barcode
+            }),
+            acoustid_file_coverage: coverage_count(&current_album, |kind| {
                 matches!(
                     kind,
                     IdentifierKind::AcoustId | IdentifierKind::AcoustIdFingerprint
@@ -1577,6 +1976,7 @@ impl MusicBrainzService {
             ambiguous_track_count,
             malformed_identifier_count,
             conflicts,
+            diagnostics: diagnostics.into_iter().map(|row| row.0).collect(),
             files,
             verification: self.load_verification(album_id).await?,
         })
@@ -1794,11 +2194,14 @@ fn ordered_sequences(observations: &[ObservationRow], kind: IdentifierKind) -> V
 
 fn track_declaration_conflicts(track: &LocalTrack) -> Vec<String> {
     let mut conflicts = Vec::new();
-    for observation in track
-        .observations
-        .iter()
-        .filter(|observation| !observation.is_valid)
-    {
+    for observation in track.observations.iter().filter(|observation| {
+        !observation.is_valid
+            && (observation.kind() != Some(IdentifierKind::Unparsed)
+                || crate::metadata_tags::is_supported_identifier_namespace(
+                    &observation.namespace,
+                    &observation.key,
+                ))
+    }) {
         conflicts.push(format!(
             "Media File {} has malformed {} value {:?}: {}",
             observation.media_file_id,
@@ -1820,7 +2223,6 @@ fn track_declaration_conflicts(track: &LocalTrack) -> Vec<String> {
         IdentifierKind::Barcode,
         IdentifierKind::AcoustId,
         IdentifierKind::AcoustIdFingerprint,
-        IdentifierKind::CatalogNumber,
     ] {
         let values = observation_values(&track.observations, kind);
         if values.len() > 1 {
@@ -1925,11 +2327,29 @@ struct Medium {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "kebab-case")]
+struct LabelSummary {
+    id: String,
+    name: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct ReleaseLabel {
+    #[serde(default)]
+    catalog_number: Option<String>,
+    #[serde(default)]
+    label: Option<LabelSummary>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 struct Release {
     id: String,
     title: String,
     #[serde(default)]
     barcode: Option<String>,
+    #[serde(default)]
+    labels: Vec<ReleaseLabel>,
     #[serde(default)]
     artist_credit: Vec<ArtistCredit>,
     #[serde(default)]
@@ -1976,6 +2396,12 @@ fn credit_ids(credits: &[ArtistCredit]) -> Vec<String> {
     credits
         .iter()
         .map(|credit| credit.artist.id.to_ascii_lowercase())
+        .collect()
+}
+fn credit_joinphrases(credits: &[ArtistCredit]) -> Vec<String> {
+    credits
+        .iter()
+        .map(|credit| credit.joinphrase.clone())
         .collect()
 }
 fn credit_display(credits: &[ArtistCredit]) -> String {
@@ -2044,13 +2470,31 @@ fn release_evidence_issues(release: &Release) -> Vec<String> {
     {
         issues.push(format!("Release has invalid barcode: {error}"));
     }
+    for label in &release.labels {
+        if let Some(info) = &label.label {
+            if let Err(error) = validate_mbid(&info.id) {
+                issues.push(format!("Release label has invalid MBID: {error}"));
+            }
+            if info.name.trim().is_empty() {
+                issues.push(format!("Release label {} has an empty name", info.id));
+            }
+        }
+    }
     let mut track_ids = HashSet::new();
     let mut positions = HashSet::new();
+    let mut medium_positions = HashSet::new();
     for medium in &release.media {
         let Some(disc) = medium.position else {
             issues.push("Release medium is missing position evidence".into());
             continue;
         };
+        if disc <= 0 {
+            issues.push(format!("Release medium position {disc} is not positive"));
+            continue;
+        }
+        if !medium_positions.insert(disc) {
+            issues.push(format!("duplicate Release medium position {disc}"));
+        }
         for track in &medium.tracks {
             let context = format!("Release Track {}", track.id);
             if let Err(error) = validate_mbid(&track.id) {
@@ -2063,6 +2507,10 @@ fn release_evidence_issues(release: &Release) -> Vec<String> {
                 issues.push(format!("{context} is missing position evidence"));
                 continue;
             };
+            if position <= 0 {
+                issues.push(format!("{context} position {position} is not positive"));
+                continue;
+            }
             if !positions.insert((disc, position)) {
                 issues.push(format!("duplicate Release position {disc}/{position}"));
             }
@@ -2147,6 +2595,27 @@ fn validate_exact_album(
             }
         }
     }
+    let catalog_numbers = observation_values(&local.observations, IdentifierKind::CatalogNumber);
+    if !catalog_numbers.is_empty() {
+        let remote: HashSet<String> = release
+            .labels
+            .iter()
+            .filter_map(|label| label.catalog_number.clone())
+            .collect();
+        if remote.is_empty() {
+            conflict = true;
+            evidence
+                .push("declared catalog numbers lack exact Release label/catalog evidence".into());
+        }
+        for declared in catalog_numbers {
+            if !remote.contains(&declared) {
+                conflict = true;
+                evidence.push(format!(
+                    "catalog number {declared} is absent from the exact Release label/catalog pairs"
+                ));
+            }
+        }
+    }
     for declared in ordered_sequences(&local.observations, IdentifierKind::ReleaseArtist) {
         if declared != credit_ids(&release.artist_credit) {
             conflict = true;
@@ -2157,10 +2626,21 @@ fn validate_exact_album(
     let remote = remote_tracks(release);
     let mut validated = Vec::new();
     let mut selected_by_track: HashMap<i64, Option<usize>> = HashMap::new();
+    let mut local_positions = HashSet::new();
     for track in &local.tracks {
         let mut issues = track_declaration_conflicts(track);
         if track.disc_number.is_none() || track.track_number.is_none() {
             issues.push("local Track is missing disc/track position evidence".into());
+        }
+        if let (Some(disc), Some(position)) = (track.disc_number, track.track_number) {
+            if disc <= 0 || position <= 0 {
+                issues.push(format!(
+                    "local Track position {disc}/{position} is not positive"
+                ));
+            }
+            if !local_positions.insert((disc, position)) {
+                issues.push(format!("duplicate local Track position {disc}/{position}"));
+            }
         }
         let declared_tracks = observation_values(&track.observations, IdentifierKind::ReleaseTrack);
         let declared_recordings =
@@ -2186,10 +2666,26 @@ fn validate_exact_album(
             if matches.len() == 1 {
                 selected = matches.first().copied();
             } else {
-                issues.push(format!(
-                    "Recording {declared} has {} appearances; Release Track is ambiguous",
-                    matches.len()
-                ));
+                // Repeated Recordings are valid only when exactly one appearance
+                // has the local disc/track position, forming a one-to-one mapping.
+                let disc = track.disc_number.unwrap_or(0);
+                let positioned: Vec<usize> = matches
+                    .iter()
+                    .copied()
+                    .filter(|index| {
+                        let (remote_disc, candidate) = remote[*index];
+                        remote_disc == disc && candidate.position == track.track_number
+                    })
+                    .collect();
+                if positioned.len() == 1 {
+                    selected = positioned.first().copied();
+                } else {
+                    issues.push(format!(
+                        "Recording {declared} has {} appearances and {} exact position matches; Release Track is ambiguous",
+                        matches.len(),
+                        positioned.len()
+                    ));
+                }
             }
         } else {
             let disc = track.disc_number.unwrap_or(0);
@@ -2238,35 +2734,106 @@ fn validate_exact_album(
                     track.title, candidate.title
                 ));
             }
-            let remote_duration = candidate.length.or(candidate.recording.length);
-            match (track.duration_ms > 0, remote_duration) {
-                (true, Some(remote_duration)) if remote_duration > 0 => {
-                    if (track.duration_ms - remote_duration).abs() > DURATION_TOLERANCE_MS {
-                        issues.push(format!("duration mismatch beyond {DURATION_TOLERANCE_MS}ms: local {}, remote {}",
-                            track.duration_ms, remote_duration));
+            let fetched_recording =
+                fetched_recordings.get(&candidate.recording.id.to_ascii_lowercase());
+            let recording_duration = fetched_recording.and_then(|recording| recording.length);
+            if track.duration_ms <= 0 {
+                issues.push("local duration evidence is missing or not positive".into());
+            }
+            match candidate.length {
+                None => issues.push("Release Track duration evidence is missing".into()),
+                Some(duration) if duration <= 0 => {
+                    issues.push("Release Track duration evidence is not positive".into());
+                }
+                _ => {}
+            }
+            match recording_duration {
+                None => issues.push("fetched Recording duration evidence is missing".into()),
+                Some(duration) if duration <= 0 => {
+                    issues.push("fetched Recording duration evidence is not positive".into());
+                }
+                _ => {}
+            }
+            if let (Some(release_track_duration), Some(recording_duration)) =
+                (candidate.length, recording_duration)
+                && release_track_duration > 0
+                && recording_duration > 0
+            {
+                if track.duration_ms > 0 {
+                    if (track.duration_ms - release_track_duration).abs() > DURATION_TOLERANCE_MS {
+                        issues.push(format!(
+                            "Release Track duration mismatch beyond {DURATION_TOLERANCE_MS}ms: local {}, Release Track {}",
+                            track.duration_ms, release_track_duration
+                        ));
+                    }
+                    if (track.duration_ms - recording_duration).abs() > DURATION_TOLERANCE_MS {
+                        issues.push(format!(
+                            "fetched Recording duration mismatch beyond {DURATION_TOLERANCE_MS}ms: local {}, Recording {}",
+                            track.duration_ms, recording_duration
+                        ));
                     }
                 }
-                _ => issues.push("duration is missing locally or remotely".into()),
+                if (release_track_duration - recording_duration).abs() > DURATION_TOLERANCE_MS {
+                    issues.push(format!(
+                        "Release Track and fetched Recording duration mismatch beyond {DURATION_TOLERANCE_MS}ms: {release_track_duration} versus {recording_duration}"
+                    ));
+                }
             }
-            let credits = if !candidate.artist_credit.is_empty() {
-                &candidate.artist_credit
-            } else if !candidate.recording.artist_credit.is_empty() {
-                &candidate.recording.artist_credit
+
+            let recording_credits =
+                fetched_recording.map(|recording| recording.artist_credit.as_slice());
+            if candidate.artist_credit.is_empty() {
+                issues.push("Release Track credit evidence is missing".into());
             } else {
-                &release.artist_credit
-            };
-            if !normalized_names_match(&track.artist_names, &credit_names(credits)) {
-                issues.push(format!(
-                    "ordered Artist credits mismatch: local {:?}, remote {:?}",
-                    track.artist_names,
-                    credit_names(credits)
-                ));
+                if !normalized_names_match(
+                    &track.artist_names,
+                    &credit_names(&candidate.artist_credit),
+                ) {
+                    issues.push(format!(
+                        "Release Track ordered Artist credits mismatch: local {:?}, Release Track {:?}",
+                        track.artist_names,
+                        credit_names(&candidate.artist_credit)
+                    ));
+                }
+                for declared in ordered_sequences(&track.observations, IdentifierKind::Artist) {
+                    if declared != credit_ids(&candidate.artist_credit) {
+                        issues.push(
+                            "ordered Artist MBIDs do not match exact Release Track credits".into(),
+                        );
+                    }
+                }
             }
-            for declared in ordered_sequences(&track.observations, IdentifierKind::Artist) {
-                if declared != credit_ids(credits) {
-                    issues.push(
-                        "ordered Artist MBIDs do not match exact Release Track credits".into(),
-                    );
+            match recording_credits {
+                None => issues.push("fetched Recording credit evidence is missing".into()),
+                Some([]) => {
+                    issues.push("fetched Recording credit evidence is missing".into());
+                }
+                Some(credits) => {
+                    if !normalized_names_match(&track.artist_names, &credit_names(credits)) {
+                        issues.push(format!(
+                            "fetched Recording ordered Artist credits mismatch: local {:?}, Recording {:?}",
+                            track.artist_names,
+                            credit_names(credits)
+                        ));
+                    }
+                    for declared in ordered_sequences(&track.observations, IdentifierKind::Artist) {
+                        if declared != credit_ids(credits) {
+                            issues.push(
+                                "ordered Artist MBIDs do not match fetched Recording credits"
+                                    .into(),
+                            );
+                        }
+                    }
+                    if !candidate.artist_credit.is_empty()
+                        && (credit_ids(&candidate.artist_credit) != credit_ids(credits)
+                            || credit_names(&candidate.artist_credit) != credit_names(credits)
+                            || credit_joinphrases(&candidate.artist_credit)
+                                != credit_joinphrases(credits))
+                    {
+                        issues.push(
+                            "Release Track and fetched Recording ordered Artist IDs, credited names, or joinphrases differ".into(),
+                        );
+                    }
                 }
             }
             for declared in observation_values(&track.observations, IdentifierKind::Isrc) {
@@ -2303,8 +2870,13 @@ fn validate_exact_album(
                 core_metadata: json!({
                     "entity": "release_track", "mbid": &candidate.id,
                     "recording_mbid": &candidate.recording.id, "title": &candidate.title,
-                    "disc": disc, "position": candidate.position, "duration_ms": remote_duration,
-                    "artist_credits": credit_display(credits), "artist_mbids": credit_ids(credits),
+                    "disc": disc, "position": candidate.position,
+                    "duration_ms": candidate.length,
+                    "recording_duration_ms": recording_duration,
+                    "artist_credits": credit_display(&candidate.artist_credit),
+                    "artist_mbids": credit_ids(&candidate.artist_credit),
+                    "recording_artist_credits": recording_credits.map(credit_display),
+                    "recording_artist_mbids": recording_credits.map(credit_ids),
                     "isrcs": exact_isrcs,
                 }),
             });
@@ -2363,8 +2935,21 @@ fn validate_exact_album(
         for track in &mut validated {
             track.state = "rejected"
         }
-    } else if validated.iter().any(|track| track.state != "confirmed") {
-        conflict = true;
+    } else {
+        if conflict {
+            for track in validated
+                .iter_mut()
+                .filter(|track| track.state == "confirmed")
+            {
+                track.state = "conflict";
+                track
+                    .evidence
+                    .push("Album-level exact entity evidence is conflicted".into());
+            }
+        }
+        if validated.iter().any(|track| track.state != "confirmed") {
+            conflict = true;
+        }
     }
     if validated.is_empty() {
         conflict = true;
@@ -2405,14 +2990,34 @@ fn compare_recording(embedded: &Recording, fetched: &Recording) -> Vec<String> {
             "Recording length differs between lookups: {left} versus {right}"
         ));
     }
-    if !embedded.artist_credit.is_empty()
-        && !fetched.artist_credit.is_empty()
-        && credit_ids(&embedded.artist_credit) != credit_ids(&fetched.artist_credit)
-    {
-        issues.push(format!(
-            "Recording {} Artist credits differ between lookups",
+    match (
+        embedded.artist_credit.is_empty(),
+        fetched.artist_credit.is_empty(),
+    ) {
+        (false, true) => issues.push(format!(
+            "Fetched Recording {} is missing credit evidence",
             embedded.id
-        ));
+        )),
+        (true, true) => issues.push(format!(
+            "Recording {} has no ordered credit evidence in either lookup",
+            embedded.id
+        )),
+        (true, false) => {
+            // The Release variant may omit Recording credits. The complete
+            // fetched credits are supporting evidence, not a Track-level fact.
+        }
+        (false, false) => {
+            if credit_ids(&embedded.artist_credit) != credit_ids(&fetched.artist_credit)
+                || credit_names(&embedded.artist_credit) != credit_names(&fetched.artist_credit)
+                || credit_joinphrases(&embedded.artist_credit)
+                    != credit_joinphrases(&fetched.artist_credit)
+            {
+                issues.push(format!(
+                    "Recording {} ordered Artist IDs, credited names, or joinphrases differ between lookups",
+                    embedded.id
+                ));
+            }
+        }
     }
     let left: BTreeSet<String> = embedded
         .isrcs
@@ -2533,7 +3138,7 @@ impl MusicBrainzService {
         .bind(state)
         .bind(format_timestamp(self.now()))
         .bind(error)
-        .bind(retry.map(|duration| duration.as_secs_f64().ceil() as i64))
+        .bind(retry.map(|duration| retry_delay_seconds(duration) as i64))
         .bind(run_id)
         .execute(self.pool())
         .await?;
@@ -2639,10 +3244,11 @@ impl MusicBrainzService {
         refresh: bool,
     ) -> MbResult<VerificationView> {
         let album = self
-            .load_album(album_id)
+            .load_album(album_id, false)
             .await?
             .ok_or_else(|| MusicBrainzError::NotFound("Album not found".into()))?;
-        let local_issues = declaration_conflicts(&album);
+        let mut local_issues = declaration_conflicts(&album);
+        local_issues.extend(self.identifier_import_issues(album_id).await?);
         if !local_issues.is_empty() {
             // Malformed or conflicting local evidence remains an offline conflict;
             // never discard it and fetch a sole valid-looking survivor instead.
@@ -2757,11 +3363,13 @@ impl MusicBrainzService {
         let mut recording_ids: BTreeSet<String> = remote
             .iter()
             .map(|(_, track)| track.recording.id.to_ascii_lowercase())
+            .filter(|id| validate_mbid(id).is_ok())
             .collect();
         recording_ids.extend(
             observation_values(&album.observations, IdentifierKind::Recording)
                 .into_iter()
-                .map(|value| value.to_ascii_lowercase()),
+                .map(|value| value.to_ascii_lowercase())
+                .filter(|id| validate_mbid(id).is_ok()),
         );
         let mut fetched_recordings: HashMap<String, Recording> = HashMap::new();
         for recording_id in recording_ids {
@@ -2827,6 +3435,7 @@ impl MusicBrainzService {
         for recording in fetched_recordings.values() {
             artist_ids.extend(credit_ids(&recording.artist_credit));
         }
+        artist_ids.retain(|id| validate_mbid(id).is_ok());
         for artist_id in artist_ids {
             match self
                 .fetch(
@@ -3256,7 +3865,7 @@ impl MusicBrainzService {
 
     pub async fn purge(&self, album_id: i64) -> MbResult<()> {
         let _guard = self.inner.run_lock.lock().await;
-        if self.load_album(album_id).await?.is_none() {
+        if self.load_album(album_id, true).await?.is_none() {
             return Err(MusicBrainzError::NotFound("Album not found".into()));
         }
         let mut tx = self.pool().begin().await?;
@@ -3303,6 +3912,91 @@ mod tests {
         assert_eq!(retry_after(&response, now), Duration::from_secs(7));
         response.headers[0].1 = "Sat, 26 Dec 2026 12:00:02 GMT".into();
         assert_eq!(retry_after(&response, now), Duration::from_secs(2));
+        response.headers[0].1 = "Saturday, 26-Dec-26 12:00:02 GMT".into();
+        assert_eq!(
+            retry_after(&response, now),
+            Duration::from_secs(2),
+            "RFC 850"
+        );
+        response.headers[0].1 = "Thursday, 26-Dec-75 12:00:02 GMT".into();
+        let future = parse_http_date("Thursday, 26-Dec-75 12:00:02 GMT", now).unwrap();
+        assert_eq!(future.year(), 2075);
+        assert_eq!(
+            retry_after(&response, now),
+            (future - now).to_std().unwrap()
+        );
+        response.headers[0].1 = "Friday, 26-Dec-75 12:00:02 GMT".into();
+        let past = parse_http_date("Friday, 26-Dec-75 12:00:02 GMT", now).unwrap();
+        assert_eq!(past.year(), 1975);
+        assert_eq!(
+            retry_after(&response, now),
+            Duration::ZERO,
+            "valid past RFC 850 dates are not expired by a symmetric cutoff"
+        );
+        response.headers[0].1 = "Friday, 26-Dec-25 12:00:02 GMT".into();
+        assert_eq!(
+            retry_after(&response, now),
+            Duration::ZERO,
+            "valid past dates retry immediately"
+        );
+        response.headers[0].1 = "Thursday, 26-Dec-25 12:00:02 GMT".into();
+        assert_eq!(
+            retry_after(&response, now),
+            Duration::from_secs(1),
+            "weekday mismatch is rejected"
+        );
+        response.headers[0].1 = "Saturday, 26-Dec-76 12:00:00 GMT".into();
+        let boundary = parse_http_date("Saturday, 26-Dec-76 12:00:00 GMT", now).unwrap();
+        assert_eq!(boundary.year(), 2076);
+        assert_eq!(
+            retry_after(&response, now),
+            (boundary - now).to_std().unwrap()
+        );
+        response.headers[0].1 = "Saturday, 26-Dec-76 12:00:02 GMT".into();
+        assert_eq!(
+            retry_after(&response, now),
+            Duration::from_secs(1),
+            "two seconds beyond the moving cutoff is rejected"
+        );
+        response.headers[0].1 = "Sat Dec 26 12:00:02 2026".into();
+        assert_eq!(
+            retry_after(&response, now),
+            Duration::from_secs(2),
+            "asctime"
+        );
+        assert_eq!(retry_delay_seconds(Duration::from_millis(1900)), 2);
+        assert_eq!(retry_delay_seconds(Duration::ZERO), 1);
+    }
+
+    #[test]
+    fn partial_response_license_follows_request_variant() {
+        let key = |entity_type: &str| CacheKey {
+            provider: PROVIDER.into(),
+            entity_type: entity_type.into(),
+            mbid: "11111111-1111-4111-8111-111111111111".into(),
+            request_variant: "test".into(),
+            version: 1,
+        };
+        let error = Some(TransportError {
+            message: "partial",
+            response_started: true,
+        });
+        let core = RequestVariant::core(EntityType::Release).license_for_response(
+            &key(EntityType::Release.as_str()),
+            b"{}",
+            error,
+        );
+        assert_eq!(core.class, CORE_LICENSE_CLASS);
+        assert_eq!(core.url, CORE_LICENSE_URL);
+        assert!(core.modification.contains("response began"));
+
+        let search = RequestVariant::search("Album").license_for_response(
+            &key(EntityType::ReleaseSearch.as_str()),
+            b"{}",
+            error,
+        );
+        assert_eq!(search.class, SUPPLEMENTARY_LICENSE_CLASS);
+        assert_eq!(search.url, SUPPLEMENTARY_LICENSE_URL);
     }
 
     #[test]
@@ -3329,6 +4023,7 @@ mod tests {
             modified_ns: 1,
             content_sha256: "hash".into(),
             scanned_at: "2026-12-26T12:00:00.000Z".into(),
+            identifier_version: 1,
         }
     }
 

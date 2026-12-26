@@ -93,27 +93,62 @@ pub struct TagObservation {
     pub validation_error: Option<String>,
 }
 
+pub struct ImportReport {
+    pub complete: bool,
+    pub diagnostics: Vec<String>,
+}
+
+pub struct TagImport {
+    pub observations: Vec<TagObservation>,
+    pub complete: bool,
+    pub diagnostics: Vec<String>,
+}
+
 pub fn extract_identifier_observations(
     bytes: &[u8],
     file_type: FileType,
     tagged_file: &TaggedFile,
-) -> Result<Vec<TagObservation>> {
+) -> Result<TagImport> {
     let mut observations = Vec::new();
+    let mut complete = true;
+    let mut diagnostics = Vec::new();
     let id3_offset = find_id3_header(bytes, file_type);
-    if let Some(offset) = id3_offset
-        && let Err(error) = parse_id3_tag(bytes, offset, &mut observations)
-    {
-        tracing::warn!(%error, "ID3 identifier import continued after a malformed frame");
-    }
-    match file_type {
-        FileType::Flac => {
-            if let Err(error) = collect_flac_comments(bytes, id3_offset, &mut observations) {
-                tracing::warn!(%error, "continuing after malformed FLAC Vorbis comments");
+    if let Some(offset) = id3_offset {
+        match parse_id3_tag(bytes, offset, &mut observations) {
+            Ok(report) => {
+                complete &= report.complete;
+                diagnostics.extend(report.diagnostics);
+            }
+            Err(error) => {
+                complete = false;
+                diagnostics.push(error.to_string());
+                tracing::warn!(%error, "ID3 identifier import continued after a malformed frame");
             }
         }
+    }
+    match file_type {
+        FileType::Flac => match collect_flac_comments(bytes, id3_offset, &mut observations) {
+            Ok(report) => {
+                complete &= report.complete;
+                diagnostics.extend(report.diagnostics);
+            }
+            Err(error) => {
+                complete = false;
+                diagnostics.push(error.to_string());
+                tracing::warn!(%error, "continuing after malformed FLAC Vorbis comments");
+            }
+        },
         FileType::Vorbis | FileType::Opus | FileType::Speex => {
-            if let Err(error) = collect_ogg_comments(file_type, bytes, &mut observations) {
-                tracing::warn!(%error, "continuing after malformed Ogg Vorbis comments");
+            match collect_ogg_comments(file_type, bytes, &mut observations) {
+                Ok(report) => {
+                    complete &= report.complete;
+                    diagnostics.extend(report.diagnostics);
+                }
+                Err(error) => {
+                    complete = false;
+                    diagnostics.push(error.to_string());
+                    tracing::warn!(%error, "continuing after malformed Ogg Vorbis comments");
+                }
             }
         }
         _ => {}
@@ -128,14 +163,18 @@ pub fn extract_identifier_observations(
             collect_generic(tag, &mut observations);
         }
     }
-    Ok(observations)
+    Ok(TagImport {
+        observations,
+        complete,
+        diagnostics,
+    })
 }
 
 fn collect_flac_comments(
     bytes: &[u8],
     id3_offset: Option<usize>,
     output: &mut Vec<TagObservation>,
-) -> Result<()> {
+) -> Result<ImportReport> {
     let search_start = id3_offset
         .map(|offset| offset + 10 + syncsafe(&bytes[offset + 6..offset + 10]) as usize)
         .unwrap_or(0);
@@ -165,7 +204,10 @@ fn collect_flac_comments(
         }
         cursor = end;
         if last {
-            return Ok(());
+            return Ok(ImportReport {
+                complete: true,
+                diagnostics: Vec::new(),
+            });
         }
     }
 }
@@ -174,7 +216,7 @@ fn collect_ogg_comments(
     file_type: FileType,
     bytes: &[u8],
     output: &mut Vec<TagObservation>,
-) -> Result<()> {
+) -> Result<ImportReport> {
     let packets = ogg_packets(bytes)?;
     match file_type {
         FileType::Vorbis => {
@@ -204,7 +246,10 @@ fn collect_ogg_comments(
         }
         _ => {}
     }
-    Ok(())
+    Ok(ImportReport {
+        complete: true,
+        diagnostics: Vec::new(),
+    })
 }
 
 fn ogg_packets(bytes: &[u8]) -> Result<Vec<Vec<u8>>> {
@@ -238,8 +283,10 @@ fn ogg_packets(bytes: &[u8]) -> Result<Vec<Vec<u8>>> {
     Ok(packets)
 }
 
-fn parse_vorbis_payload(payload: &[u8], output: &mut Vec<TagObservation>) -> Result<()> {
+fn parse_vorbis_payload(payload: &[u8], output: &mut Vec<TagObservation>) -> Result<ImportReport> {
     let mut cursor = 0;
+    let mut complete = true;
+    let mut diagnostics = Vec::new();
     let vendor_length = read_u32le(payload, &mut cursor)? as usize;
     cursor = cursor
         .checked_add(vendor_length)
@@ -257,9 +304,16 @@ fn parse_vorbis_payload(payload: &[u8], output: &mut Vec<TagObservation>) -> Res
             .get(cursor..end)
             .ok_or_else(|| anyhow!("truncated Vorbis comment"))?;
         cursor = end;
-        collect_vorbis_comment(comment, output);
+        let (comment_complete, diagnostic) = collect_vorbis_comment(comment, output);
+        complete &= comment_complete;
+        if let Some(diagnostic) = diagnostic {
+            diagnostics.push(diagnostic);
+        }
     }
-    Ok(())
+    Ok(ImportReport {
+        complete,
+        diagnostics,
+    })
 }
 
 fn read_u32le(payload: &[u8], cursor: &mut usize) -> Result<u32> {
@@ -270,17 +324,51 @@ fn read_u32le(payload: &[u8], cursor: &mut usize) -> Result<u32> {
     Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
 }
 
-fn collect_vorbis_comment(comment: &[u8], output: &mut Vec<TagObservation>) {
-    let Some(separator) = comment.iter().position(|byte| *byte == b'=') else {
-        tracing::warn!("ignoring Vorbis comment without a key/value separator");
-        return;
-    };
-    let Ok(key) = std::str::from_utf8(&comment[..separator]) else {
-        tracing::warn!("ignoring non-UTF-8 Vorbis key");
-        return;
+fn collect_vorbis_comment(
+    comment: &[u8],
+    output: &mut Vec<TagObservation>,
+) -> (bool, Option<String>) {
+    let separator = comment.iter().position(|byte| *byte == b'=');
+    let key_bytes = separator.map(|index| &comment[..index]).unwrap_or(comment);
+    let key = match std::str::from_utf8(key_bytes) {
+        Ok(key) => key,
+        Err(error) => {
+            let message =
+                format!("non-UTF-8 Vorbis key; original field preserved in value_hex: {error}");
+            push_unparsed(
+                output,
+                "VorbisComments",
+                "VorbisComments",
+                &String::from_utf8_lossy(key_bytes),
+                comment,
+                &message,
+            );
+            return (false, Some(message));
+        }
     };
     let Some(kind) = vorbis_kind(key) else {
-        return;
+        return (true, None);
+    };
+    let Some(separator) = separator else {
+        push(
+            output,
+            "VorbisComments",
+            "VorbisComments",
+            key,
+            comment,
+            String::new(),
+            kind,
+        );
+        if let Some(observation) = output.last_mut() {
+            observation.is_valid = false;
+            observation.validation_error = Some("missing Vorbis key/value separator".into());
+        }
+        return (
+            false,
+            Some(format!(
+                "malformed Vorbis identifier field {key}: missing separator"
+            )),
+        );
     };
     let value = &comment[separator + 1..];
     push(
@@ -292,13 +380,18 @@ fn collect_vorbis_comment(comment: &[u8], output: &mut Vec<TagObservation>) {
         String::from_utf8_lossy(value).into_owned(),
         kind,
     );
-    if std::str::from_utf8(value).is_err()
-        && let Some(observation) = output.last_mut()
-    {
-        observation.is_valid = false;
-        observation.validation_error =
-            Some("non-UTF-8 Vorbis value; original bytes preserved in value_hex".into());
+    if std::str::from_utf8(value).is_err() {
+        if let Some(observation) = output.last_mut() {
+            observation.is_valid = false;
+            observation.validation_error =
+                Some("non-UTF-8 Vorbis value; original bytes preserved in value_hex".into());
+        }
+        return (
+            false,
+            Some("non-UTF-8 Vorbis value; original bytes preserved in value_hex".into()),
+        );
     }
+    (true, None)
 }
 
 fn vorbis_kind(key: &str) -> Option<IdentifierKind> {
@@ -402,11 +495,18 @@ fn push(
     });
 }
 
-fn push_unparsed(output: &mut Vec<TagObservation>, frame: &str, raw: &[u8], error: &str) {
+fn push_unparsed(
+    output: &mut Vec<TagObservation>,
+    format: &str,
+    namespace: &str,
+    key: &str,
+    raw: &[u8],
+    error: &str,
+) {
     output.push(TagObservation {
-        tag_format: "ID3v2".into(),
-        namespace: frame.into(),
-        key: frame.into(),
+        tag_format: format.into(),
+        namespace: namespace.into(),
+        key: key.into(),
         value: String::from_utf8_lossy(raw).into_owned(),
         value_hex: hex(raw),
         identifier_kind: IdentifierKind::Unparsed,
@@ -498,7 +598,102 @@ fn valid_id3_header(bytes: &[u8], offset: usize) -> bool {
     offset + 10 + syncsafe(&header[6..10]) as usize <= bytes.len()
 }
 
-fn parse_id3_tag(bytes: &[u8], offset: usize, output: &mut Vec<TagObservation>) -> Result<()> {
+fn supported_identifier_frame(id: &str) -> bool {
+    matches!(id, "TXXX" | "TXX" | "UFID" | "UFI" | "TSRC" | "TSC")
+}
+
+struct SupportedFrame {
+    namespace: String,
+    key: String,
+    content: Vec<u8>,
+    encoding_error: Option<String>,
+}
+
+enum FrameClass {
+    Supported(SupportedFrame),
+    Unrelated,
+    UnknownEncoded,
+}
+
+fn classify_identifier_frame(
+    id: &str,
+    major: u8,
+    format_flags: u8,
+    content: &[u8],
+    tag_unsynchronised: bool,
+) -> FrameClass {
+    if !supported_identifier_frame(id) {
+        return FrameClass::Unrelated;
+    }
+    let (content, encoding_error) =
+        match decode_frame_content(major, format_flags, content, tag_unsynchronised) {
+            Ok(prepared) => prepared,
+            Err(_) => return FrameClass::UnknownEncoded,
+        };
+    let supported = |namespace: String, key: String| {
+        FrameClass::Supported(SupportedFrame {
+            namespace,
+            key,
+            content: content.to_vec(),
+            encoding_error: encoding_error.clone(),
+        })
+    };
+    match id {
+        "TXXX" | "TXX" => {
+            let Some((&encoding, payload)) = content.split_first() else {
+                return FrameClass::UnknownEncoded;
+            };
+            let Ok((description, _)) = split_terminator(payload, encoding) else {
+                return FrameClass::UnknownEncoded;
+            };
+            let Ok(description) = decode_text_strict(encoding, description, None) else {
+                return FrameClass::UnknownEncoded;
+            };
+            if id3_kind(&description).is_some() {
+                supported("TXXX".into(), description)
+            } else {
+                FrameClass::Unrelated
+            }
+        }
+        "UFID" | "UFI" => {
+            let end = content
+                .iter()
+                .position(|byte| *byte == 0)
+                .unwrap_or(content.len());
+            let owner = &content[..end];
+            if owner == UFID_OWNER.as_bytes()
+                || (owner.starts_with(UFID_OWNER.as_bytes()) && std::str::from_utf8(owner).is_err())
+            {
+                supported("UFID".into(), UFID_OWNER.into())
+            } else if std::str::from_utf8(owner).is_ok() {
+                // A different, readable owner is unrelated even when its frame
+                // is compressed/encrypted or lacks a terminator. Never cache it.
+                FrameClass::Unrelated
+            } else {
+                FrameClass::UnknownEncoded
+            }
+        }
+        "TSRC" | "TSC" => supported(id.into(), id.into()),
+        _ => FrameClass::Unrelated,
+    }
+}
+
+pub fn is_supported_identifier_namespace(namespace: &str, key: &str) -> bool {
+    match namespace {
+        "TXXX" => id3_kind(key).is_some(),
+        "UFID" => key == UFID_OWNER,
+        "TSRC" | "TSC" => true,
+        _ => false,
+    }
+}
+
+fn parse_id3_tag(
+    bytes: &[u8],
+    offset: usize,
+    output: &mut Vec<TagObservation>,
+) -> Result<ImportReport> {
+    let mut complete = true;
+    let mut diagnostics = Vec::new();
     let header = bytes
         .get(offset..offset + 10)
         .ok_or_else(|| anyhow!("truncated ID3 header"))?;
@@ -517,7 +712,9 @@ fn parse_id3_tag(bytes: &[u8], offset: usize, output: &mut Vec<TagObservation>) 
     let raw = &bytes[offset + 10..end];
     let unsynchronized;
     let mut data = raw;
-    if flags & 0x80 != 0 {
+    if major != 4 && flags & 0x80 != 0 {
+        // ID3v2.3 applies unsynchronisation at tag level. ID3v2.4 sizes are
+        // read first and each frame is reversed exactly once below.
         unsynchronized = deunsynchronize(raw);
         data = &unsynchronized;
     }
@@ -525,6 +722,8 @@ fn parse_id3_tag(bytes: &[u8], offset: usize, output: &mut Vec<TagObservation>) 
     while cursor < data.len() {
         let header_len = if major == 2 { 6 } else { 10 };
         if cursor + header_len > data.len() {
+            complete = false;
+            diagnostics.push("truncated ID3 frame header".into());
             break;
         }
         let frame_header = &data[cursor..cursor + header_len];
@@ -533,10 +732,14 @@ fn parse_id3_tag(bytes: &[u8], offset: usize, output: &mut Vec<TagObservation>) 
         }
         let id_len = if major == 2 { 3 } else { 4 };
         let Ok(id) = std::str::from_utf8(&frame_header[..id_len]) else {
+            complete = false;
+            diagnostics.push("non-ASCII ID3 frame identifier".into());
             tracing::warn!("stopping ID3 import at a non-ASCII frame identifier");
             break;
         };
         if !id.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+            complete = false;
+            diagnostics.push(format!("invalid ID3 frame identifier {id:?}"));
             break;
         }
         let size_at = cursor + id_len;
@@ -554,68 +757,151 @@ fn parse_id3_tag(bytes: &[u8], offset: usize, output: &mut Vec<TagObservation>) 
         if frame_end > data.len() {
             bail!("ID3 frame {id} extends beyond tag data")
         }
-        let content = &data[start..frame_end];
+        if !supported_identifier_frame(id) {
+            // APIC and unrelated frames are never cached or rendered, including
+            // when compressed or encrypted. Only their encoded size is skipped.
+            cursor = frame_end;
+            continue;
+        }
+        let raw_content = &data[start..frame_end];
         let format_flags = if major == 2 {
             0
         } else {
             frame_header[header_len - 1]
         };
-        let content = match prepare_frame_content(major, format_flags, content) {
-            Ok(content) => content,
-            Err(error) => {
-                let diagnostic = error.to_string();
-                push_unparsed(output, id, content, &diagnostic);
-                tracing::warn!(%error, frame = id, "preserving unsupported ID3 frame as a diagnostic");
+        let class = classify_identifier_frame(
+            id,
+            major,
+            format_flags,
+            raw_content,
+            major == 4 && flags & 0x80 != 0,
+        );
+        let supported = match class {
+            FrameClass::Supported(supported) => supported,
+            FrameClass::Unrelated => {
+                cursor = frame_end;
+                continue;
+            }
+            FrameClass::UnknownEncoded => {
+                // Product policy for app-owned Libraries: log an unclassifiable
+                // unreadable field, withhold its unknown bytes, and ignore it for
+                // verification rather than blocking the entire Album.
+                diagnostics.push(format!(
+                    "encoded {id} frame could not be classified; raw bytes withheld and field ignored for verification"
+                ));
                 cursor = frame_end;
                 continue;
             }
         };
-        let result = match id {
-            "TXXX" | "TXX" => parse_txxx(&content, output),
-            "UFID" | "UFI" => {
-                parse_ufid(&content, output);
-                Ok(())
-            }
-            "TSRC" | "TSC" => parse_text(id, &content, output),
-            _ => Ok(()),
-        };
-        if let Err(error) = result {
-            tracing::warn!(%error, frame = id, "continuing after malformed ID3 frame content");
+        if let Some(error) = supported.encoding_error {
+            complete = false;
+            diagnostics.push(error.clone());
+            push_unparsed(
+                output,
+                "ID3v2",
+                &supported.namespace,
+                &supported.key,
+                raw_content,
+                &error,
+            );
+            cursor = frame_end;
+            continue;
         }
+        let report = match id {
+            "TXXX" | "TXX" => parse_txxx(
+                &supported.content,
+                output,
+                &supported.namespace,
+                &supported.key,
+            ),
+            "UFID" | "UFI" => parse_ufid(&supported.content, output),
+            "TSRC" | "TSC" => parse_text(id, &supported.content, output),
+            _ => ImportReport {
+                complete: true,
+                diagnostics: Vec::new(),
+            },
+        };
+        complete &= report.complete;
+        diagnostics.extend(report.diagnostics);
         cursor = frame_end;
     }
-    Ok(())
+    Ok(ImportReport {
+        complete,
+        diagnostics,
+    })
 }
 
-fn prepare_frame_content(major: u8, format_flags: u8, content: &[u8]) -> Result<Cow<'_, [u8]>> {
-    let mut offset = 0;
+fn decode_frame_content(
+    major: u8,
+    format_flags: u8,
+    content: &[u8],
+    tag_unsynchronised: bool,
+) -> Result<(Cow<'_, [u8]>, Option<String>)> {
+    // ID3v2.4 encoded sizes are consumed before this per-frame reversal. Format
+    // fields are interpreted only after unsynchronisation has been reversed once.
+    let content = if major == 4 && (tag_unsynchronised || format_flags & 0x02 != 0) {
+        Cow::Owned(deunsynchronize(content))
+    } else {
+        Cow::Borrowed(content)
+    };
+    let mut offset = 0usize;
+    let mut encoding_error = None;
     if major == 4 {
         if format_flags & 0x40 != 0 {
             offset += 1; // Group identifier.
         }
-        if format_flags & 0x08 != 0 || format_flags & 0x04 != 0 {
-            bail!("compressed or encrypted ID3v2.4 frame requires a diagnostic, not misdecoding")
+        if format_flags & 0x04 != 0 {
+            offset += 1; // Encryption method.
         }
         if format_flags & 0x01 != 0 {
             offset += 4; // Data-length indicator.
+        }
+        if format_flags & 0x08 != 0 || format_flags & 0x04 != 0 {
+            encoding_error = Some(
+                "compressed or encrypted ID3v2.4 frame requires a diagnostic, not misdecoding"
+                    .into(),
+            );
         }
     } else if major == 3 {
         if format_flags & 0x20 != 0 {
             offset += 1; // Group identifier.
         }
+        if format_flags & 0x40 != 0 {
+            offset += 1; // Encryption method.
+        }
+        if format_flags & 0x80 != 0 {
+            offset += 4; // Decompressed size.
+        }
         if format_flags & 0x80 != 0 || format_flags & 0x40 != 0 {
-            bail!("compressed or encrypted ID3v2.3 frame requires a diagnostic, not misdecoding")
+            encoding_error = Some(
+                "compressed or encrypted ID3v2.3 frame requires a diagnostic, not misdecoding"
+                    .into(),
+            );
         }
     }
     if offset > content.len() {
         bail!("truncated ID3 frame-format fields")
     }
-    let content = &content[offset..];
-    if major == 4 && format_flags & 0x02 != 0 {
-        Ok(Cow::Owned(deunsynchronize(content)))
-    } else {
-        Ok(Cow::Borrowed(content))
+    let content = match content {
+        Cow::Owned(bytes) => Cow::Owned(bytes[offset..].to_vec()),
+        Cow::Borrowed(bytes) => Cow::Borrowed(&bytes[offset..]),
+    };
+    Ok((content, encoding_error))
+}
+
+#[cfg(test)]
+fn prepare_frame_content(
+    major: u8,
+    format_flags: u8,
+    content: &[u8],
+    tag_unsynchronised: bool,
+) -> Result<Cow<'_, [u8]>> {
+    let (content, encoding_error) =
+        decode_frame_content(major, format_flags, content, tag_unsynchronised)?;
+    if let Some(error) = encoding_error {
+        bail!(error)
     }
+    Ok(content)
 }
 
 fn extended_header_len(data: &[u8], major: u8, flags: u8) -> Result<usize> {
@@ -636,77 +922,79 @@ fn extended_header_len(data: &[u8], major: u8, flags: u8) -> Result<usize> {
     Ok(length)
 }
 
-fn parse_txxx(content: &[u8], output: &mut Vec<TagObservation>) -> Result<()> {
-    let Some((&encoding, payload)) = content.split_first() else {
-        return Ok(());
-    };
-    let (description, values) = match split_terminator(payload, encoding) {
-        Ok(parts) => parts,
-        Err(error) => {
-            let text = decode_text(encoding, payload);
-            if let Some((description, kind)) = id3_kind_prefix(&text) {
-                let raw_value = payload;
-                push(
-                    output,
-                    "ID3v2",
-                    "TXXX",
-                    description,
-                    raw_value,
-                    decode_text(encoding, raw_value),
-                    kind,
-                );
-                if let Some(observation) = output.last_mut() {
-                    observation.is_valid = false;
-                    observation.validation_error =
-                        Some(format!("malformed TXXX terminator: {error}"));
-                }
-            } else {
-                tracing::warn!(%error, "ignoring unrelated malformed TXXX frame");
+fn parse_txxx(
+    content: &[u8],
+    output: &mut Vec<TagObservation>,
+    namespace: &str,
+    key: &str,
+) -> ImportReport {
+    let result = (|| {
+        let (&encoding, payload) = content
+            .split_first()
+            .ok_or_else(|| "empty TXXX frame".to_string())?;
+        let (description, values) =
+            split_terminator(payload, encoding).map_err(|error| error.to_string())?;
+        let values = split_values(values, encoding);
+        let byte_order = consistent_byte_order(encoding, description, &values)?;
+        let description = decode_text_strict(encoding, description, byte_order)?;
+        let kind = id3_kind(&description)
+            .ok_or_else(|| "TXXX description is not a supported identifier".to_string())?;
+        let decoded = values
+            .iter()
+            .map(|raw| decode_text_strict(encoding, raw, byte_order))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok::<_, String>((description, kind, values, decoded))
+    })();
+    match result {
+        Ok((description, kind, values, decoded)) => {
+            for (raw, value) in values.into_iter().zip(decoded) {
+                push(output, "ID3v2", namespace, &description, raw, value, kind);
             }
-            return Ok(());
+            ImportReport {
+                complete: true,
+                diagnostics: Vec::new(),
+            }
         }
-    };
-    let description = decode_text(encoding, description);
-    let Some(kind) = id3_kind(&description) else {
-        return Ok(());
-    };
-    for raw in split_values(values, encoding) {
-        push(
-            output,
-            "ID3v2",
-            "TXXX",
-            &description,
-            raw,
-            decode_text(encoding, raw),
-            kind,
-        );
+        Err(error) => incomplete_frame(output, namespace, key, content, &error),
     }
-    Ok(())
 }
 
-const ID3_DESCRIPTIONS: &[&str] = &[
-    "MusicBrainz Artist Id",
-    "MusicBrainz Album Artist Id",
-    "MusicBrainz Release Group Id",
-    "MusicBrainz Album Id",
-    "MusicBrainz Release Track Id",
-    "MusicBrainz Work Id",
-    "Acoustid Id",
-    "Acoustid Fingerprint",
-    "BARCODE",
-    "CATALOGNUMBER",
-];
+fn consistent_byte_order(
+    encoding: u8,
+    description: &[u8],
+    values: &[&[u8]],
+) -> std::result::Result<Option<bool>, String> {
+    let mut order = if encoding == 2 {
+        Some(false)
+    } else {
+        utf16_byte_order(encoding, description)
+    };
+    for raw in std::iter::once(description).chain(values.iter().copied()) {
+        if let Some(found) = utf16_byte_order(encoding, raw) {
+            if order.is_some_and(|existing| existing != found) {
+                return Err("mixed UTF-16 byte orders in one ID3 frame".into());
+            }
+            order = Some(found);
+        }
+    }
+    if encoding == 1 && order.is_none() {
+        return Err("UTF-16 ID3 frame has no established byte order".into());
+    }
+    Ok(order)
+}
 
-fn id3_kind_prefix(text: &str) -> Option<(&str, IdentifierKind)> {
-    ID3_DESCRIPTIONS
-        .iter()
-        .find(|description| text.starts_with(**description))
-        .map(|description| {
-            (
-                *description,
-                id3_kind(description).expect("known ID3 description"),
-            )
-        })
+fn incomplete_frame(
+    output: &mut Vec<TagObservation>,
+    namespace: &str,
+    key: &str,
+    raw: &[u8],
+    error: &str,
+) -> ImportReport {
+    push_unparsed(output, "ID3v2", namespace, key, raw, error);
+    ImportReport {
+        complete: false,
+        diagnostics: vec![format!("{namespace} {key}: {error}")],
+    }
 }
 
 fn id3_kind(description: &str) -> Option<IdentifierKind> {
@@ -725,51 +1013,108 @@ fn id3_kind(description: &str) -> Option<IdentifierKind> {
     })
 }
 
-fn parse_ufid(content: &[u8], output: &mut Vec<TagObservation>) {
-    let end = content
-        .iter()
-        .position(|byte| *byte == 0)
-        .unwrap_or(content.len());
-    if String::from_utf8_lossy(&content[..end]) != UFID_OWNER {
-        return;
+fn parse_ufid(content: &[u8], output: &mut Vec<TagObservation>) -> ImportReport {
+    let terminator = content.iter().position(|byte| *byte == 0);
+    let end = terminator.unwrap_or(content.len());
+    if terminator.is_none() && content.starts_with(UFID_OWNER.as_bytes()) {
+        push(
+            output,
+            "ID3v2",
+            "UFID",
+            UFID_OWNER,
+            content,
+            String::from_utf8_lossy(content).into_owned(),
+            IdentifierKind::Recording,
+        );
+        if let Some(observation) = output.last_mut() {
+            observation.is_valid = false;
+            observation.validation_error = Some("missing UFID owner terminator".into());
+        }
+        return ImportReport {
+            complete: false,
+            diagnostics: vec!["UFID http://musicbrainz.org: missing owner terminator".into()],
+        };
+    }
+    if &content[..end] != UFID_OWNER.as_bytes() {
+        if content.starts_with(UFID_OWNER.as_bytes()) {
+            let message = "malformed MusicBrainz UFID owner; original frame preserved in value_hex"
+                .to_string();
+            push_unparsed(output, "ID3v2", "UFID", UFID_OWNER, content, &message);
+            return ImportReport {
+                complete: false,
+                diagnostics: vec![message],
+            };
+        }
+        return ImportReport {
+            complete: true,
+            diagnostics: Vec::new(),
+        };
     }
     let identifier = content.get(end + 1..).unwrap_or_default();
-    push(
-        output,
-        "ID3v2",
-        "UFID",
-        UFID_OWNER,
-        identifier,
-        String::from_utf8_lossy(identifier).into_owned(),
-        IdentifierKind::Recording,
-    );
+    match std::str::from_utf8(identifier) {
+        Ok(identifier) => {
+            push(
+                output,
+                "ID3v2",
+                "UFID",
+                UFID_OWNER,
+                identifier.as_bytes(),
+                identifier.to_string(),
+                IdentifierKind::Recording,
+            );
+            ImportReport {
+                complete: true,
+                diagnostics: Vec::new(),
+            }
+        }
+        Err(error) => {
+            push(
+                output,
+                "ID3v2",
+                "UFID",
+                UFID_OWNER,
+                identifier,
+                String::from_utf8_lossy(identifier).into_owned(),
+                IdentifierKind::Recording,
+            );
+            let message = format!("non-UTF-8 MusicBrainz UFID identifier: {error}");
+            if let Some(observation) = output.last_mut() {
+                observation.is_valid = false;
+                observation.validation_error = Some(message.clone());
+            }
+            ImportReport {
+                complete: false,
+                diagnostics: vec![message],
+            }
+        }
+    }
 }
 
-fn parse_text(id: &str, content: &[u8], output: &mut Vec<TagObservation>) -> Result<()> {
-    let Some((&encoding, payload)) = content.split_first() else {
-        push(
-            output,
-            "ID3v2",
-            id,
-            id,
-            &[],
-            String::new(),
-            IdentifierKind::Isrc,
-        );
-        return Ok(());
-    };
-    for raw in split_values(payload, encoding) {
-        push(
-            output,
-            "ID3v2",
-            id,
-            id,
-            raw,
-            decode_text(encoding, raw),
-            IdentifierKind::Isrc,
-        );
+fn parse_text(id: &str, content: &[u8], output: &mut Vec<TagObservation>) -> ImportReport {
+    let result = (|| {
+        let (&encoding, payload) = content
+            .split_first()
+            .ok_or_else(|| "empty text frame".to_string())?;
+        let values = split_values(payload, encoding);
+        let byte_order = consistent_byte_order(encoding, &[], &values)?;
+        let decoded = values
+            .iter()
+            .map(|raw| decode_text_strict(encoding, raw, byte_order))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok::<_, String>((values, decoded))
+    })();
+    match result {
+        Ok((values, decoded)) => {
+            for (raw, value) in values.into_iter().zip(decoded) {
+                push(output, "ID3v2", id, id, raw, value, IdentifierKind::Isrc);
+            }
+            ImportReport {
+                complete: true,
+                diagnostics: Vec::new(),
+            }
+        }
+        Err(error) => incomplete_frame(output, id, id, content, &error),
     }
-    Ok(())
 }
 
 fn split_terminator(payload: &[u8], encoding: u8) -> Result<(&[u8], &[u8])> {
@@ -817,32 +1162,71 @@ fn split_values(payload: &[u8], encoding: u8) -> Vec<&[u8]> {
     values
 }
 
-fn decode_text(encoding: u8, bytes: &[u8]) -> String {
-    match encoding {
-        0 => bytes.iter().map(|byte| char::from(*byte)).collect(),
-        1 => {
-            let (little, payload) = match bytes {
-                [0xff, 0xfe, rest @ ..] => (true, rest),
-                [0xfe, 0xff, rest @ ..] => (false, rest),
-                _ => (false, bytes),
-            };
-            decode_utf16(payload, little)
-        }
-        2 => decode_utf16(bytes, false),
-        _ => String::from_utf8_lossy(bytes).into_owned(),
+fn utf16_byte_order(encoding: u8, bytes: &[u8]) -> Option<bool> {
+    if encoding != 1 {
+        return None;
+    }
+    match bytes {
+        [0xff, 0xfe, ..] => Some(true),
+        [0xfe, 0xff, ..] => Some(false),
+        _ => None,
     }
 }
 
-fn decode_utf16(bytes: &[u8], little: bool) -> String {
-    let units = bytes.as_chunks::<2>().0.iter().map(|pair| {
+fn decode_text_strict(
+    encoding: u8,
+    bytes: &[u8],
+    inherited_little: Option<bool>,
+) -> std::result::Result<String, String> {
+    match encoding {
+        0 => Ok(bytes.iter().map(|byte| char::from(*byte)).collect()),
+        1 => {
+            let (little, payload) = match bytes {
+                [0xff, 0xfe, rest @ ..] => {
+                    if inherited_little.is_some_and(|inherited| !inherited) {
+                        return Err(
+                            "UTF-16 little-endian BOM conflicts with frame byte order".into()
+                        );
+                    }
+                    (true, rest)
+                }
+                [0xfe, 0xff, rest @ ..] => {
+                    if inherited_little.is_some_and(|inherited| inherited) {
+                        return Err("UTF-16 big-endian BOM conflicts with frame byte order".into());
+                    }
+                    (false, rest)
+                }
+                _ => (
+                    inherited_little.ok_or_else(|| {
+                        "UTF-16 value has no BOM or inherited frame byte order".to_string()
+                    })?,
+                    bytes,
+                ),
+            };
+            decode_utf16_strict(payload, little)
+        }
+        2 => decode_utf16_strict(bytes, false),
+        3 => std::str::from_utf8(bytes)
+            .map(str::to_string)
+            .map_err(|error| format!("invalid UTF-8 ID3 text: {error}")),
+        _ => Err(format!("unsupported ID3 text encoding {encoding}")),
+    }
+}
+
+fn decode_utf16_strict(bytes: &[u8], little: bool) -> std::result::Result<String, String> {
+    if !bytes.len().is_multiple_of(2) {
+        return Err("odd-length UTF-16 ID3 text".into());
+    }
+    let (chunks, _) = bytes.as_chunks::<2>();
+    let units = chunks.iter().map(|pair| {
         if little {
-            u16::from_le_bytes([pair[0], pair[1]])
+            u16::from_le_bytes(*pair)
         } else {
-            u16::from_be_bytes([pair[0], pair[1]])
+            u16::from_be_bytes(*pair)
         }
     });
     char::decode_utf16(units)
-        .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+        .map(|character| character.map_err(|_| "unpaired UTF-16 surrogate in ID3 text".to_string()))
         .collect()
 }
 
@@ -933,6 +1317,32 @@ mod tests {
         tag
     }
 
+    fn syncsafe_bytes(size: usize) -> [u8; 4] {
+        let size = size as u32;
+        [
+            ((size >> 21) & 0x7f) as u8,
+            ((size >> 14) & 0x7f) as u8,
+            ((size >> 7) & 0x7f) as u8,
+            (size & 0x7f) as u8,
+        ]
+    }
+
+    fn v3_frame(id: &str, content: &[u8]) -> Vec<u8> {
+        let mut frame = id.as_bytes().to_vec();
+        frame.extend_from_slice(&(content.len() as u32).to_be_bytes());
+        frame.extend_from_slice(&[0, 0]);
+        frame.extend_from_slice(content);
+        frame
+    }
+
+    fn v4_frame_with_flags(id: &str, flags: u8, encoded_content: &[u8]) -> Vec<u8> {
+        let mut frame = id.as_bytes().to_vec();
+        frame.extend_from_slice(&syncsafe_bytes(encoded_content.len()));
+        frame.extend_from_slice(&[0, flags]);
+        frame.extend_from_slice(encoded_content);
+        frame
+    }
+
     #[test]
     fn id3_preserves_duplicate_frames_and_null_separated_artist_order() {
         const A: &str = "44444444-4444-4444-8444-444444444444";
@@ -980,7 +1390,7 @@ mod tests {
         utf16.extend_from_slice(&[0, 0]);
         let values = split_values(&utf16, 1);
         assert_eq!(values.len(), 1);
-        assert_eq!(decode_text(1, values[0]), ID);
+        assert_eq!(decode_text_strict(1, values[0], None).unwrap(), ID);
     }
 
     #[test]
@@ -990,10 +1400,10 @@ mod tests {
             vec![0xff, 0, 0xff, 1]
         );
         let content = [9, 0, 0, 0, 100, 0xff, 0, 0];
-        let prepared = prepare_frame_content(4, 0x40 | 0x01 | 0x02, &content).unwrap();
+        let prepared = prepare_frame_content(4, 0x40 | 0x01 | 0x02, &content, false).unwrap();
         assert_eq!(&prepared[..], &[0xff, 0]);
-        assert!(prepare_frame_content(4, 0x08, &content).is_err());
-        let grouped = prepare_frame_content(3, 0x20, &[7, 1, 2]).unwrap();
+        assert!(prepare_frame_content(4, 0x08, &content, false).is_err());
+        let grouped = prepare_frame_content(3, 0x20, &[7, 1, 2], false).unwrap();
         assert_eq!(&grouped[..], &[1, 2]);
     }
 
@@ -1011,7 +1421,12 @@ mod tests {
             payload.extend_from_slice(&comment);
         }
         let mut observations = Vec::new();
-        parse_vorbis_payload(&payload, &mut observations).unwrap();
+        let report = parse_vorbis_payload(&payload, &mut observations).unwrap();
+        assert!(
+            !report.complete,
+            "malformed identifier values quarantine the import"
+        );
+        assert!(!report.diagnostics.is_empty());
         assert_eq!(observations.len(), 2);
         assert!(observations[0].is_valid);
         assert!(!observations[1].is_valid);
@@ -1022,6 +1437,38 @@ mod tests {
                 .as_deref()
                 .unwrap()
                 .contains("non-UTF-8")
+        );
+    }
+
+    #[test]
+    fn vorbis_non_utf8_keys_preserve_raw_fields_as_quarantined_diagnostics() {
+        let comment = b"MUSICBRAINZ_\xff=secret";
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&0u32.to_le_bytes());
+        payload.extend_from_slice(&1u32.to_le_bytes());
+        payload.extend_from_slice(&(comment.len() as u32).to_le_bytes());
+        payload.extend_from_slice(comment);
+        let mut observations = Vec::new();
+        let report = parse_vorbis_payload(&payload, &mut observations).unwrap();
+        assert!(!report.complete);
+        assert_eq!(observations.len(), 1, "raw malformed field was discarded");
+        let observation = &observations[0];
+        assert_eq!(observation.tag_format, "VorbisComments");
+        assert_eq!(observation.identifier_kind, IdentifierKind::Unparsed);
+        assert_eq!(observation.value_hex, hex(comment));
+        assert!(!observation.is_valid);
+        assert!(
+            observation
+                .validation_error
+                .as_deref()
+                .unwrap()
+                .contains("non-UTF-8")
+        );
+        assert!(
+            report
+                .diagnostics
+                .join("\n")
+                .contains("non-UTF-8 Vorbis key")
         );
     }
 
@@ -1054,5 +1501,305 @@ mod tests {
         );
         assert_eq!(observations[1].value, TRACK);
         assert!(observations[1].is_valid);
+    }
+
+    fn unsynchronised(bytes: &[u8]) -> Vec<u8> {
+        let mut output = Vec::new();
+        for byte in bytes {
+            output.push(*byte);
+            if *byte == 0xff {
+                output.push(0);
+            }
+        }
+        output
+    }
+
+    #[test]
+    fn tag_and_frame_unsynchronisation_is_applied_once_at_frame_layer() {
+        let mut content = UFID_OWNER.as_bytes().to_vec();
+        content.push(0);
+        content.extend_from_slice(&[0xff, 0, 0]);
+        let encoded = unsynchronised(&content);
+        let mut frame = test_frame("UFID", &encoded);
+        frame[9] |= 0x02;
+        let mut bytes = test_tag(vec![frame]);
+        bytes[5] = 0x80;
+        let mut observations = Vec::new();
+        parse_id3_tag(&bytes, 0, &mut observations).unwrap();
+        assert_eq!(observations.len(), 1);
+        assert_eq!(observations[0].value_hex, hex(&[0xff, 0, 0]));
+    }
+
+    fn utf16le(text: &str, bom: bool) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        if bom {
+            bytes.extend_from_slice(&[0xff, 0xfe]);
+        }
+        for unit in text.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        bytes
+    }
+
+    #[test]
+    fn complete_v23_tag_unsynchronisation_preserves_frame_size_walking() {
+        const ARTIST: &str = "44444444-4444-4444-8444-444444444444";
+        const TRACK: &str = "33333333-3333-4333-8333-333333333333";
+        let mut first = vec![1];
+        first.extend_from_slice(&utf16le("MusicBrainz Artist Id", true));
+        first.extend_from_slice(&[0, 0]);
+        first.extend_from_slice(&utf16le(ARTIST, true));
+        let mut second = vec![3];
+        second.extend_from_slice(b"MusicBrainz Release Track Id\0");
+        second.extend_from_slice(TRACK.as_bytes());
+        let decoded_body: Vec<u8> = vec![v3_frame("TXXX", &first), v3_frame("TXXX", &second)]
+            .into_iter()
+            .flatten()
+            .collect();
+        let encoded_body = unsynchronised(&decoded_body);
+        assert!(encoded_body.len() > decoded_body.len());
+        let mut bytes = vec![b'I', b'D', b'3', 3, 0, 0x80];
+        bytes.extend_from_slice(&syncsafe_bytes(encoded_body.len()));
+        bytes.extend_from_slice(&encoded_body);
+
+        let mut observations = Vec::new();
+        let report = parse_id3_tag(&bytes, 0, &mut observations).unwrap();
+        assert!(report.complete, "{:?}", report.diagnostics);
+        let values: Vec<&str> = observations
+            .iter()
+            .map(|observation| observation.value.as_str())
+            .collect();
+        assert_eq!(values, vec![ARTIST, TRACK]);
+    }
+
+    #[test]
+    fn complete_v24_encoded_offsets_and_combined_frame_fields_reach_later_frames() {
+        const ARTIST: &str = "44444444-4444-4444-8444-444444444444";
+        const TRACK: &str = "33333333-3333-4333-8333-333333333333";
+        let mut first_content = vec![1];
+        first_content.extend_from_slice(&utf16le("MusicBrainz Artist Id", true));
+        first_content.extend_from_slice(&[0, 0]);
+        first_content.extend_from_slice(&utf16le(ARTIST, true));
+        let mut first_payload = vec![7]; // Group identifier.
+        first_payload.extend_from_slice(&syncsafe_bytes(first_content.len()));
+        first_payload.extend_from_slice(&first_content);
+        let first_encoded = unsynchronised(&first_payload);
+        let first = v4_frame_with_flags("TXXX", 0x40 | 0x01 | 0x02, &first_encoded);
+
+        let mut second_content = vec![3];
+        second_content.extend_from_slice(b"MusicBrainz Release Track Id\0");
+        second_content.extend_from_slice(TRACK.as_bytes());
+        let second_encoded = unsynchronised(&second_content);
+        let second = v4_frame_with_flags("TXXX", 0x02, &second_encoded);
+        let encoded_body: Vec<u8> = vec![first, second].into_iter().flatten().collect();
+        let mut bytes = vec![b'I', b'D', b'3', 4, 0, 0x80];
+        bytes.extend_from_slice(&syncsafe_bytes(encoded_body.len()));
+        bytes.extend_from_slice(&encoded_body);
+
+        let mut observations = Vec::new();
+        let report = parse_id3_tag(&bytes, 0, &mut observations).unwrap();
+        assert!(report.complete, "{:?}", report.diagnostics);
+        let values: Vec<&str> = observations
+            .iter()
+            .map(|observation| observation.value.as_str())
+            .collect();
+        assert_eq!(values, vec![ARTIST, TRACK]);
+    }
+
+    #[test]
+    fn utf16_values_inherit_description_byte_order() {
+        const A: &str = "44444444-4444-4444-8444-444444444444";
+        const B: &str = "55555555-5555-4555-8555-555555555555";
+        let mut content = vec![1];
+        content.extend_from_slice(&utf16le("MusicBrainz Artist Id", true));
+        content.extend_from_slice(&[0, 0]);
+        content.extend_from_slice(&utf16le(A, false));
+        content.extend_from_slice(&[0, 0]);
+        content.extend_from_slice(&utf16le(B, false));
+        content.extend_from_slice(&[0, 0]);
+        let bytes = test_tag(vec![test_frame("TXXX", &content)]);
+        let mut observations = Vec::new();
+        parse_id3_tag(&bytes, 0, &mut observations).unwrap();
+        let values: Vec<&str> = observations
+            .iter()
+            .map(|observation| observation.value.as_str())
+            .collect();
+        assert_eq!(values, vec![A, B]);
+    }
+
+    #[test]
+    fn mixed_utf16_byte_orders_are_quarantined() {
+        const ID: &str = "44444444-4444-4444-8444-444444444444";
+        let mut content = vec![1];
+        content.extend_from_slice(&utf16le("MusicBrainz Artist Id", true));
+        content.extend_from_slice(&[0, 0]);
+        content.extend_from_slice(&[0xfe, 0xff]);
+        for unit in ID.encode_utf16() {
+            content.extend_from_slice(&unit.to_be_bytes());
+        }
+        let bytes = test_tag(vec![test_frame("TXXX", &content)]);
+        let mut observations = Vec::new();
+        let report = parse_id3_tag(&bytes, 0, &mut observations).unwrap();
+        assert!(!report.complete);
+        assert!(
+            report
+                .diagnostics
+                .join("\n")
+                .contains("mixed UTF-16 byte orders"),
+            "{:?}",
+            report.diagnostics
+        );
+        assert_eq!(observations.len(), 1);
+        assert_eq!(observations[0].identifier_kind, IdentifierKind::Unparsed);
+        assert!(!observations[0].is_valid);
+    }
+
+    #[test]
+    fn odd_utf16_and_unterminated_ufid_are_diagnostics() {
+        const ID: &str = "44444444-4444-4444-8444-444444444444";
+        for (description, value) in [("MusicBrainz Artist Id", ID), ("CATALOGNUMBER", "CAT-123")] {
+            let mut content = vec![1];
+            content.extend_from_slice(&utf16le(description, true));
+            content.extend_from_slice(&[0, 0]);
+            content.extend_from_slice(&utf16le(value, false));
+            content.push(0x41);
+            let bytes = test_tag(vec![test_frame("TXXX", &content)]);
+            let mut observations = Vec::new();
+            let report = parse_id3_tag(&bytes, 0, &mut observations).unwrap();
+            assert!(
+                !report.complete,
+                "odd UTF-16 import completed for {description}"
+            );
+            assert!(
+                report.diagnostics.join("\n").contains("odd-length UTF-16"),
+                "{description}: {:?}",
+                report.diagnostics
+            );
+            assert_eq!(observations.len(), 1);
+            assert_eq!(observations[0].identifier_kind, IdentifierKind::Unparsed);
+            assert!(!observations[0].is_valid);
+            assert!(
+                observations[0]
+                    .validation_error
+                    .as_deref()
+                    .unwrap()
+                    .contains("odd-length UTF-16")
+            );
+        }
+
+        let mut observations = Vec::new();
+        parse_ufid(format!("{UFID_OWNER}{ID}").as_bytes(), &mut observations);
+        assert_eq!(observations.len(), 1);
+        assert!(!observations[0].is_valid);
+        assert!(
+            observations[0]
+                .validation_error
+                .as_deref()
+                .unwrap()
+                .contains("terminator")
+        );
+    }
+
+    #[test]
+    fn malformed_musicbrainz_ufid_owner_is_quarantined() {
+        const ID: &str = "22222222-2222-4222-8222-222222222222";
+        let mut content = UFID_OWNER.as_bytes().to_vec();
+        content.push(0xff);
+        content.push(0);
+        content.extend_from_slice(ID.as_bytes());
+        let bytes = test_tag(vec![test_frame("UFID", &content)]);
+        let mut observations = Vec::new();
+        let report = parse_id3_tag(&bytes, 0, &mut observations).unwrap();
+        assert!(!report.complete, "malformed owner was treated as unrelated");
+        assert!(
+            report.diagnostics.join("\n").contains("UFID owner"),
+            "{:?}",
+            report.diagnostics
+        );
+        assert_eq!(observations.len(), 1);
+        assert_eq!(observations[0].identifier_kind, IdentifierKind::Unparsed);
+        assert_eq!(observations[0].namespace, "UFID");
+        assert_eq!(observations[0].value_hex, hex(&content));
+        assert!(!observations[0].is_valid);
+    }
+
+    #[test]
+    fn encoded_supported_and_unclassifiable_frames_are_visible_without_unknown_raw_caching() {
+        const TRACK: &str = "33333333-3333-4333-8333-333333333333";
+        const RECORDING: &str = "22222222-2222-4222-8222-222222222222";
+        let mut supported_content = UFID_OWNER.as_bytes().to_vec();
+        supported_content.push(0);
+        supported_content.extend_from_slice(RECORDING.as_bytes());
+        let mut supported = test_frame("UFID", &supported_content);
+        supported[9] = 0x08;
+        let unknown_content = [3, 0xff, 0xfe, 0x00];
+        let mut unknown = test_frame("TXXX", &unknown_content);
+        unknown[9] = 0x08;
+        let bytes = test_tag(vec![
+            supported,
+            unknown,
+            test_txxx("MusicBrainz Release Track Id", TRACK),
+        ]);
+
+        let mut observations = Vec::new();
+        let report = parse_id3_tag(&bytes, 0, &mut observations).unwrap();
+        assert!(!report.complete);
+        let diagnostics = report.diagnostics.join("\n");
+        assert!(
+            diagnostics.contains("compressed or encrypted"),
+            "{diagnostics}"
+        );
+        assert!(
+            diagnostics.contains("could not be classified"),
+            "{diagnostics}"
+        );
+        assert_eq!(observations.len(), 2);
+        assert_eq!(observations[0].identifier_kind, IdentifierKind::Unparsed);
+        assert_eq!(observations[0].namespace, "UFID");
+        assert_eq!(observations[0].key, UFID_OWNER);
+        assert_eq!(observations[0].value_hex, hex(&supported_content));
+        assert!(
+            observations
+                .iter()
+                .all(|observation| observation.value_hex != hex(&unknown_content)),
+            "unclassifiable raw bytes must be withheld"
+        );
+        assert_eq!(observations[1].value, TRACK);
+        assert!(observations[1].is_valid);
+    }
+
+    #[test]
+    fn apic_and_unrelated_frames_are_not_cached_as_identity_evidence() {
+        const TRACK: &str = "33333333-3333-4333-8333-333333333333";
+        let mut apic = test_frame("APIC", b"SECRET-IMAGE-BYTES");
+        apic[9] = 0x08;
+        let mut unrelated = test_txxx("Unrelated", "encoded");
+        unrelated[9] = 0x08;
+        let mut unrelated_ufid = test_frame("UFID", b"https://example.com\0SECRET-UFID");
+        unrelated_ufid[9] = 0x08;
+        let bytes = test_tag(vec![
+            apic,
+            unrelated,
+            unrelated_ufid,
+            test_txxx("MusicBrainz Release Track Id", TRACK),
+        ]);
+        let mut observations = Vec::new();
+        let report = parse_id3_tag(&bytes, 0, &mut observations).unwrap();
+        assert!(report.complete, "{:?}", report.diagnostics);
+        assert_eq!(observations.len(), 1);
+        assert!(
+            observations
+                .iter()
+                .all(|observation| observation.identifier_kind != IdentifierKind::Unparsed)
+        );
+        assert!(!observations.iter().any(|observation| {
+            observation.value.contains("SECRET-IMAGE-BYTES")
+                || observation.value_hex.contains(&hex(b"SECRET-IMAGE-BYTES"))
+                || observation.value.contains("SECRET-UFID")
+                || observation.value_hex.contains(&hex(b"SECRET-UFID"))
+                || observation.value == "encoded"
+        }));
+        assert_eq!(observations[0].value, TRACK);
+        assert!(observations[0].is_valid);
     }
 }
