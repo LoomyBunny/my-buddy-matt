@@ -460,6 +460,15 @@ def exercise_volume_browser(browser, base_url, counter):
         " && document.getElementById('sidebar').hasAttribute('inert');"
     )
     browser.set_window_size(1280)
+    wait_until(
+        lambda: browser.execute(
+            "const sidebar = document.getElementById('sidebar');"
+            "return !sidebar.hasAttribute('inert')"
+            " && !sidebar.hasAttribute('aria-hidden')"
+            " && sidebar.getBoundingClientRect().width > 0;"
+        ),
+        "desktop sidebar becoming interactable",
+    )
 
     browser.click(".sidebar-nav a[href='/library']")
     wait_until(
