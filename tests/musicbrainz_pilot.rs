@@ -2950,3 +2950,38 @@ fn fixture_path(name: &str) -> std::path::PathBuf {
         .join("tests/fixtures")
         .join(name)
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unrelated_diagnostics_do_not_block_verification() {
+    let fixture = PilotFixture::new(true).await;
+    fixture
+        .add_observation(
+            fixture.media_file_id,
+            20,
+            "unparsed",
+            "unrelated diagnostic",
+            false,
+        )
+        .await;
+    let service = fixture.service(core_mock(), Arc::new(FakeClock::new()), Duration::ZERO);
+    let baseline = service
+        .baseline(fixture.album_id, fixture.host_id)
+        .await
+        .unwrap();
+    assert!(
+        !baseline
+            .conflicts
+            .join("\n")
+            .contains("unrelated diagnostic")
+    );
+    let verified = service
+        .verify(fixture.album_id, fixture.host_id, None, false)
+        .await
+        .unwrap();
+    assert_eq!(verified.state, "confirmed");
+    let app = start_app(&fixture, service).await;
+    let page = get(&app, &format!("/albums/{}/musicbrainz", fixture.album_id));
+    assert_eq!(page.status, 200);
+    assert!(page.body.contains("diagnostic"));
+    assert!(page.body.contains("data-state=\"confirmed\""));
+}

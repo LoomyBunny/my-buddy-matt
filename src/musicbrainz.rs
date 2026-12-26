@@ -1301,7 +1301,11 @@ impl ObservationRow {
             value: self.value.clone(),
             value_hex: self.value_hex.clone(),
             identifier_kind: self.identifier_kind.clone(),
-            state: "declared",
+            state: if self.kind() == Some(IdentifierKind::Unparsed) {
+                "diagnostic"
+            } else {
+                "declared"
+            },
             is_valid: self.is_valid,
             validation_error: self.validation_error.clone(),
             file_size: self.file_size,
@@ -1838,11 +1842,9 @@ fn ordered_sequences(observations: &[ObservationRow], kind: IdentifierKind) -> V
 
 fn track_declaration_conflicts(track: &LocalTrack) -> Vec<String> {
     let mut conflicts = Vec::new();
-    for observation in track
-        .observations
-        .iter()
-        .filter(|observation| !observation.is_valid)
-    {
+    for observation in track.observations.iter().filter(|observation| {
+        !observation.is_valid && observation.kind() != Some(IdentifierKind::Unparsed)
+    }) {
         conflicts.push(format!(
             "Media File {} has malformed {} value {:?}: {}",
             observation.media_file_id,

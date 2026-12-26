@@ -513,6 +513,10 @@ fn valid_id3_header(bytes: &[u8], offset: usize) -> bool {
     offset + 10 + syncsafe(&header[6..10]) as usize <= bytes.len()
 }
 
+fn supported_identifier_frame(id: &str) -> bool {
+    matches!(id, "TXXX" | "TXX" | "UFID" | "UFI" | "TSRC" | "TSC")
+}
+
 fn parse_id3_tag(bytes: &[u8], offset: usize, output: &mut Vec<TagObservation>) -> Result<bool> {
     let mut complete = true;
     let header = bytes
@@ -533,7 +537,9 @@ fn parse_id3_tag(bytes: &[u8], offset: usize, output: &mut Vec<TagObservation>) 
     let raw = &bytes[offset + 10..end];
     let unsynchronized;
     let mut data = raw;
-    if flags & 0x80 != 0 {
+    if major != 4 && flags & 0x80 != 0 {
+        // ID3v2.3 applies unsynchronisation at tag level. ID3v2.4 sizes are
+        // read first and each frame is reversed exactly once below.
         unsynchronized = deunsynchronize(raw);
         data = &unsynchronized;
     }
@@ -573,13 +579,24 @@ fn parse_id3_tag(bytes: &[u8], offset: usize, output: &mut Vec<TagObservation>) 
         if frame_end > data.len() {
             bail!("ID3 frame {id} extends beyond tag data")
         }
+        if !supported_identifier_frame(id) {
+            // APIC and unrelated frames are never cached or rendered, including
+            // when compressed or encrypted. Only their encoded size is skipped.
+            cursor = frame_end;
+            continue;
+        }
         let content = &data[start..frame_end];
         let format_flags = if major == 2 {
             0
         } else {
             frame_header[header_len - 1]
         };
-        let content = match prepare_frame_content(major, format_flags, content) {
+        let content = match prepare_frame_content(
+            major,
+            format_flags,
+            content,
+            major == 4 && flags & 0x80 != 0,
+        ) {
             Ok(content) => content,
             Err(error) => {
                 complete = false;
@@ -608,7 +625,20 @@ fn parse_id3_tag(bytes: &[u8], offset: usize, output: &mut Vec<TagObservation>) 
     Ok(complete)
 }
 
-fn prepare_frame_content(major: u8, format_flags: u8, content: &[u8]) -> Result<Cow<'_, [u8]>> {
+fn prepare_frame_content(
+    major: u8,
+    format_flags: u8,
+    content: &[u8],
+    tag_unsynchronised: bool,
+) -> Result<Cow<'_, [u8]>> {
+    // ID3v2.4 reverses unsynchronisation once for the complete frame payload,
+    // then interprets group/data-length fields. Encoded frame sizes were already
+    // consumed by the caller, so subsequent frame offsets remain correct.
+    let content = if major == 4 && (tag_unsynchronised || format_flags & 0x02 != 0) {
+        Cow::Owned(deunsynchronize(content))
+    } else {
+        Cow::Borrowed(content)
+    };
     let mut offset = 0;
     if major == 4 {
         if format_flags & 0x40 != 0 {
@@ -631,11 +661,9 @@ fn prepare_frame_content(major: u8, format_flags: u8, content: &[u8]) -> Result<
     if offset > content.len() {
         bail!("truncated ID3 frame-format fields")
     }
-    let content = &content[offset..];
-    if major == 4 && format_flags & 0x02 != 0 {
-        Ok(Cow::Owned(deunsynchronize(content)))
-    } else {
-        Ok(Cow::Borrowed(content))
+    match content {
+        Cow::Owned(bytes) => Ok(Cow::Owned(bytes[offset..].to_vec())),
+        Cow::Borrowed(bytes) => Ok(Cow::Borrowed(&bytes[offset..])),
     }
 }
 
@@ -687,18 +715,24 @@ fn parse_txxx(content: &[u8], output: &mut Vec<TagObservation>) -> Result<()> {
             return Ok(());
         }
     };
-    let description = decode_text(encoding, description);
+    let values = split_values(values, encoding);
+    let byte_order = utf16_byte_order(encoding, description).or_else(|| {
+        values
+            .first()
+            .and_then(|value| utf16_byte_order(encoding, value))
+    });
+    let description = decode_text_with_order(encoding, description, byte_order);
     let Some(kind) = id3_kind(&description) else {
         return Ok(());
     };
-    for raw in split_values(values, encoding) {
+    for raw in values {
         push(
             output,
             "ID3v2",
             "TXXX",
             &description,
             raw,
-            decode_text(encoding, raw),
+            decode_text_with_order(encoding, raw, byte_order),
             kind,
         );
     }
@@ -747,10 +781,24 @@ fn id3_kind(description: &str) -> Option<IdentifierKind> {
 }
 
 fn parse_ufid(content: &[u8], output: &mut Vec<TagObservation>) {
-    let end = content
-        .iter()
-        .position(|byte| *byte == 0)
-        .unwrap_or(content.len());
+    let terminator = content.iter().position(|byte| *byte == 0);
+    let end = terminator.unwrap_or(content.len());
+    if terminator.is_none() && content.starts_with(UFID_OWNER.as_bytes()) {
+        push(
+            output,
+            "ID3v2",
+            "UFID",
+            UFID_OWNER,
+            content,
+            String::from_utf8_lossy(content).into_owned(),
+            IdentifierKind::Recording,
+        );
+        if let Some(observation) = output.last_mut() {
+            observation.is_valid = false;
+            observation.validation_error = Some("missing UFID owner terminator".into());
+        }
+        return;
+    }
     if String::from_utf8_lossy(&content[..end]) != UFID_OWNER {
         return;
     }
@@ -779,14 +827,18 @@ fn parse_text(id: &str, content: &[u8], output: &mut Vec<TagObservation>) -> Res
         );
         return Ok(());
     };
-    for raw in split_values(payload, encoding) {
+    let values = split_values(payload, encoding);
+    let byte_order = values
+        .first()
+        .and_then(|value| utf16_byte_order(encoding, value));
+    for raw in values {
         push(
             output,
             "ID3v2",
             id,
             id,
             raw,
-            decode_text(encoding, raw),
+            decode_text_with_order(encoding, raw, byte_order),
             IdentifierKind::Isrc,
         );
     }
@@ -839,13 +891,28 @@ fn split_values(payload: &[u8], encoding: u8) -> Vec<&[u8]> {
 }
 
 fn decode_text(encoding: u8, bytes: &[u8]) -> String {
+    decode_text_with_order(encoding, bytes, None)
+}
+
+fn utf16_byte_order(encoding: u8, bytes: &[u8]) -> Option<bool> {
+    if encoding != 1 {
+        return None;
+    }
+    match bytes {
+        [0xff, 0xfe, ..] => Some(true),
+        [0xfe, 0xff, ..] => Some(false),
+        _ => None,
+    }
+}
+
+fn decode_text_with_order(encoding: u8, bytes: &[u8], little: Option<bool>) -> String {
     match encoding {
         0 => bytes.iter().map(|byte| char::from(*byte)).collect(),
         1 => {
             let (little, payload) = match bytes {
                 [0xff, 0xfe, rest @ ..] => (true, rest),
                 [0xfe, 0xff, rest @ ..] => (false, rest),
-                _ => (false, bytes),
+                _ => (little.unwrap_or(false), bytes),
             };
             decode_utf16(payload, little)
         }
@@ -855,16 +922,23 @@ fn decode_text(encoding: u8, bytes: &[u8]) -> String {
 }
 
 fn decode_utf16(bytes: &[u8], little: bool) -> String {
-    let units = bytes.as_chunks::<2>().0.iter().map(|pair| {
+    let (chunks, remainder) = bytes.as_chunks::<2>();
+    let units = chunks.iter().map(|pair| {
         if little {
             u16::from_le_bytes([pair[0], pair[1]])
         } else {
             u16::from_be_bytes([pair[0], pair[1]])
         }
     });
-    char::decode_utf16(units)
+    let mut decoded: String = char::decode_utf16(units)
         .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
-        .collect()
+        .collect();
+    if !remainder.is_empty() {
+        // Never silently discard an unmatched byte and accidentally validate a
+        // well-formed identifier. The raw slice remains available in value_hex.
+        decoded.push(char::REPLACEMENT_CHARACTER);
+    }
+    decoded
 }
 
 fn deunsynchronize(bytes: &[u8]) -> Vec<u8> {
@@ -1011,10 +1085,10 @@ mod tests {
             vec![0xff, 0, 0xff, 1]
         );
         let content = [9, 0, 0, 0, 100, 0xff, 0, 0];
-        let prepared = prepare_frame_content(4, 0x40 | 0x01 | 0x02, &content).unwrap();
+        let prepared = prepare_frame_content(4, 0x40 | 0x01 | 0x02, &content, false).unwrap();
         assert_eq!(&prepared[..], &[0xff, 0]);
-        assert!(prepare_frame_content(4, 0x08, &content).is_err());
-        let grouped = prepare_frame_content(3, 0x20, &[7, 1, 2]).unwrap();
+        assert!(prepare_frame_content(4, 0x08, &content, false).is_err());
+        let grouped = prepare_frame_content(3, 0x20, &[7, 1, 2], false).unwrap();
         assert_eq!(&grouped[..], &[1, 2]);
     }
 
@@ -1073,6 +1147,119 @@ mod tests {
             observations[1].identifier_kind,
             IdentifierKind::ReleaseTrack
         );
+        assert_eq!(observations[1].value, TRACK);
+        assert!(observations[1].is_valid);
+    }
+
+    fn unsynchronised(bytes: &[u8]) -> Vec<u8> {
+        let mut output = Vec::new();
+        for byte in bytes {
+            output.push(*byte);
+            if *byte == 0xff {
+                output.push(0);
+            }
+        }
+        output
+    }
+
+    #[test]
+    fn tag_and_frame_unsynchronisation_is_applied_once_at_frame_layer() {
+        let mut content = UFID_OWNER.as_bytes().to_vec();
+        content.push(0);
+        content.extend_from_slice(&[0xff, 0, 0]);
+        let encoded = unsynchronised(&content);
+        let mut frame = test_frame("UFID", &encoded);
+        frame[9] |= 0x02;
+        let mut bytes = test_tag(vec![frame]);
+        bytes[5] = 0x80;
+        let mut observations = Vec::new();
+        parse_id3_tag(&bytes, 0, &mut observations).unwrap();
+        assert_eq!(observations.len(), 1);
+        assert_eq!(observations[0].value_hex, hex(&[0xff, 0, 0]));
+    }
+
+    fn utf16le(text: &str, bom: bool) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        if bom {
+            bytes.extend_from_slice(&[0xff, 0xfe]);
+        }
+        for unit in text.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        bytes
+    }
+
+    #[test]
+    fn utf16_values_inherit_description_byte_order() {
+        const A: &str = "44444444-4444-4444-8444-444444444444";
+        const B: &str = "55555555-5555-4555-8555-555555555555";
+        let mut content = vec![1];
+        content.extend_from_slice(&utf16le("MusicBrainz Artist Id", true));
+        content.extend_from_slice(&[0, 0]);
+        content.extend_from_slice(&utf16le(A, false));
+        content.extend_from_slice(&[0, 0]);
+        content.extend_from_slice(&utf16le(B, false));
+        content.extend_from_slice(&[0, 0]);
+        let bytes = test_tag(vec![test_frame("TXXX", &content)]);
+        let mut observations = Vec::new();
+        parse_id3_tag(&bytes, 0, &mut observations).unwrap();
+        let values: Vec<&str> = observations
+            .iter()
+            .map(|observation| observation.value.as_str())
+            .collect();
+        assert_eq!(values, vec![A, B]);
+    }
+
+    #[test]
+    fn odd_utf16_and_unterminated_ufid_are_diagnostics() {
+        const ID: &str = "44444444-4444-4444-8444-444444444444";
+        let mut content = vec![1];
+        content.extend_from_slice(&utf16le("MusicBrainz Artist Id", true));
+        content.extend_from_slice(&[0, 0]);
+        content.extend_from_slice(&utf16le(ID, false));
+        content.push(0x41);
+        let bytes = test_tag(vec![test_frame("TXXX", &content)]);
+        let mut observations = Vec::new();
+        parse_id3_tag(&bytes, 0, &mut observations).unwrap();
+        assert!(!observations[0].is_valid);
+        assert!(observations[0].value.contains(char::REPLACEMENT_CHARACTER));
+
+        let mut observations = Vec::new();
+        parse_ufid(format!("{UFID_OWNER}{ID}").as_bytes(), &mut observations);
+        assert_eq!(observations.len(), 1);
+        assert!(!observations[0].is_valid);
+        assert!(
+            observations[0]
+                .validation_error
+                .as_deref()
+                .unwrap()
+                .contains("terminator")
+        );
+    }
+
+    #[test]
+    fn apic_and_unrelated_frames_are_not_cached_as_identity_evidence() {
+        const TRACK: &str = "33333333-3333-4333-8333-333333333333";
+        let mut apic = test_frame("APIC", b"SECRET-IMAGE-BYTES");
+        apic[9] = 0x08;
+        let mut unrelated = test_txxx("Unrelated", "encoded");
+        unrelated[9] = 0x08;
+        let bytes = test_tag(vec![
+            apic,
+            unrelated,
+            test_txxx("MusicBrainz Release Track Id", TRACK),
+        ]);
+        let mut observations = Vec::new();
+        parse_id3_tag(&bytes, 0, &mut observations).unwrap();
+        assert_eq!(observations.len(), 2);
+        assert!(observations.iter().all(|observation| {
+            observation.identifier_kind != IdentifierKind::Unparsed
+                || observation.namespace == "TXXX"
+        }));
+        assert!(!observations.iter().any(|observation| {
+            observation.value.contains("SECRET-IMAGE-BYTES")
+                || observation.value_hex.contains(&hex(b"SECRET-IMAGE-BYTES"))
+        }));
         assert_eq!(observations[1].value, TRACK);
         assert!(observations[1].is_valid);
     }
