@@ -130,6 +130,13 @@ async function element(selector) {
 }
 
 async function click(selector) {
+  await execute(`
+    const target = document.querySelector(${JSON.stringify(selector)});
+    if (target && !target.closest("#player")) {
+      target.scrollIntoView({ block: "center", behavior: "instant" });
+    }
+    return true;
+  `);
   const id = await element(selector);
   await driver("POST", `/session/${sessionId}/element/${id}/click`, {});
 }
