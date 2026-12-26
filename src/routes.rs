@@ -8,7 +8,7 @@ use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{Html, IntoResponse, Redirect, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -21,6 +21,7 @@ use crate::enrichment;
 use crate::library::{ScanCoordinator, ScanOptions};
 use crate::mixes::{self, MixCache, MixKind, MixWeights};
 use crate::placeholder::Placeholder;
+use crate::playback::{self, FullListenRequest};
 
 const HTMX_JS: &[u8] = include_bytes!("../static/htmx.min.js");
 const APP_JS: &[u8] = include_bytes!("../static/app.js");
@@ -74,7 +75,26 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/tracks/:id", get(track_page))
         .route("/tracks/:id/audio", get(track_audio))
         .route("/api/status", get(status))
-        .route("/api/play-events", get(play_events).post(record_play_event))
+        .route("/api/playback-sessions", get(list_playback_sessions))
+        .route(
+            "/api/playback-sessions/:session_id",
+            get(get_playback_session),
+        )
+        .route(
+            "/api/playback-sessions/:session_id/track-playbacks/:track_playback_id/full-listen",
+            put(record_full_listen),
+        )
+        .route("/api/full-listens", get(list_full_listens))
+        .route("/api/mix-candidates/save", post(save_mix_candidate))
+        .route(
+            "/api/tracks/:id/listening-stats",
+            get(track_listening_stats),
+        )
+        .route(
+            "/api/albums/:id/listening-stats",
+            get(album_listening_stats),
+        )
+        .route("/api/mixes/:id/play-stats", get(mix_play_stats))
         .route("/api/enrichment/import", post(import_enrichment))
         .route("/mixes", get(mixes_page))
         .route("/mixes/refresh", post(refresh_mixes))
@@ -1041,228 +1061,147 @@ fn not_found() -> Response {
     (StatusCode::NOT_FOUND, "not found").into_response()
 }
 
-#[derive(Deserialize)]
-struct PlayEventRequest {
-    track_id: i64,
-    event_type: String,
-    position_ms: i64,
-    duration_ms: i64,
-    mix_generation_key: Option<String>,
-    mix_id: Option<i64>,
+#[derive(Debug, Deserialize)]
+struct RecentQuery {
+    limit: Option<i64>,
 }
 
-#[derive(sqlx::FromRow)]
-struct PlayEventTrackIdentity {
-    id: i64,
-    title: String,
-    path: String,
-    duration_ms: i64,
-}
-
-#[derive(sqlx::FromRow)]
-struct PlayEventRow {
-    id: i64,
-    user_id: i64,
-    track_id: Option<i64>,
-    legacy_track_id: Option<i64>,
-    track_title: String,
-    track_path: String,
-    event_type: String,
-    recorded_at: String,
-    position_ms: i64,
-    duration_ms: i64,
-    full_listen: i64,
-    mix_id: Option<i64>,
-    display_name: String,
-    role: String,
-}
-
-#[derive(Serialize)]
-struct PlayEventUserSummary {
-    id: i64,
-    display_name: String,
-    role: String,
-}
-
-#[derive(Serialize)]
-struct PlayEventTrackSummary {
-    id: Option<i64>,
-    title: String,
-    path: String,
-}
-
-#[derive(Serialize)]
-struct PlayEventResponse {
-    id: i64,
-    event_type: String,
-    user_id: i64,
-    track_id: Option<i64>,
-    legacy_track_id: Option<i64>,
-    user: PlayEventUserSummary,
-    track: PlayEventTrackSummary,
-    timestamp: String,
-    position_ms: i64,
-    duration_ms: i64,
-    full_listen: bool,
-    mix_id: Option<i64>,
-}
-
-impl From<PlayEventRow> for PlayEventResponse {
-    fn from(row: PlayEventRow) -> Self {
-        Self {
-            id: row.id,
-            event_type: row.event_type,
-            user_id: row.user_id,
-            track_id: row.track_id,
-            legacy_track_id: row.legacy_track_id,
-            user: PlayEventUserSummary {
-                id: row.user_id,
-                display_name: row.display_name,
-                role: row.role,
-            },
-            track: PlayEventTrackSummary {
-                id: row.track_id,
-                title: row.track_title,
-                path: row.track_path,
-            },
-            timestamp: row.recorded_at,
-            position_ms: row.position_ms,
-            duration_ms: row.duration_ms,
-            full_listen: row.full_listen == 1,
-            mix_id: row.mix_id,
-        }
+impl RecentQuery {
+    fn limit(&self) -> i64 {
+        self.limit.unwrap_or(100)
     }
 }
 
-async fn play_events(
+async fn list_playback_sessions(
     State(state): State<Arc<AppState>>,
-) -> Result<Json<Vec<PlayEventResponse>>, Response> {
-    let rows = sqlx::query_as::<_, PlayEventRow>(
-        "SELECT pe.id, pe.user_id, \
-       CASE WHEN pe.is_legacy = 1 THEN NULL ELSE pe.track_id END AS track_id, \
-       pe.legacy_track_id, pe.track_title, pe.track_path, \
-                pe.event_type, pe.recorded_at, pe.position_ms, pe.duration_ms, \
-                pe.full_listen, pe.mix_id, u.display_name, u.role \
-         FROM play_events pe JOIN users u ON u.id = pe.user_id \
-         ORDER BY pe.id",
-    )
-    .fetch_all(&state.pool)
-    .await
-    .map_err(|error| internal_error(error, "failed to list Play Events"))?;
-
-    Ok(Json(rows.into_iter().map(Into::into).collect()))
-}
-
-async fn record_play_event(
-    State(state): State<Arc<AppState>>,
-    Json(request): Json<PlayEventRequest>,
-) -> Result<(StatusCode, Json<PlayEventResponse>), Response> {
-    if request.position_ms < 0 || request.duration_ms < 0 {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "position_ms and duration_ms must be non-negative",
-        )
-            .into_response());
-    }
-    if !matches!(
-        request.event_type.as_str(),
-        "started" | "progress" | "completed" | "skipped"
-    ) {
-        return Err((StatusCode::BAD_REQUEST, "invalid Play Event type").into_response());
-    }
-
+    Query(query): Query<RecentQuery>,
+) -> Result<Json<Vec<playback::PlaybackSessionResponse>>, Response> {
     let host = load_host(&state.pool).await?;
-    let track = sqlx::query_as::<_, PlayEventTrackIdentity>(
-        "SELECT t.id, t.title, mf.path, t.duration_ms \
-         FROM tracks t \
-         JOIN media_files mf ON mf.id = t.preferred_media_file_id AND mf.track_id = t.id \
-         WHERE t.id = ?",
-    )
-    .bind(request.track_id)
-    .fetch_optional(&state.pool)
-    .await
-    .map_err(|error| internal_error(error, "failed to load Track for Play Event"))?
-    .ok_or_else(not_found)?;
-    let duration_ms = if track.duration_ms > 0 {
-        track.duration_ms
-    } else {
-        request.duration_ms
-    };
-    let reaches_full_listen =
-        duration_ms > 0 && request.position_ms.saturating_mul(2) >= duration_ms;
-
-    let mut tx = state
-        .pool
-        .begin()
+    let sessions = playback::recent_sessions(&state.pool, host.id, query.limit())
         .await
-        .map_err(|error| internal_error(error, "failed to start Play Event transaction"))?;
-    let mix_id = mixes::resolve_mix_for_event(
-        &state.mix_cache,
-        &mut tx,
+        .map_err(playback::error_response)?;
+    Ok(Json(sessions))
+}
+
+async fn get_playback_session(
+    State(state): State<Arc<AppState>>,
+    Path(session_id): Path<String>,
+) -> Result<Json<playback::PlaybackSessionResponse>, Response> {
+    let host = load_host(&state.pool).await?;
+    let session = playback::recent_session(&state.pool, host.id, &session_id)
+        .await
+        .map_err(playback::error_response)?;
+    Ok(Json(session))
+}
+
+async fn record_full_listen(
+    State(state): State<Arc<AppState>>,
+    Path((session_id, track_playback_id)): Path<(String, String)>,
+    Json(request): Json<FullListenRequest>,
+) -> Result<(StatusCode, Json<playback::FullListenResponse>), Response> {
+    let host = load_host(&state.pool).await?;
+    let outcome = playback::record_full_listen(
+        &state.pool,
         host.id,
-        track.id,
-        request.mix_generation_key.as_deref(),
-        request.mix_id,
-        &request.event_type,
+        &session_id,
+        &track_playback_id,
+        request,
+    )
+    .await
+    .map_err(playback::error_response)?;
+    let status = if outcome.created {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    Ok((status, Json(outcome.full_listen)))
+}
+
+async fn list_full_listens(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<RecentQuery>,
+) -> Result<Json<Vec<playback::FullListenResponse>>, Response> {
+    let host = load_host(&state.pool).await?;
+    let full_listens = playback::recent_full_listens(&state.pool, host.id, query.limit())
+        .await
+        .map_err(playback::error_response)?;
+    Ok(Json(full_listens))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SaveMixCandidateRequest {
+    generation_key: String,
+    track_id: i64,
+}
+
+#[derive(Serialize)]
+struct SaveMixCandidateResponse {
+    mix_id: i64,
+    generation_key: String,
+    created: bool,
+}
+
+async fn save_mix_candidate(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<SaveMixCandidateRequest>,
+) -> Result<(StatusCode, Json<SaveMixCandidateResponse>), Response> {
+    let host = load_host(&state.pool).await?;
+    let outcome = mixes::save_candidate_for_playback(
+        &state.pool,
+        &state.mix_cache,
+        host.id,
+        &request.generation_key,
+        request.track_id,
     )
     .await
     .map_err(mix_error_response)?;
-    let event_id = sqlx::query(
-        "INSERT INTO play_events \
-         (user_id, track_id, legacy_track_id, track_title, track_path, event_type, position_ms, duration_ms, full_listen, mix_id) \
-         VALUES (?, ?, NULL, ?, ?, ?, ?, ?, 0, ?)",
-    )
-    .bind(host.id)
-    .bind(track.id)
-    .bind(&track.title)
-    .bind(&track.path)
-    .bind(&request.event_type)
-    .bind(request.position_ms)
-    .bind(duration_ms)
-    .bind(mix_id)
-    .execute(&mut *tx)
-    .await
-    .map_err(|error| internal_error(error, "failed to record Play Event"))?
-    .last_insert_rowid();
+    let status = if outcome.created {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    Ok((
+        status,
+        Json(SaveMixCandidateResponse {
+            mix_id: outcome.mix_id,
+            generation_key: request.generation_key,
+            created: outcome.created,
+        }),
+    ))
+}
 
-    if reaches_full_listen {
-        sqlx::query(
-            "UPDATE play_events SET full_listen = 1 \
-             WHERE id = ? AND NOT EXISTS ( \
-                 SELECT 1 FROM play_events AS other \
-                 WHERE other.user_id = ? AND other.track_id = ? AND other.full_listen = 1 \
-                 AND other.is_legacy = 0 \
-             )",
-        )
-        .bind(event_id)
-        .bind(host.id)
-        .bind(track.id)
-        .execute(&mut *tx)
+async fn track_listening_stats(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+) -> Result<Json<playback::TrackListeningStats>, Response> {
+    let host = load_host(&state.pool).await?;
+    let stats = playback::track_listening_stats(&state.pool, host.id, id)
         .await
-        .map_err(|error| internal_error(error, "failed to mark Full Listen"))?;
-    }
+        .map_err(playback::error_response)?;
+    Ok(Json(stats))
+}
 
-    let row = sqlx::query_as::<_, PlayEventRow>(
-        "SELECT pe.id, pe.user_id, \
-       CASE WHEN pe.is_legacy = 1 THEN NULL ELSE pe.track_id END AS track_id, \
-       pe.legacy_track_id, pe.track_title, pe.track_path, \
-                pe.event_type, pe.recorded_at, pe.position_ms, pe.duration_ms, \
-                pe.full_listen, pe.mix_id, u.display_name, u.role \
-         FROM play_events pe JOIN users u ON u.id = pe.user_id \
-         WHERE pe.id = ?",
-    )
-    .bind(event_id)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(|error| internal_error(error, "failed to load recorded Play Event"))?;
-    tx.commit()
+async fn album_listening_stats(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+) -> Result<Json<playback::AlbumListeningStats>, Response> {
+    let host = load_host(&state.pool).await?;
+    let stats = playback::album_listening_stats(&state.pool, host.id, id)
         .await
-        .map_err(|error| internal_error(error, "failed to commit Play Event"))?;
-    if let (Some(generation_key), Some(mix_id)) = (request.mix_generation_key.as_deref(), mix_id) {
-        state.mix_cache.mark_saved(generation_key, mix_id);
-    }
+        .map_err(playback::error_response)?;
+    Ok(Json(stats))
+}
 
-    Ok((StatusCode::CREATED, Json(row.into())))
+async fn mix_play_stats(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+) -> Result<Json<playback::MixPlayStats>, Response> {
+    let host = load_host(&state.pool).await?;
+    let stats = playback::mix_play_stats(&state.pool, host.id, id)
+        .await
+        .map_err(playback::error_response)?;
+    Ok(Json(stats))
 }
 
 #[derive(Debug, Deserialize)]

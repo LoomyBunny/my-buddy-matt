@@ -193,6 +193,7 @@ pub struct SavedMix {
     pub created_at: String,
     pub selection_inputs_json: String,
     pub weights_json: String,
+    pub mix_play_count: i64,
     pub tracks: Vec<MixTrack>,
 }
 
@@ -485,12 +486,12 @@ async fn load_candidate_rows(
 ) -> Result<Vec<CandidateRow>, MixError> {
     let sql = "WITH play_stats AS (\
            SELECT track_id, \
-             SUM(CASE WHEN duration_ms > 0 AND position_ms * 2 >= duration_ms THEN 1 ELSE 0 END) AS all_full_listens, \
-             SUM(CASE WHEN duration_ms > 0 AND position_ms * 2 >= duration_ms AND recorded_at >= ? THEN 1 ELSE 0 END) AS full_listens_30, \
-             SUM(CASE WHEN duration_ms > 0 AND position_ms * 2 >= duration_ms AND recorded_at >= ? THEN 1 ELSE 0 END) AS full_listens_90, \
-             MAX(CASE WHEN duration_ms > 0 AND position_ms * 2 >= duration_ms THEN recorded_at END) AS last_full_listen \
-           FROM play_events \
-           WHERE user_id = ? AND is_legacy = 0 \
+             COUNT(*) AS all_full_listens, \
+             SUM(CASE WHEN crossed_at >= ? THEN 1 ELSE 0 END) AS full_listens_30, \
+             SUM(CASE WHEN crossed_at >= ? THEN 1 ELSE 0 END) AS full_listens_90, \
+             MAX(crossed_at) AS last_full_listen \
+           FROM track_full_listens \
+           WHERE user_id = ? \
            GROUP BY track_id\
          ) \
          SELECT t.id, t.title, t.duration_ms, t.album_id, a.title AS album_title, \
@@ -543,12 +544,12 @@ async fn load_fill_rows(
         // No exclusions means every track is eligible; just take the first N.
         let sql = "WITH play_stats AS (\
            SELECT track_id, \
-             SUM(CASE WHEN duration_ms > 0 AND position_ms * 2 >= duration_ms THEN 1 ELSE 0 END) AS all_full_listens, \
-             SUM(CASE WHEN duration_ms > 0 AND position_ms * 2 >= duration_ms AND recorded_at >= ? THEN 1 ELSE 0 END) AS full_listens_30, \
-             SUM(CASE WHEN duration_ms > 0 AND position_ms * 2 >= duration_ms AND recorded_at >= ? THEN 1 ELSE 0 END) AS full_listens_90, \
-             MAX(CASE WHEN duration_ms > 0 AND position_ms * 2 >= duration_ms THEN recorded_at END) AS last_full_listen \
-           FROM play_events \
-           WHERE user_id = ? AND is_legacy = 0 \
+             COUNT(*) AS all_full_listens, \
+             SUM(CASE WHEN crossed_at >= ? THEN 1 ELSE 0 END) AS full_listens_30, \
+             SUM(CASE WHEN crossed_at >= ? THEN 1 ELSE 0 END) AS full_listens_90, \
+             MAX(crossed_at) AS last_full_listen \
+           FROM track_full_listens \
+           WHERE user_id = ? \
            GROUP BY track_id\
          ) \
          SELECT t.id, t.title, t.duration_ms, t.album_id, a.title AS album_title, \
@@ -581,12 +582,12 @@ async fn load_fill_rows(
     let sql = format!(
         "WITH play_stats AS (\
            SELECT track_id, \
-             SUM(CASE WHEN duration_ms > 0 AND position_ms * 2 >= duration_ms THEN 1 ELSE 0 END) AS all_full_listens, \
-             SUM(CASE WHEN duration_ms > 0 AND position_ms * 2 >= duration_ms AND recorded_at >= ? THEN 1 ELSE 0 END) AS full_listens_30, \
-             SUM(CASE WHEN duration_ms > 0 AND position_ms * 2 >= duration_ms AND recorded_at >= ? THEN 1 ELSE 0 END) AS full_listens_90, \
-             MAX(CASE WHEN duration_ms > 0 AND position_ms * 2 >= duration_ms THEN recorded_at END) AS last_full_listen \
-           FROM play_events \
-           WHERE user_id = ? AND is_legacy = 0 \
+             COUNT(*) AS all_full_listens, \
+             SUM(CASE WHEN crossed_at >= ? THEN 1 ELSE 0 END) AS full_listens_30, \
+             SUM(CASE WHEN crossed_at >= ? THEN 1 ELSE 0 END) AS full_listens_90, \
+             MAX(crossed_at) AS last_full_listen \
+           FROM track_full_listens \
+           WHERE user_id = ? \
            GROUP BY track_id\
          ) \
          SELECT t.id, t.title, t.duration_ms, t.album_id, a.title AS album_title, \
@@ -776,15 +777,14 @@ async fn load_genre_profile(
         MixKind::DeepCuts | MixKind::Discovery => None,
     };
     let mut sql = "SELECT normalized_value, COUNT(*) AS weight FROM (\
-         SELECT DISTINCT pe.id, g.normalized_value \
-         FROM play_events pe \
-         JOIN track_genres g ON g.track_id = pe.track_id \
-         WHERE pe.user_id = ? AND pe.is_legacy = 0 \
-           AND pe.duration_ms > 0 AND pe.position_ms * 2 >= pe.duration_ms \
+         SELECT DISTINCT fl.id, g.normalized_value \
+         FROM track_full_listens fl \
+         JOIN track_genres g ON g.track_id = fl.track_id \
+         WHERE fl.user_id = ? \
            AND g.normalized_value <> 'unknown'"
         .to_string();
     if cutoff.is_some() {
-        sql.push_str(" AND pe.recorded_at >= ?");
+        sql.push_str(" AND fl.crossed_at >= ?");
     }
     sql.push_str(" ) GROUP BY normalized_value ORDER BY weight DESC, normalized_value LIMIT 8");
     let mut query = sqlx::query_as::<_, (String, i64)>(&sql).bind(user_id);
@@ -1042,72 +1042,83 @@ fn format_duration(duration_ms: i64) -> String {
     format!("{}:{:02}", total_seconds / 60, total_seconds % 60)
 }
 
-pub async fn resolve_mix_for_event(
+static MIX_SAVE_WRITE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+pub struct SaveMixCandidateOutcome {
+    pub mix_id: i64,
+    pub created: bool,
+}
+
+/// Save an ephemeral Candidate when its first Track is played. This operation
+/// is independent of Full Listen submission and never creates a Playback
+/// Session or any raw playback callback row.
+pub async fn save_candidate_for_playback(
+    pool: &SqlitePool,
     cache: &MixCache,
-    transaction: &mut Transaction<'_, Sqlite>,
     user_id: i64,
+    generation_key: &str,
     track_id: i64,
-    generation_key: Option<&str>,
-    mix_id: Option<i64>,
-    event_type: &str,
-) -> Result<Option<i64>, MixError> {
-    if let Some(mix_id) = mix_id {
-        let valid = sqlx::query_scalar::<_, i64>(
-            "SELECT m.id FROM mixes m \
-             WHERE m.id = ? AND m.user_id = ? AND EXISTS (\
-               SELECT 1 FROM mix_tracks mt WHERE mt.mix_id = m.id AND mt.track_id = ?\
-             )",
+) -> Result<SaveMixCandidateOutcome, MixError> {
+    if generation_key.is_empty() || generation_key.len() > 256 || track_id <= 0 {
+        return Err(invalid(
+            "generation_key must be non-empty and track_id must be positive",
+        ));
+    }
+
+    let _write_guard = MIX_SAVE_WRITE_LOCK.lock().await;
+    let mut transaction = pool
+        .begin()
+        .await
+        .map_err(|error| internal(error, "failed to begin Mix save transaction"))?;
+    let existing =
+        sqlx::query_as::<_, (i64, i64)>("SELECT id, user_id FROM mixes WHERE generation_key = ?")
+            .bind(generation_key)
+            .fetch_optional(&mut *transaction)
+            .await
+            .map_err(|error| internal(error, "failed to look up saved Mix"))?;
+
+    if let Some((mix_id, owner_id)) = existing {
+        if owner_id != user_id {
+            return Err(invalid("Mix generation key belongs to another User"));
+        }
+        let member = sqlx::query_scalar::<_, i64>(
+            "SELECT EXISTS(SELECT 1 FROM mix_tracks WHERE mix_id = ? AND track_id = ?)",
         )
         .bind(mix_id)
-        .bind(user_id)
         .bind(track_id)
-        .fetch_optional(&mut **transaction)
-        .await
-        .map_err(|error| internal(error, "failed to validate Mix for Play Event"))?;
-        return match valid {
-            Some(id) => Ok(Some(id)),
-            None => Err(invalid("Mix does not contain this Track for this User")),
-        };
-    }
-
-    let Some(generation_key) = generation_key else {
-        return Ok(None);
-    };
-    if let Some(saved_id) = sqlx::query_scalar::<_, i64>(
-        "SELECT id FROM mixes WHERE generation_key = ? AND user_id = ?",
-    )
-    .bind(generation_key)
-    .bind(user_id)
-    .fetch_optional(&mut **transaction)
-    .await
-    .map_err(|error| internal(error, "failed to look up saved Mix"))?
-    {
-        let valid = sqlx::query_scalar::<_, i64>(
-            "SELECT mix_id FROM mix_tracks WHERE mix_id = ? AND track_id = ?",
-        )
-        .bind(saved_id)
-        .bind(track_id)
-        .fetch_optional(&mut **transaction)
+        .fetch_one(&mut *transaction)
         .await
         .map_err(|error| internal(error, "failed to validate saved Mix Track"))?;
-        return match valid {
-            Some(_) => Ok(Some(saved_id)),
-            None => Err(invalid("saved Mix does not contain this Track")),
-        };
+        if member != 1 {
+            return Err(invalid("saved Mix does not contain this Track"));
+        }
+        transaction
+            .commit()
+            .await
+            .map_err(|error| internal(error, "failed to finish idempotent Mix save"))?;
+        cache.mark_saved(generation_key, mix_id);
+        return Ok(SaveMixCandidateOutcome {
+            mix_id,
+            created: false,
+        });
     }
 
-    if event_type != "started" {
-        return Ok(None);
-    }
     let candidate = cache
         .get(generation_key)
         .ok_or_else(|| invalid("Mix candidate is no longer available; refresh Mixes"))?;
     if !candidate.tracks.iter().any(|track| track.id == track_id) {
         return Err(invalid("Mix candidate does not contain this Track"));
     }
-    save_candidate_tx(transaction, &candidate, user_id)
+    let mix_id = save_candidate_tx(&mut transaction, &candidate, user_id).await?;
+    transaction
+        .commit()
         .await
-        .map(Some)
+        .map_err(|error| internal(error, "failed to commit saved Mix"))?;
+    cache.mark_saved(generation_key, mix_id);
+    Ok(SaveMixCandidateOutcome {
+        mix_id,
+        created: true,
+    })
 }
 
 async fn save_candidate_tx(
@@ -1277,6 +1288,18 @@ pub async fn load_saved_mix(
         })
         .collect();
 
+    let mix_play_count = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM track_full_listens fl \
+         JOIN playback_sessions ps ON ps.user_id = fl.user_id AND ps.id = fl.session_id \
+         JOIN mix_tracks mt ON mt.mix_id = ps.selected_mix_id AND mt.track_id = fl.track_id \
+         WHERE fl.user_id = ? AND ps.selection_kind = 'mix' AND ps.selected_mix_id = ?",
+    )
+    .bind(user_id)
+    .bind(mix_id)
+    .fetch_one(pool)
+    .await
+    .map_err(|error| internal(error, "failed to derive saved Mix Plays"))?;
+
     Ok(Some(SavedMix {
         id: row.id,
         generation_key: row.generation_key,
@@ -1285,10 +1308,14 @@ pub async fn load_saved_mix(
         created_at: row.created_at,
         selection_inputs_json: row.selection_inputs_json,
         weights_json: row.weights_json,
+        mix_play_count,
         tracks,
     }))
 }
 
+/// Temporary flat Full Listen adapter for the pre-#16 server-rendered Recent
+/// templates. New frontend work must consume playback::recent_sessions so the
+/// original manual context and autoplay grouping are retained.
 pub async fn recent_plays(
     pool: &SqlitePool,
     user_id: i64,
@@ -1298,8 +1325,7 @@ pub async fn recent_plays(
         _,
         (
             i64,
-            Option<i64>,
-            String,
+            i64,
             String,
             String,
             Option<i64>,
@@ -1307,22 +1333,23 @@ pub async fn recent_plays(
             Option<String>,
         ),
     >(
-        "SELECT pe.id, \
-           CASE WHEN pe.is_legacy = 1 THEN NULL ELSE pe.track_id END AS track_id, \
-           pe.track_title, pe.recorded_at, pe.event_type, pe.mix_id, m.mix_type, m.theme \
-         FROM play_events pe LEFT JOIN mixes m ON m.id = pe.mix_id \
-         WHERE pe.user_id = ? \
-         ORDER BY pe.recorded_at DESC, pe.id DESC LIMIT ?",
+        "SELECT fl.id, fl.track_id, fl.track_title, fl.crossed_at, \
+           ps.selected_mix_id, m.mix_type, m.theme \
+         FROM track_full_listens fl \
+         JOIN playback_sessions ps ON ps.user_id = fl.user_id AND ps.id = fl.session_id \
+         LEFT JOIN mixes m ON m.id = ps.selected_mix_id \
+         WHERE fl.user_id = ? \
+         ORDER BY fl.crossed_at DESC, fl.id DESC LIMIT ?",
     )
     .bind(user_id)
     .bind(limit)
     .fetch_all(pool)
     .await
-    .map_err(|error| internal(error, "failed to load Recent Plays"))?;
+    .map_err(|error| internal(error, "failed to load Recent Full Listens"))?;
     Ok(rows
         .into_iter()
         .map(
-            |(id, track_id, track_title, recorded_at, event_type, mix_id, mix_type, theme)| {
+            |(id, track_id, track_title, crossed_at, mix_id, mix_type, theme)| {
                 let mix_label = match (mix_type, theme) {
                     (Some(kind), Some(theme)) => MixKind::from_str(&kind)
                         .map(|kind| format!("{} · {}", kind.label(), theme))
@@ -1332,16 +1359,14 @@ pub async fn recent_plays(
                 RecentPlay {
                     id,
                     track_title,
-                    track_url: track_id
-                        .map(|track_id| format!("/tracks/{track_id}"))
-                        .unwrap_or_default(),
-                    has_track: track_id.is_some(),
+                    track_url: format!("/tracks/{track_id}"),
+                    has_track: true,
                     mix_id,
                     mix_label,
                     mix_url: mix_id.map(|id| format!("/mixes/{id}")).unwrap_or_default(),
                     has_mix: mix_id.is_some(),
-                    recorded_at,
-                    event_type,
+                    recorded_at: crossed_at,
+                    event_type: "full_listen".to_string(),
                 }
             },
         )

@@ -172,6 +172,79 @@ fn http_post_json(port: u16, path: &str, body: &str) -> std::io::Result<HttpResp
     )
 }
 
+fn http_put_json(port: u16, path: &str, body: &str) -> std::io::Result<HttpResponse> {
+    http_request(
+        port,
+        "PUT",
+        path,
+        &[("Content-Type", "application/json")],
+        Some(body),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn full_listen_body(
+    track_id: i64,
+    selection_kind: &str,
+    selection_id: i64,
+    starting_track_id: i64,
+    starting_track_playback_id: &str,
+    started_at: &str,
+    crossed_at: &str,
+    listened_ms: i64,
+    duration_ms: i64,
+) -> String {
+    serde_json::json!({
+        "session": {
+            "selection": { "kind": selection_kind, "id": selection_id },
+            "starting_track_id": starting_track_id,
+            "starting_track_playback_id": starting_track_playback_id,
+            "started_at": started_at,
+        },
+        "track_id": track_id,
+        "duration_ms": duration_ms,
+        "listened_ms": listened_ms,
+        "position_ms": listened_ms.min(duration_ms),
+        "crossed_at": crossed_at,
+    })
+    .to_string()
+}
+
+fn manual_track_full_listen_body(
+    track_id: i64,
+    track_playback_id: &str,
+    crossed_at: &str,
+    listened_ms: i64,
+    duration_ms: i64,
+) -> String {
+    full_listen_body(
+        track_id,
+        "track",
+        track_id,
+        track_id,
+        track_playback_id,
+        crossed_at,
+        crossed_at,
+        listened_ms,
+        duration_ms,
+    )
+}
+
+fn put_full_listen(
+    port: u16,
+    session_id: &str,
+    track_playback_id: &str,
+    body: &str,
+) -> std::io::Result<HttpResponse> {
+    http_put_json(
+        port,
+        &format!(
+            "/api/playback-sessions/{session_id}/track-playbacks/{track_playback_id}/full-listen"
+        ),
+        body,
+    )
+}
+
 fn http_request(
     port: u16,
     method: &str,
@@ -1232,95 +1305,297 @@ fn rejects_track_symlink_outside_music_folder() {
     assert_ne!(response.raw_body, fs::read(&outside_file).unwrap());
 }
 
-#[test]
-fn records_play_events_and_marks_full_listen_at_threshold() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn full_listen_api_is_validated_idempotent_and_derives_aggregates() {
     let fixture = TestFixture::new();
     copy_fixture(&fixture.music_dir, "track.flac", "song.flac");
 
     let app = TestApp::start(&fixture.data_dir, &fixture.music_dir);
     app.wait_until_scan_completed();
-
-    let index = app.get("/library");
-    let artist_href = link_to(&index.body, "Artist flac");
-    let artist_page = app.get(&artist_href);
-    let album_href = link_to(&artist_page.body, "Album flac");
-    let album_page = app.get(&album_href);
-    let track_href = link_to(&album_page.body, "Title flac");
-    let track_page = app.get(&track_href);
-    let audio_url = track_audio_url(&track_page.body);
-    let track_id = audio_url
-        .strip_prefix("/tracks/")
-        .and_then(|rest| rest.split('/').next())
-        .expect("audio URL should contain a Track ID")
-        .parse::<i64>()
+    let audio_url = track_audio_url_for(&app, "Artist flac", "Album flac", "Title flac");
+    let track_id = track_id_from_audio_url(&audio_url);
+    let pool = app_database(&fixture.data_dir).await;
+    let album_id = sqlx::query_scalar::<_, i64>("SELECT album_id FROM tracks WHERE id = ?")
+        .bind(track_id)
+        .fetch_one(&pool)
+        .await
         .unwrap();
 
-    let empty = app.get("/api/play-events");
-    assert_eq!(empty.status, 200);
-    assert_eq!(empty.body, "[]");
+    assert_eq!(app.get("/api/play-events").status, 404);
+    assert_eq!(app.get("/api/playback-sessions").body, "[]");
+    assert_eq!(app.get("/api/full-listens").body, "[]");
 
-    let post_event = |event_type: &str, position_ms: i64| {
-        let body = format!(
-            r#"{{"track_id":{track_id},"event_type":"{event_type}","position_ms":{position_ms},"duration_ms":500}}"#
-        );
-        http_post_json(app.port, "/api/play-events", &body).unwrap()
-    };
-
-    let mut responses = Vec::new();
-    for (event_type, position_ms) in [
-        ("started", 0),
-        ("progress", 100),
-        ("skipped", 100),
-        ("started", 0),
-        ("progress", 250),
-        ("progress", 300),
-        ("completed", 500),
-    ] {
-        let response = post_event(event_type, position_ms);
-        assert_eq!(
-            response.status, 201,
-            "event {event_type} should be accepted"
-        );
-        let event: serde_json::Value = serde_json::from_str(&response.body).unwrap();
-        assert!(!event["timestamp"].as_str().unwrap().is_empty());
-        assert!(event["duration_ms"].as_i64().unwrap() > 0);
-        responses.push(event);
+    let below_threshold =
+        manual_track_full_listen_body(track_id, "empty-playback", "2026-12-25T10:00:00Z", 249, 500);
+    let rejected = put_full_listen(
+        app.port,
+        "empty-session",
+        "empty-playback",
+        &below_threshold,
+    )
+    .unwrap();
+    assert_eq!(rejected.status, 422, "{}", rejected.body);
+    assert!(rejected.body.contains("full_listen_threshold_not_met"));
+    for table in ["playback_sessions", "track_full_listens"] {
+        let count = sqlx::query_scalar::<_, i64>(&format!("SELECT COUNT(*) FROM {table}"))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 0, "a nonqualifying play must not store {table}");
     }
 
-    assert_eq!(responses[0]["full_listen"].as_bool(), Some(false));
-    assert_eq!(responses[1]["full_listen"].as_bool(), Some(false));
-    assert_eq!(responses[4]["full_listen"].as_bool(), Some(true));
-    assert_eq!(responses[5]["full_listen"].as_bool(), Some(false));
-
-    let response = app.get("/api/play-events");
-    assert_eq!(response.status, 200);
-    let events: Vec<serde_json::Value> = serde_json::from_str(&response.body).unwrap();
-    assert_eq!(events.len(), 7);
-    assert!(events.iter().all(|event| {
-        event["user"]["display_name"].as_str() == Some("Host")
-            && event["track"]["id"].as_i64() == Some(track_id)
-            && !event["timestamp"].as_str().unwrap().is_empty()
-    }));
-    assert!(events.iter().any(|event| {
-        event["event_type"].as_str() == Some("skipped")
-            && event["position_ms"].as_i64() == Some(100)
-    }));
-    assert!(events.iter().any(|event| {
-        event["event_type"].as_str() == Some("progress")
-            && event["position_ms"].as_i64() == Some(100)
-            && event["full_listen"].as_bool() == Some(false)
-    }));
+    let invalid =
+        manual_track_full_listen_body(track_id, "invalid-playback", "not-a-timestamp", 250, 500);
     assert_eq!(
-        events
-            .iter()
-            .filter(|event| event["full_listen"].as_bool() == Some(true))
-            .count(),
-        1
+        put_full_listen(app.port, "invalid-session", "invalid-playback", &invalid)
+            .unwrap()
+            .status,
+        400
     );
+    let negative = manual_track_full_listen_body(
+        track_id,
+        "negative-playback",
+        "2026-12-25T10:00:00Z",
+        -1,
+        500,
+    );
+    assert_eq!(
+        put_full_listen(app.port, "negative-session", "negative-playback", &negative)
+            .unwrap()
+            .status,
+        400
+    );
+    let missing =
+        manual_track_full_listen_body(999999, "missing-playback", "2026-12-25T10:00:00Z", 250, 500);
+    assert_eq!(
+        put_full_listen(app.port, "missing-session", "missing-playback", &missing)
+            .unwrap()
+            .status,
+        404
+    );
+
+    let first_body = manual_track_full_listen_body(
+        track_id,
+        "playback-1",
+        "2026-12-25T10:00:00+00:00",
+        250,
+        500,
+    );
+    let first = put_full_listen(app.port, "session-1", "playback-1", &first_body).unwrap();
+    assert_eq!(first.status, 201, "{}", first.body);
+    let first_json: serde_json::Value = serde_json::from_str(&first.body).unwrap();
+    assert_eq!(first_json["crossed_at"], "2026-12-25T10:00:00.000Z");
+    assert_eq!(first_json["duration_ms"], 500);
+    assert_eq!(first_json["reported_duration_ms"], 500);
+    assert_eq!(first_json["duration_source"], "library");
+    assert_eq!(first_json["listened_ms"], 250);
+    assert_eq!(first_json["is_autoplay"], false);
+    assert_eq!(first_json["counts_toward_mix"], false);
+    let first_id = first_json["id"].as_i64().unwrap();
+
+    let retry = put_full_listen(app.port, "session-1", "playback-1", &first_body).unwrap();
+    assert_eq!(retry.status, 200, "{}", retry.body);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&retry.body).unwrap()["id"],
+        first_id
+    );
+
+    let mut changed = serde_json::from_str::<serde_json::Value>(&first_body).unwrap();
+    changed["listened_ms"] = serde_json::json!(300);
+    let duplicate =
+        put_full_listen(app.port, "session-1", "playback-1", &changed.to_string()).unwrap();
+    assert_eq!(duplicate.status, 409);
+    assert!(duplicate.body.contains("id_conflict"));
+    let different_session =
+        put_full_listen(app.port, "session-2", "playback-1", &first_body).unwrap();
+    assert_eq!(different_session.status, 409);
+
+    let second_body = full_listen_body(
+        track_id,
+        "track",
+        track_id,
+        track_id,
+        "playback-1",
+        "2026-12-25T10:00:00Z",
+        "2026-12-25T10:05:00Z",
+        500,
+        500,
+    );
+    let second = put_full_listen(app.port, "session-1", "playback-2", &second_body).unwrap();
+    assert_eq!(second.status, 201, "{}", second.body);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&second.body).unwrap()["is_autoplay"],
+        true
+    );
+
+    let changed_session = full_listen_body(
+        track_id,
+        "track",
+        track_id,
+        track_id,
+        "different-start",
+        "2026-12-25T10:00:00Z",
+        "2026-12-25T10:06:00Z",
+        500,
+        500,
+    );
+    assert_eq!(
+        put_full_listen(app.port, "session-1", "playback-3", &changed_session)
+            .unwrap()
+            .status,
+        409
+    );
+
+    let third_body =
+        manual_track_full_listen_body(track_id, "playback-4", "2026-12-25T11:00:00Z", 300, 500);
+    assert_eq!(
+        put_full_listen(app.port, "session-2", "playback-4", &third_body)
+            .unwrap()
+            .status,
+        201
+    );
+
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM playback_sessions")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM track_full_listens")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        3,
+        "each distinct Track Playback earns one Full Listen; retries do not add rows"
+    );
+
+    let track_stats: serde_json::Value = serde_json::from_str(
+        &app.get(&format!("/api/tracks/{track_id}/listening-stats"))
+            .body,
+    )
+    .unwrap();
+    assert_eq!(track_stats["full_listen_count"], 3);
+    assert_eq!(
+        track_stats["first_full_listen_at"],
+        "2026-12-25T10:00:00.000Z"
+    );
+    assert_eq!(
+        track_stats["last_full_listen_at"],
+        "2026-12-25T11:00:00.000Z"
+    );
+    assert_eq!(track_stats["listened_ms"], 1050);
+    let album_stats: serde_json::Value = serde_json::from_str(
+        &app.get(&format!("/api/albums/{album_id}/listening-stats"))
+            .body,
+    )
+    .unwrap();
+    assert_eq!(album_stats["full_listen_count"], 3);
+    assert_eq!(album_stats["listened_ms"], 1050);
+
+    let sessions: Vec<serde_json::Value> =
+        serde_json::from_str(&app.get("/api/playback-sessions").body).unwrap();
+    assert_eq!(sessions.len(), 2);
+    assert_eq!(sessions[0]["id"], "session-2");
+    assert_eq!(sessions[1]["id"], "session-1");
+    assert_eq!(sessions[1]["full_listen_count"], 2);
+    assert_eq!(sessions[1]["autoplay_full_listen_count"], 1);
+    assert_eq!(sessions[1]["full_listens"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        sessions[1]["full_listens"][0]["track_playback_id"],
+        "playback-1"
+    );
+    assert_eq!(
+        sessions[1]["full_listens"][1]["track_playback_id"],
+        "playback-2"
+    );
+    assert_eq!(app.get("/api/playback-sessions?limit=0").status, 400);
+    assert_eq!(app.get("/api/playback-sessions/missing").status, 404);
+    pool.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recent_session_preserves_album_start_when_starting_track_is_skipped() {
+    let fixture = TestFixture::new();
+    for (file, title, number) in [
+        ("first.flac", "First Song", 1),
+        ("second.flac", "Second Song", 2),
+    ] {
+        write_tagged_flac(
+            &fixture.music_dir.join(file),
+            title,
+            &["Album Artist"],
+            Some("Shared Album"),
+            Some("Album Artist"),
+            Some(number),
+            Some(1),
+            Some(2026),
+            Some("Rock"),
+        );
+    }
+    let app = TestApp::start(&fixture.data_dir, &fixture.music_dir);
+    app.wait_until_scan_completed();
+    let pool = app_database(&fixture.data_dir).await;
+    let first_id = track_id_by_title(&pool, "First Song").await;
+    let second_id = track_id_by_title(&pool, "Second Song").await;
+    let album_id = sqlx::query_scalar::<_, i64>("SELECT album_id FROM tracks WHERE id = ?")
+        .bind(first_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+    // The manually selected starting Track never qualifies and therefore has
+    // no row. A later autoplayed Full Listen still creates the Session with the
+    // original Album and starting-Track metadata intact.
+    let body = full_listen_body(
+        second_id,
+        "album",
+        album_id,
+        first_id,
+        "album-start",
+        "2026-12-25T09:00:00Z",
+        "2026-12-25T10:00:00Z",
+        250,
+        500,
+    );
+    let response = put_full_listen(app.port, "album-session", "album-auto-1", &body).unwrap();
+    assert_eq!(response.status, 201, "{}", response.body);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&response.body).unwrap()["is_autoplay"],
+        true
+    );
+
+    let session: serde_json::Value =
+        serde_json::from_str(&app.get("/api/playback-sessions/album-session").body).unwrap();
+    assert_eq!(session["selection"]["kind"], "album");
+    assert_eq!(session["selection"]["id"].as_i64(), Some(album_id));
+    assert_eq!(session["selection"]["title"], "Shared Album");
+    assert_eq!(session["starting_track"]["id"].as_i64(), Some(first_id));
+    assert_eq!(session["starting_track"]["title"], "First Song");
+    assert_eq!(session["starting_track_playback_id"], "album-start");
+    assert_eq!(session["started_at"], "2026-12-25T09:00:00.000Z");
+    assert_eq!(session["full_listen_count"], 1);
+    assert_eq!(session["autoplay_full_listen_count"], 1);
+    assert_eq!(session["full_listens"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        session["full_listens"][0]["track"]["id"].as_i64(),
+        Some(second_id)
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM track_full_listens WHERE track_id = ?")
+            .bind(first_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        0,
+        "the skipped starting Track must not appear in Recent Full Listens"
+    );
+    pool.close().await;
 }
 
 #[test]
-fn manual_rescan_reconciles_library_and_retains_play_events() {
+fn manual_rescan_reconciles_library_and_retains_full_listens() {
     let fixture = TestFixture::new();
     for (file, title, artist, album) in [
         ("a.flac", "Keep Title", "Keep Artist", "Keep Album"),
@@ -1348,11 +1623,21 @@ fn manual_rescan_reconciles_library_and_retains_play_events() {
 
     let old_audio_url = track_audio_url_for(&app, "Old Artist", "Old Album", "Old Title");
     let old_track_id = track_id_from_audio_url(&old_audio_url);
-    let event_body = format!(
-        r#"{{"track_id":{old_track_id},"event_type":"started","position_ms":0,"duration_ms":500}}"#
+    let full_listen_body = manual_track_full_listen_body(
+        old_track_id,
+        "rescan-playback",
+        "2026-12-25T10:00:00Z",
+        250,
+        500,
     );
-    let event_response = http_post_json(app.port, "/api/play-events", &event_body).unwrap();
-    assert_eq!(event_response.status, 201);
+    let full_listen_response = put_full_listen(
+        app.port,
+        "rescan-session",
+        "rescan-playback",
+        &full_listen_body,
+    )
+    .unwrap();
+    assert_eq!(full_listen_response.status, 201);
 
     write_tagged_flac(
         &fixture.music_dir.join("a.flac"),
@@ -1413,12 +1698,14 @@ fn manual_rescan_reconciles_library_and_retains_play_events() {
         "a rename with unchanged normalized identity retains the logical Track"
     );
 
-    let events_response = app.get("/api/play-events");
-    let events: Vec<serde_json::Value> = serde_json::from_str(&events_response.body).unwrap();
-    assert!(events.iter().any(|event| {
-        event["track_id"].as_i64() == Some(old_track_id)
-            && event["track"]["path"].as_str() == Some("b.flac")
+    let full_listens_response = app.get("/api/full-listens");
+    let full_listens: Vec<serde_json::Value> =
+        serde_json::from_str(&full_listens_response.body).unwrap();
+    assert!(full_listens.iter().any(|full_listen| {
+        full_listen["track"]["id"].as_i64() == Some(old_track_id)
+            && full_listen["track"]["media_file_path"].as_str() == Some("b.flac")
     }));
+    assert_eq!(app.get("/api/playback-sessions/rescan-session").status, 200);
     assert_eq!(music_snapshot(&fixture.music_dir), snapshot_before);
 }
 
@@ -1689,19 +1976,19 @@ async fn preferred_media_file_falls_back_and_zero_file_track_is_hidden() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn upgrades_0004_with_legacy_history_isolated_from_reused_track_ids() {
+async fn migration_0007_deletes_raw_history_and_preserves_library_mixes_and_enrichment() {
     let fixture = TestFixture::new();
     let options = sqlx::sqlite::SqliteConnectOptions::new()
         .filename(fixture.data_dir.join("app.db"))
         .create_if_missing(true)
         .foreign_keys(true);
-    let legacy_pool = sqlx::sqlite::SqlitePoolOptions::new()
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
         .max_connections(1)
         .connect_with(options)
         .await
         .unwrap();
 
-    let migration_dir = fixture._temp.path().join("migrations-0004");
+    let migration_dir = fixture._temp.path().join("migrations-0006");
     fs::create_dir_all(&migration_dir).unwrap();
     for (filename, sql) in [
         ("0001_init.sql", include_str!("../migrations/0001_init.sql")),
@@ -1717,13 +2004,21 @@ async fn upgrades_0004_with_legacy_history_isolated_from_reused_track_ids() {
             "0004_play_events.sql",
             include_str!("../migrations/0004_play_events.sql"),
         ),
+        (
+            "0005_logical_tracks.sql",
+            include_str!("../migrations/0005_logical_tracks.sql"),
+        ),
+        (
+            "0006_mixes_enrichment.sql",
+            include_str!("../migrations/0006_mixes_enrichment.sql"),
+        ),
     ] {
         fs::write(migration_dir.join(filename), sql).unwrap();
     }
     sqlx::migrate::Migrator::new(migration_dir.as_path())
         .await
         .unwrap()
-        .run(&legacy_pool)
+        .run(&pool)
         .await
         .unwrap();
 
@@ -1735,120 +2030,97 @@ async fn upgrades_0004_with_legacy_history_isolated_from_reused_track_ids() {
         INSERT INTO albums (id, title, album_artist_id)
           VALUES (20, 'Legacy Album', 10);
         INSERT INTO tracks (
-          id, path, file_size, modified_ns, title, album_id, duration_ms
-        ) VALUES (1, 'old.flac', 1, 1, 'Legacy Title', 20, 1000);
+          id, title, album_id, duration_ms, normalized_identity_key
+        ) VALUES (1, 'Legacy Title', 20, 1000, 'legacy-identity');
+        INSERT INTO media_files (
+          id, track_id, path, file_size, modified_ns
+        ) VALUES (30, 1, 'old.flac', 1, 1);
+        UPDATE tracks SET preferred_media_file_id = 30 WHERE id = 1;
         INSERT INTO track_artists (track_id, artist_id, position) VALUES (1, 10, 0);
-        INSERT INTO scan_status (id, state, started_at, finished_at)
-          VALUES (1, 'completed', '2024-01-01T00:00:00Z', '2024-01-01T00:00:00Z');
+        INSERT INTO track_enrichment (
+          track_id, analyzer_name, analyzer_version, source_media_file_id,
+          source_media_file_path, source_sha256, bpm
+        ) VALUES (1, 'essentia', '2.1-beta6-test', 30, 'old.flac', 'abc123', 120.0);
+        INSERT INTO mixes (
+          id, user_id, mix_type, theme, generation_key, selection_inputs_json, weights_json
+        ) VALUES (40, 7, 'discovery', 'rock', 'legacy-generation', '{}', '{}');
+        INSERT INTO mix_tracks (
+          mix_id, position, track_id, score, snapshot_title, snapshot_artist_names,
+          snapshot_album_title, snapshot_genres_display, snapshot_duration_ms
+        ) VALUES (40, 0, 1, 0.5, 'Snapshot Title', 'Snapshot Artist',
+                  'Snapshot Album', 'rock', 1000);
         INSERT INTO play_events (
-          id, user_id, track_id, track_title, track_path, event_type,
-          recorded_at, position_ms, duration_ms, full_listen
+          id, user_id, track_id, legacy_track_id, track_title, track_path, event_type,
+          recorded_at, position_ms, duration_ms, full_listen, is_legacy, mix_id
         ) VALUES
-          (101, 7, 1, 'Legacy Title', 'old.flac', 'progress',
-           '2024-01-02T00:00:00Z', 600, 1000, 1),
-          (102, 7, 1, 'Legacy Title', 'old.flac', 'started',
-           '2024-01-03T00:00:00Z', 0, 1000, 0);
+          (101, 7, 1, NULL, 'Legacy Title', 'old.flac', 'progress',
+           '2024-01-02T00:00:00Z', 600, 1000, 1, 0, 40),
+          (102, 7, 1, NULL, 'Legacy Title', 'old.flac', 'started',
+           '2024-01-03T00:00:00Z', 0, 1000, 0, 0, NULL);
         "#,
     )
-    .execute(&legacy_pool)
+    .execute(&pool)
     .await
     .unwrap();
-    legacy_pool.close().await;
 
-    // The upgraded Library starts empty and is rebuilt only by the normal scan.
-    let app = TestApp::start(&fixture.data_dir, &fixture.music_dir);
-    app.wait_until_scan_completed();
-    let empty_index = app.get("/library");
-    assert!(empty_index.body.contains("Your Library is empty"));
-    assert!(empty_index.body.contains("0 Tracks indexed"));
-    assert!(empty_index.body.contains("0 Media Files indexed"));
+    sqlx::migrate!("./migrations").run(&pool).await.unwrap();
 
-    let pool = app_database(&fixture.data_dir).await;
-    let legacy_rows = sqlx::query_as::<_, (i64, i64, i64, i64)>(
-        "SELECT id, track_id, legacy_track_id, is_legacy FROM play_events ORDER BY id",
+    let raw_table_count = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'play_events'",
     )
-    .fetch_all(&pool)
-    .await
-    .unwrap();
-    assert_eq!(legacy_rows, vec![(101, 1, 1, 1), (102, 1, 1, 1)]);
-
-    let api_events: Vec<serde_json::Value> =
-        serde_json::from_str(&app.get("/api/play-events").body).unwrap();
-    assert_eq!(api_events.len(), 2);
-    assert!(api_events.iter().all(|event| {
-        event["track_id"].is_null()
-            && event["track"]["id"].is_null()
-            && event["legacy_track_id"].as_i64() == Some(1)
-            && event["track"]["title"].as_str() == Some("Legacy Title")
-            && event["track"]["path"].as_str() == Some("old.flac")
-    }));
-    assert_eq!(api_events[0]["full_listen"].as_bool(), Some(true));
-    assert_eq!(api_events[1]["full_listen"].as_bool(), Some(false));
-
-    write_tagged_flac(
-        &fixture.music_dir.join("new.flac"),
-        "New Title",
-        &["New Artist"],
-        Some("New Album"),
-        None,
-        Some(1),
-        Some(1),
-        Some(2024),
-        Some("Rock"),
-    );
-    let snapshot_before = music_snapshot(&fixture.music_dir);
-    let response = http_request(app.port, "POST", "/rescan", &[], None).unwrap();
-    assert_eq!(response.status, 303);
-    app.wait_until_scan_completed();
-
-    let audio_url = track_audio_url_for(&app, "New Artist", "New Album", "New Title");
-    let current_track_id = track_id_from_audio_url(&audio_url);
-    assert_eq!(
-        current_track_id, 1,
-        "the fixture must exercise reuse of the legacy numeric Track ID"
-    );
-
-    // A legacy Full Listen for numeric ID 1 must not suppress this new Track's
-    // first Full Listen, nor may the old API rows become attached to it.
-    let new_event_body = format!(
-        r#"{{"track_id":{current_track_id},"event_type":"progress","position_ms":1000000,"duration_ms":500}}"#
-    );
-    let new_event_response = http_post_json(app.port, "/api/play-events", &new_event_body).unwrap();
-    assert_eq!(new_event_response.status, 201);
-    let new_event: serde_json::Value = serde_json::from_str(&new_event_response.body).unwrap();
-    assert_eq!(new_event["track_id"].as_i64(), Some(current_track_id));
-    assert!(new_event["legacy_track_id"].is_null());
-    assert_eq!(new_event["full_listen"].as_bool(), Some(true));
-
-    let api_events: Vec<serde_json::Value> =
-        serde_json::from_str(&app.get("/api/play-events").body).unwrap();
-    assert_eq!(api_events.len(), 3);
-    assert!(
-        api_events
-            .iter()
-            .filter(|event| event["id"].as_i64() <= Some(102))
-            .all(|event| event["track_id"].is_null()
-                && event["track"]["id"].is_null()
-                && event["legacy_track_id"].as_i64() == Some(1))
-    );
-    assert_eq!(
-        api_events
-            .iter()
-            .filter(|event| event["full_listen"].as_bool() == Some(true))
-            .count(),
-        2
-    );
-    let current_rows = sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(*) FROM play_events WHERE is_legacy = 0 AND track_id = ?",
-    )
-    .bind(current_track_id)
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(current_rows, 1);
+    assert_eq!(raw_table_count, 0, "raw Play Event history must be dropped");
+    for table in [
+        "artists",
+        "albums",
+        "tracks",
+        "media_files",
+        "mixes",
+        "mix_tracks",
+        "track_enrichment",
+    ] {
+        let count = sqlx::query_scalar::<_, i64>(&format!("SELECT COUNT(*) FROM {table}"))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 1, "migration must preserve {table}");
+    }
+    let snapshot = sqlx::query_as::<_, (String, String, String)>(
+        "SELECT snapshot_title, snapshot_artist_names, snapshot_album_title          FROM mix_tracks WHERE mix_id = 40",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        snapshot,
+        (
+            "Snapshot Title".to_string(),
+            "Snapshot Artist".to_string(),
+            "Snapshot Album".to_string()
+        )
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, String>(
+            "SELECT analyzer_version FROM track_enrichment WHERE track_id = 1"
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap(),
+        "2.1-beta6-test"
+    );
+    for table in ["playback_sessions", "track_full_listens"] {
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(&format!("SELECT COUNT(*) FROM {table}"))
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            0,
+            "deleted raw callbacks must not be migrated into synthetic Sessions"
+        );
+    }
     pool.close().await;
-
-    assert_eq!(music_snapshot(&fixture.music_dir), snapshot_before);
 }
 
 // ---------------------------------------------------------------------------
@@ -1961,36 +2233,88 @@ async fn track_id_by_title(pool: &sqlx::SqlitePool, title: &str) -> i64 {
         .unwrap()
 }
 
-/// Insert a Play Event with a controlled `recorded_at` timestamp directly into
-/// the database. The Mix eligibility SQL recomputes Full Listens from
-/// `position_ms * 2 >= duration_ms`; the `full_listen` column is left at 0 so
-/// the single-Full-Listen unique index does not constrain fixture setup.
-#[allow(clippy::too_many_arguments)]
-async fn insert_play_event_at(
+/// Insert one qualifying Full Listen with a controlled first-crossing timestamp.
+/// Each fixture row gets its own manual-Track Session and Track Playback.
+async fn insert_full_listen_at(
     pool: &sqlx::SqlitePool,
     user_id: i64,
     track_id: i64,
-    track_title: &str,
-    track_path: &str,
-    event_type: &str,
-    recorded_at: &str,
-    position_ms: i64,
-    duration_ms: i64,
+    crossed_at: &str,
+    listened_ms: i64,
+    reported_duration_ms: i64,
 ) {
+    let track = sqlx::query_as::<_, (String, i64, String, i64, String, String, i64)>(
+        "SELECT t.title, t.album_id, a.title, mf.id, mf.path, \
+            COALESCE((SELECT group_concat(name, ', ') FROM ( \
+              SELECT ar.name AS name FROM track_artists ta \
+              JOIN artists ar ON ar.id = ta.artist_id \
+              WHERE ta.track_id = t.id ORDER BY ta.position, ar.name \
+            )), album_artist.name), t.duration_ms \
+         FROM tracks t \
+         JOIN albums a ON a.id = t.album_id \
+         JOIN artists album_artist ON album_artist.id = a.album_artist_id \
+         JOIN media_files mf ON mf.id = t.preferred_media_file_id AND mf.track_id = t.id \
+         WHERE t.id = ?",
+    )
+    .bind(track_id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let sequence = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) + 1 FROM playback_sessions")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let session_id = format!("fixture-session-{sequence}");
+    let playback_id = format!("fixture-playback-{sequence}");
     sqlx::query(
-        "INSERT INTO play_events \
-         (user_id, track_id, legacy_track_id, track_title, track_path, event_type, \
-          recorded_at, position_ms, duration_ms, full_listen, is_legacy, mix_id) \
-         VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, 0, 0, NULL)",
+        "INSERT INTO playback_sessions ( \
+           user_id, id, selection_kind, selected_track_id, selection_title, \
+           starting_track_id, starting_track_playback_id, starting_track_title, \
+           starting_track_artist_names, started_at, metadata_hash \
+         ) VALUES (?, ?, 'track', ?, ?, ?, ?, ?, ?, ?, 'fixture')",
     )
     .bind(user_id)
+    .bind(&session_id)
     .bind(track_id)
-    .bind(track_title)
-    .bind(track_path)
-    .bind(event_type)
-    .bind(recorded_at)
-    .bind(position_ms)
+    .bind(&track.0)
+    .bind(track_id)
+    .bind(&playback_id)
+    .bind(&track.0)
+    .bind(&track.5)
+    .bind(crossed_at)
+    .execute(pool)
+    .await
+    .unwrap();
+    let duration_ms = if track.6 > 0 {
+        track.6
+    } else {
+        reported_duration_ms
+    };
+    let duration_source = if track.6 > 0 { "library" } else { "client" };
+    sqlx::query(
+        "INSERT INTO track_full_listens ( \
+           user_id, session_id, track_playback_id, track_id, album_id, media_file_id, \
+           track_title, track_artist_names, album_title, media_file_path, \
+           duration_ms, reported_duration_ms, duration_source, listened_ms, position_ms, \
+           crossed_at, request_hash \
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'fixture')",
+    )
+    .bind(user_id)
+    .bind(&session_id)
+    .bind(&playback_id)
+    .bind(track_id)
+    .bind(track.1)
+    .bind(track.3)
+    .bind(&track.0)
+    .bind(&track.5)
+    .bind(&track.2)
+    .bind(&track.4)
     .bind(duration_ms)
+    .bind(reported_duration_ms)
+    .bind(duration_source)
+    .bind(listened_ms)
+    .bind(listened_ms.min(reported_duration_ms))
+    .bind(crossed_at)
     .execute(pool)
     .await
     .unwrap();
@@ -2061,7 +2385,13 @@ async fn mixes_page_renders_four_candidates_and_saves_nothing_before_play() {
 
     // Viewing candidates must not persist anything.
     let pool = app_database(&fixture.data_dir).await;
-    for table in ["mixes", "mix_tracks", "play_events", "track_enrichment"] {
+    for table in [
+        "mixes",
+        "mix_tracks",
+        "playback_sessions",
+        "track_full_listens",
+        "track_enrichment",
+    ] {
         let count = sqlx::query_scalar::<_, i64>(&format!("SELECT COUNT(*) FROM {table}"))
             .fetch_one(&pool)
             .await
@@ -2083,7 +2413,7 @@ async fn mixes_page_renders_four_candidates_and_saves_nothing_before_play() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mix_save_on_started_play_is_idempotent_and_recent_plays_link_the_mix() {
+async fn mix_candidate_save_is_separate_and_mix_plays_are_session_scoped() {
     let fixture = TestFixture::new();
     write_tagged_flac_with_genres(
         &fixture.music_dir.join("alpha.flac"),
@@ -2102,152 +2432,260 @@ async fn mix_save_on_started_play_is_idempotent_and_recent_plays_link_the_mix() 
 
     let app = TestApp::start(&fixture.data_dir, &fixture.music_dir);
     app.wait_until_scan_completed();
-
     let page = app.get("/mixes");
     assert_eq!(page.status, 200);
     let generation_key = mix_generation_key(&page.body, "discovery");
     let discovery_ids = mix_track_ids(&page.body, "discovery");
     assert_eq!(discovery_ids.len(), 2);
-    let track_id = discovery_ids[0];
-
+    let alpha_id = discovery_ids[0];
+    let beta_id = discovery_ids[1];
     let pool = app_database(&fixture.data_dir).await;
 
-    // A `progress` event with an unsaved candidate generation key must neither
-    // save the Mix nor associate the event.
-    let early_progress_body = format!(
-        r#"{{"track_id":{track_id},"event_type":"progress","position_ms":100,"duration_ms":1000,"mix_generation_key":"{generation_key}"}}"#
-    );
-    let early_progress =
-        http_post_json(app.port, "/api/play-events", &early_progress_body).unwrap();
-    assert_eq!(early_progress.status, 201);
-    let early_event: serde_json::Value = serde_json::from_str(&early_progress.body).unwrap();
-    assert!(
-        early_event["mix_id"].is_null(),
-        "progress on an unsaved candidate must not associate"
-    );
-    let mix_count = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM mixes")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert_eq!(mix_count, 0, "progress must not save the candidate");
-
-    // First `started` with the candidate generation key saves the Mix.
-    let first_body = format!(
-        r#"{{"track_id":{track_id},"event_type":"started","position_ms":0,"duration_ms":1000,"mix_generation_key":"{generation_key}"}}"#
-    );
-    let first = http_post_json(app.port, "/api/play-events", &first_body).unwrap();
+    let save_body = serde_json::json!({
+        "generation_key": generation_key,
+        "track_id": alpha_id,
+    })
+    .to_string();
+    let first_save = http_post_json(app.port, "/api/mix-candidates/save", &save_body).unwrap();
+    assert_eq!(first_save.status, 201, "{}", first_save.body);
+    let first_save_json: serde_json::Value = serde_json::from_str(&first_save.body).unwrap();
+    let mix_id = first_save_json["mix_id"].as_i64().unwrap();
+    assert_eq!(first_save_json["created"], true);
     assert_eq!(
-        first.status, 201,
-        "first started should be accepted: {}",
-        first.body
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM mixes")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        1
     );
-    let first_event: serde_json::Value = serde_json::from_str(&first.body).unwrap();
-    let mix_id = first_event["mix_id"]
-        .as_i64()
-        .expect("response should carry mix_id");
-
-    let mix_count = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM mixes")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert_eq!(mix_count, 1);
-    let mix_track_count =
+    assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM mix_tracks WHERE mix_id = ?")
             .bind(mix_id)
             .fetch_one(&pool)
             .await
-            .unwrap();
-    assert_eq!(
-        mix_track_count, 2,
-        "the saved snapshot should contain both candidate Tracks"
+            .unwrap(),
+        2
     );
-    let event_mix_id = sqlx::query_scalar::<_, Option<i64>>(
-        "SELECT mix_id FROM play_events WHERE track_id = ? AND event_type = 'started' ORDER BY id LIMIT 1",
+    for table in ["playback_sessions", "track_full_listens"] {
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(&format!("SELECT COUNT(*) FROM {table}"))
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            0,
+            "saving a Candidate must not create an empty Session or Full Listen"
+        );
+    }
+
+    let retry_save = http_post_json(app.port, "/api/mix-candidates/save", &save_body).unwrap();
+    assert_eq!(retry_save.status, 200, "{}", retry_save.body);
+    let retry_save_json: serde_json::Value = serde_json::from_str(&retry_save.body).unwrap();
+    assert_eq!(retry_save_json["mix_id"].as_i64(), Some(mix_id));
+    assert_eq!(retry_save_json["created"], false);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM mixes")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        1,
+        "Candidate save retries must reuse the immutable Mix"
+    );
+    let bad_save = http_post_json(
+        app.port,
+        "/api/mix-candidates/save",
+        &serde_json::json!({"generation_key": "missing", "track_id": alpha_id}).to_string(),
     )
-    .bind(track_id)
-    .fetch_one(&pool)
-    .await
     .unwrap();
-    assert_eq!(event_mix_id, Some(mix_id));
+    assert_eq!(bad_save.status, 400);
 
-    // Replaying `started` with the same generation key reuses the saved Mix.
-    let second = http_post_json(app.port, "/api/play-events", &first_body).unwrap();
-    assert_eq!(second.status, 201);
-    let second_event: serde_json::Value = serde_json::from_str(&second.body).unwrap();
-    assert_eq!(second_event["mix_id"].as_i64(), Some(mix_id));
-    let mix_count = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM mixes")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert_eq!(mix_count, 1, "replay must not duplicate the saved Mix");
-    let play_event_count = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM play_events")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+    let alpha_body = full_listen_body(
+        alpha_id,
+        "mix",
+        mix_id,
+        alpha_id,
+        "mix-start",
+        "2026-12-25T10:00:00Z",
+        "2026-12-25T10:01:00Z",
+        250,
+        500,
+    );
+    let alpha = put_full_listen(app.port, "mix-session", "mix-start", &alpha_body).unwrap();
+    assert_eq!(alpha.status, 201, "{}", alpha.body);
+    let alpha_json: serde_json::Value = serde_json::from_str(&alpha.body).unwrap();
+    assert_eq!(alpha_json["mix_id"].as_i64(), Some(mix_id));
+    assert_eq!(alpha_json["counts_toward_mix"], true);
+    assert_eq!(alpha_json["is_autoplay"], false);
+
+    let beta_body = full_listen_body(
+        beta_id,
+        "mix",
+        mix_id,
+        alpha_id,
+        "mix-start",
+        "2026-12-25T10:00:00Z",
+        "2026-12-25T10:02:00Z",
+        300,
+        500,
+    );
+    let beta = put_full_listen(app.port, "mix-session", "mix-beta", &beta_body).unwrap();
+    assert_eq!(beta.status, 201, "{}", beta.body);
     assert_eq!(
-        play_event_count, 3,
-        "early progress + two started replays are three distinct Play Events"
+        serde_json::from_str::<serde_json::Value>(&beta.body).unwrap()["counts_toward_mix"],
+        true
     );
+    let alpha_retry = put_full_listen(app.port, "mix-session", "mix-start", &alpha_body).unwrap();
+    assert_eq!(alpha_retry.status, 200);
 
-    // Once the Mix is saved, the generation key is a durable reference:
-    // a `progress` event carrying it associates with the saved Mix.
-    let progress_body = format!(
-        r#"{{"track_id":{track_id},"event_type":"progress","position_ms":100,"duration_ms":1000,"mix_generation_key":"{generation_key}"}}"#
-    );
-    let progress = http_post_json(app.port, "/api/play-events", &progress_body).unwrap();
-    assert_eq!(progress.status, 201);
-    let progress_event: serde_json::Value = serde_json::from_str(&progress.body).unwrap();
+    let stats: serde_json::Value =
+        serde_json::from_str(&app.get(&format!("/api/mixes/{mix_id}/play-stats")).body).unwrap();
     assert_eq!(
-        progress_event["mix_id"].as_i64(),
-        Some(mix_id),
-        "a saved generation key should associate subsequent events"
+        stats["mix_play_count"], 2,
+        "two member Tracks produce Mix +2"
+    );
+    assert_eq!(stats["listened_ms"], 550);
+    assert_eq!(stats["first_mix_play_at"], "2026-12-25T10:01:00.000Z");
+    assert_eq!(stats["last_mix_play_at"], "2026-12-25T10:02:00.000Z");
+
+    // Add a Track after the snapshot. It can be an unrelated post-Mix
+    // recommendation in the same Session, but it is not a member and earns no
+    // Mix Play. The saved snapshot itself remains unchanged.
+    write_tagged_flac_with_genres(
+        &fixture.music_dir.join("gamma.flac"),
+        "Gamma Song",
+        "Gamma Artist",
+        "Gamma Album",
+        &["Electronic"],
+    );
+    let rescan = http_request(app.port, "POST", "/rescan", &[], None).unwrap();
+    assert_eq!(rescan.status, 303);
+    app.wait_until_scan_completed();
+    let gamma_id = track_id_by_title(&pool, "Gamma Song").await;
+    let outside_member_save = http_post_json(
+        app.port,
+        "/api/mix-candidates/save",
+        &serde_json::json!({"generation_key": generation_key, "track_id": gamma_id}).to_string(),
+    )
+    .unwrap();
+    assert_eq!(outside_member_save.status, 400);
+
+    let gamma_body = full_listen_body(
+        gamma_id,
+        "mix",
+        mix_id,
+        alpha_id,
+        "mix-start",
+        "2026-12-25T10:00:00Z",
+        "2026-12-25T10:03:00Z",
+        400,
+        500,
+    );
+    let gamma = put_full_listen(app.port, "mix-session", "mix-gamma", &gamma_body).unwrap();
+    assert_eq!(gamma.status, 201, "{}", gamma.body);
+    let gamma_json: serde_json::Value = serde_json::from_str(&gamma.body).unwrap();
+    assert_eq!(gamma_json["counts_toward_mix"], false);
+    assert_eq!(gamma_json["is_autoplay"], true);
+
+    // The same member Track in a manual-Track Session is an outside listen and
+    // must not inflate the saved Mix either.
+    let outside_body = manual_track_full_listen_body(
+        alpha_id,
+        "outside-playback",
+        "2026-12-25T10:04:00Z",
+        500,
+        500,
+    );
+    let outside = put_full_listen(
+        app.port,
+        "outside-session",
+        "outside-playback",
+        &outside_body,
+    )
+    .unwrap();
+    assert_eq!(outside.status, 201, "{}", outside.body);
+    let outside_json: serde_json::Value = serde_json::from_str(&outside.body).unwrap();
+    assert!(outside_json["mix_id"].is_null());
+    assert_eq!(outside_json["counts_toward_mix"], false);
+
+    let empty_body = full_listen_body(
+        alpha_id,
+        "mix",
+        mix_id,
+        alpha_id,
+        "empty-mix-start",
+        "2026-12-25T10:05:00Z",
+        "2026-12-25T10:05:00Z",
+        100,
+        500,
+    );
+    assert_eq!(
+        put_full_listen(
+            app.port,
+            "empty-mix-session",
+            "empty-mix-start",
+            &empty_body
+        )
+        .unwrap()
+        .status,
+        422
     );
 
-    // A `progress` event carrying the saved mix_id does associate.
-    let linked_body = format!(
-        r#"{{"track_id":{track_id},"event_type":"progress","position_ms":600,"duration_ms":1000,"mix_id":{mix_id}}}"#
+    let stats: serde_json::Value =
+        serde_json::from_str(&app.get(&format!("/api/mixes/{mix_id}/play-stats")).body).unwrap();
+    assert_eq!(
+        stats["mix_play_count"], 2,
+        "outside listens, unrelated recommendations, and retries add no Mix Plays"
     );
-    let linked = http_post_json(app.port, "/api/play-events", &linked_body).unwrap();
-    assert_eq!(linked.status, 201);
-    let linked_event: serde_json::Value = serde_json::from_str(&linked.body).unwrap();
-    assert_eq!(linked_event["mix_id"].as_i64(), Some(mix_id));
-
-    // A mix_id for a Track not in the Mix is rejected.
-    let other_track_id = discovery_ids[1];
-    let bad_body = format!(
-        r#"{{"track_id":{other_track_id},"event_type":"progress","position_ms":0,"duration_ms":1000,"mix_id":999999}}"#
+    assert_eq!(stats["listened_ms"], 550);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM playback_sessions")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        2,
+        "the rejected nonqualifying Mix Session must not be stored"
     );
-    let bad = http_post_json(app.port, "/api/play-events", &bad_body).unwrap();
-    assert_eq!(bad.status, 400);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM track_full_listens")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        4
+    );
 
-    pool.close().await;
+    let sessions: Vec<serde_json::Value> =
+        serde_json::from_str(&app.get("/api/playback-sessions").body).unwrap();
+    assert_eq!(sessions.len(), 2);
+    assert_eq!(sessions[0]["id"], "outside-session");
+    assert_eq!(sessions[1]["id"], "mix-session");
+    let mix_session = &sessions[1];
+    assert_eq!(mix_session["selection"]["kind"], "mix");
+    assert_eq!(mix_session["selection"]["id"].as_i64(), Some(mix_id));
+    assert_eq!(mix_session["starting_track"]["id"].as_i64(), Some(alpha_id));
+    assert_eq!(mix_session["full_listen_count"], 3);
+    assert_eq!(mix_session["autoplay_full_listen_count"], 2);
+    let ordered = mix_session["full_listens"].as_array().unwrap();
+    assert_eq!(ordered.len(), 3);
+    assert_eq!(ordered[0]["track"]["id"].as_i64(), Some(alpha_id));
+    assert_eq!(ordered[1]["track"]["id"].as_i64(), Some(beta_id));
+    assert_eq!(ordered[2]["track"]["id"].as_i64(), Some(gamma_id));
+    assert_eq!(ordered[0]["counts_toward_mix"], true);
+    assert_eq!(ordered[1]["counts_toward_mix"], true);
+    assert_eq!(ordered[2]["counts_toward_mix"], false);
 
-    // Saved Mix detail renders the immutable snapshot.
     let detail = app.get(&format!("/mixes/{mix_id}"));
     assert_eq!(detail.status, 200);
     assert!(detail.body.contains(&format!("Saved Mix #{mix_id}")));
     assert!(detail.body.contains("immutable snapshot"));
-    assert!(detail.body.contains(&generation_key));
+    assert!(detail.body.contains("data-mix-play-count=\"2\""));
     assert!(detail.body.contains("Alpha Song"));
     assert!(detail.body.contains("Beta Song"));
-    assert!(detail.body.contains(&format!("data-mix-id=\"{mix_id}\"")));
-    assert_play_triggers_expose_identity(&detail.body);
-    assert!(detail.body.contains("data-track-artists=\"Alpha Artist\""));
-    assert!(detail.body.contains("data-track-album=\"Alpha Album\""));
-    assert!(detail.body.contains("data-track-artists=\"Beta Artist\""));
-    assert!(detail.body.contains("data-track-album=\"Beta Album\""));
-
-    // Recent Plays shows the events with the Mix link.
+    assert!(!detail.body.contains("Gamma Song"));
     let recent = app.get("/recent");
-    assert_eq!(recent.status, 200);
-    assert!(recent.body.contains("Alpha Song") || recent.body.contains("Beta Song"));
     assert!(recent.body.contains(&format!("/mixes/{mix_id}")));
-
-    // The Mixes page now marks the candidate as saved.
     let page_after = app.get("/mixes");
     assert!(page_after.body.contains(&format!("Saved Mix #{mix_id}")));
-
     assert_eq!(app.get("/mixes/999999").status, 404);
+    pool.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2292,57 +2730,13 @@ async fn mix_eligibility_windows_respect_full_listen_timestamps() {
     let fresh_id = track_id_by_title(&pool, "Fresh Track").await;
 
     // Full Listen 10 days ago: inside both the 30-day and 90-day windows.
-    insert_play_event_at(
-        &pool,
-        user_id,
-        recent_id,
-        "Recent Hit",
-        "recent.flac",
-        "completed",
-        &rfc3339_days_ago(10),
-        600,
-        1000,
-    )
-    .await;
+    insert_full_listen_at(&pool, user_id, recent_id, &rfc3339_days_ago(10), 600, 1000).await;
     // Full Listen 60 days ago: inside 90 days but outside 30 days.
-    insert_play_event_at(
-        &pool,
-        user_id,
-        mid_id,
-        "Mid Hit",
-        "mid.flac",
-        "completed",
-        &rfc3339_days_ago(60),
-        600,
-        1000,
-    )
-    .await;
+    insert_full_listen_at(&pool, user_id, mid_id, &rfc3339_days_ago(60), 600, 1000).await;
     // Full Listen 120 days ago: outside 90 days, so Deep Cuts only.
-    insert_play_event_at(
-        &pool,
-        user_id,
-        old_id,
-        "Old Favorite",
-        "old.flac",
-        "completed",
-        &rfc3339_days_ago(120),
-        600,
-        1000,
-    )
-    .await;
-    // Fresh Track: only a short start (below 50%), so still Discovery-eligible.
-    insert_play_event_at(
-        &pool,
-        user_id,
-        fresh_id,
-        "Fresh Track",
-        "fresh.flac",
-        "started",
-        &rfc3339_days_ago(1),
-        100,
-        1000,
-    )
-    .await;
+    insert_full_listen_at(&pool, user_id, old_id, &rfc3339_days_ago(120), 600, 1000).await;
+    // Fresh Track has only a nonqualifying play. No raw callback or empty
+    // Session is stored, so it remains Discovery-eligible.
     pool.close().await;
 
     // First /mixes call after fixture setup; the candidate cache is cold.
@@ -2404,18 +2798,7 @@ async fn mix_fill_behavior_pads_short_eligible_pools_with_available_tracks() {
     let heard_id = track_id_by_title(&pool, "Track 0").await;
 
     // Only Track 0 gets a Full Listen (10 days ago).
-    insert_play_event_at(
-        &pool,
-        user_id,
-        heard_id,
-        "Track 0",
-        "track0.flac",
-        "completed",
-        &rfc3339_days_ago(10),
-        600,
-        1000,
-    )
-    .await;
+    insert_full_listen_at(&pool, user_id, heard_id, &rfc3339_days_ago(10), 600, 1000).await;
     pool.close().await;
 
     let page = app.get("/mixes");
@@ -2971,7 +3354,7 @@ fn artist_grid_and_headers_render_deterministic_placeholders_and_player_metadata
 }
 
 #[test]
-fn dashboard_recent_preview_is_limited_to_five_plays() {
+fn dashboard_legacy_recent_preview_is_limited_to_five_full_listens() {
     let fixture = TestFixture::new();
     write_tagged_flac(
         &fixture.music_dir.join("track.flac"),
@@ -2989,11 +3372,17 @@ fn dashboard_recent_preview_is_limited_to_five_plays() {
 
     let audio_url = track_audio_url_for(&app, "Artist", "Album", "Track");
     let track_id = track_id_from_audio_url(&audio_url);
-    for _ in 0..7 {
-        let body = format!(
-            "{{\"track_id\":{track_id},\"event_type\":\"started\",\"position_ms\":0,\"duration_ms\":1000}}"
+    for index in 0..7 {
+        let session_id = format!("dashboard-session-{index}");
+        let playback_id = format!("dashboard-playback-{index}");
+        let body = manual_track_full_listen_body(
+            track_id,
+            &playback_id,
+            &format!("2026-12-25T10:00:0{index}Z"),
+            250,
+            500,
         );
-        let response = http_post_json(app.port, "/api/play-events", &body).unwrap();
+        let response = put_full_listen(app.port, &session_id, &playback_id, &body).unwrap();
         assert_eq!(response.status, 201, "{}", response.body);
     }
 
