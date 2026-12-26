@@ -81,7 +81,7 @@ wait_for_scan_completed "$PORT_1"
 
 DASHBOARD="$(curl -fsS "http://127.0.0.1:$PORT_1/")"
 grep -q 'class="dashboard"' <<< "$DASHBOARD"
-grep -q "Recent Plays" <<< "$DASHBOARD"
+grep -q "Recent Sessions" <<< "$DASHBOARD"
 grep -q "Daily Mixes" <<< "$DASHBOARD"
 grep -q "Random Artists" <<< "$DASHBOARD"
 grep -q 'class="sidebar-nav"' <<< "$DASHBOARD"

@@ -198,20 +198,6 @@ pub struct SavedMix {
     pub tracks: Vec<MixTrack>,
 }
 
-#[derive(Clone, Debug)]
-pub struct RecentPlay {
-    pub id: i64,
-    pub track_title: String,
-    pub track_url: String,
-    pub has_track: bool,
-    pub mix_id: Option<i64>,
-    pub mix_label: String,
-    pub mix_url: String,
-    pub has_mix: bool,
-    pub recorded_at: String,
-    pub event_type: String,
-}
-
 #[derive(Debug)]
 pub enum MixError {
     Invalid(String),
@@ -1621,66 +1607,6 @@ pub async fn load_saved_mix(
         mix_play_count,
         tracks,
     }))
-}
-
-/// Temporary flat Full Listen adapter for the pre-#16 server-rendered Recent
-/// templates. New frontend work must consume playback::recent_sessions so the
-/// original manual context and autoplay grouping are retained.
-pub async fn recent_plays(
-    pool: &SqlitePool,
-    user_id: i64,
-    limit: i64,
-) -> Result<Vec<RecentPlay>, MixError> {
-    let rows = sqlx::query_as::<
-        _,
-        (
-            i64,
-            i64,
-            String,
-            String,
-            Option<i64>,
-            Option<String>,
-            Option<String>,
-        ),
-    >(
-        "SELECT fl.id, fl.track_id, fl.track_title, fl.crossed_at, \
-           ps.selected_mix_id, m.mix_type, m.theme \
-         FROM track_full_listens fl \
-         JOIN playback_sessions ps ON ps.user_id = fl.user_id AND ps.id = fl.session_id \
-         LEFT JOIN mixes m ON m.id = ps.selected_mix_id \
-         WHERE fl.user_id = ? \
-         ORDER BY fl.crossed_at DESC, fl.id DESC LIMIT ?",
-    )
-    .bind(user_id)
-    .bind(limit)
-    .fetch_all(pool)
-    .await
-    .map_err(|error| internal(error, "failed to load Recent Full Listens"))?;
-    Ok(rows
-        .into_iter()
-        .map(
-            |(id, track_id, track_title, crossed_at, mix_id, mix_type, theme)| {
-                let mix_label = match (mix_type, theme) {
-                    (Some(kind), Some(theme)) => MixKind::from_str(&kind)
-                        .map(|kind| format!("{} · {}", kind.label(), theme))
-                        .unwrap_or(theme),
-                    _ => String::new(),
-                };
-                RecentPlay {
-                    id,
-                    track_title,
-                    track_url: format!("/tracks/{track_id}"),
-                    has_track: true,
-                    mix_id,
-                    mix_label,
-                    mix_url: mix_id.map(|id| format!("/mixes/{id}")).unwrap_or_default(),
-                    has_mix: mix_id.is_some(),
-                    recorded_at: crossed_at,
-                    event_type: "full_listen".to_string(),
-                }
-            },
-        )
-        .collect())
 }
 
 #[cfg(test)]

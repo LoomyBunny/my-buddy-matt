@@ -111,6 +111,8 @@ Each Session's `full_listens` array is ordered by `crossed_at`, then Full Listen
 
 The single-Session route returns the same Session object or `404`.
 
+The server-rendered `GET /recent` page accepts the same `limit` and opaque `cursor` query parameters and defaults to 25 Sessions. Its **Older Sessions** link passes `next_cursor` unchanged through HTMX; subsequent pages also provide a **Newest Sessions** link. The dashboard previews five Sessions and the Mix page previews twelve, using the same grouped query rather than the flat audit feed. Every surface renders the original manual selection and starting Track, autoplay Full Listen counts, and a native expandable ordered list of qualifying Tracks. Sessions without Full Listens and Track Skips are absent.
+
 ### Flat Full Listen audit feed
 
 ```http

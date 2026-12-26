@@ -528,7 +528,7 @@ def exercise_volume_browser(browser, base_url, counter):
     browser.click(".sidebar-nav a[href='/recent']")
     wait_until(
         lambda: browser.execute("return location.pathname === '/recent'"),
-        "HTMX Recent Plays navigation",
+        "HTMX Recent Sessions navigation",
     )
     assert browser.execute(
         "return window.__originalPlayer === document.getElementById('player')"

@@ -139,3 +139,41 @@ python3 scripts/browser-smoke-test.py
 ```
 
 Set `BIN=/path/to/my-buddy-matt` to test a different binary.
+
+### Artist browser acceptance test
+
+With Firefox, geckodriver, and ffmpeg installed, this focused check boots the
+real binary with temporary fixture-derived Ogg audio and uses headless Firefox
+through WebDriver. It types matching and nonmatching Artist queries, checks
+keyboard focus and the empty state, follows repeated HTMX navigations, and
+verifies Daily Artists stability, restart determinism, rescan recomputation,
+and unchanged SQLite schema. It uses only Python's standard library:
+
+```sh
+python3 scripts/artist-browser-test.py
+```
+
+The debug binary is rebuilt automatically so embedded assets are current. Set
+`SKIP_BUILD=1` to reuse it, or set `BIN`, `FIREFOX`, `GECKODRIVER`, or `FFMPEG`
+to override tool locations.
+
+### Recent Sessions browser acceptance test
+
+With Firefox, geckodriver, and ffmpeg installed, this focused check boots the
+real binary and verifies server-rendered Playback Sessions on `/recent`, the
+dashboard, and Mix pages. It covers manual Track/Album/Mix headers, autoplay
+counts, latest-Full-Listen ordering, keyboard-expandable ordered Full Listens,
+post-context grouping, empty states, dashboard limits and links, HTMX keyset
+pagination beyond 100 Sessions, responsive layouts, and exact-zero volume
+persistence. A real Album playback explicitly skips its starting Track before a
+later auto-played Track earns a Full Listen; the test verifies that only the
+later Track is stored and rendered, with no Track Skip or raw Play Event row.
+It uses only Python's standard library:
+
+```sh
+python3 scripts/recent-browser-test.py
+```
+
+The debug binary is rebuilt automatically so embedded assets are current. Set
+`SKIP_BUILD=1` to reuse it, or set `BIN`, `FIREFOX`, `GECKODRIVER`, or `FFMPEG`
+to override tool locations.
