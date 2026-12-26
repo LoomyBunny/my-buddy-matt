@@ -262,7 +262,7 @@ struct MixPreview {
 struct DashboardTemplate<'a> {
     host_name: &'a str,
     htmx: bool,
-    recent: Vec<mixes::RecentPlay>,
+    recent: Vec<playback::PlaybackSessionResponse>,
     mix_previews: Vec<MixPreview>,
     random_artists: Vec<ArtistCard>,
 }
@@ -422,10 +422,11 @@ async fn dashboard_page(
 ) -> Result<Html<String>, Response> {
     let host = load_host(&state.pool).await?;
 
-    // Recent plays preview (last 5).
-    let recent = mixes::recent_plays(&state.pool, host.id, 5)
+    // Grouped Playback Sessions, not individual Full Listen callbacks.
+    let recent = playback::recent_sessions(&state.pool, host.id, 5, None)
         .await
-        .map_err(mix_error_response)?;
+        .map_err(playback::error_response)?
+        .sessions;
 
     // Preview every Mix kind without generating or saving candidates just to
     // render the dashboard. The full candidates are available at /mixes.
@@ -1259,7 +1260,7 @@ struct MixesTemplate<'a> {
     host_name: &'a str,
     htmx: bool,
     candidates: Vec<mixes::MixCandidate>,
-    recent: Vec<mixes::RecentPlay>,
+    recent: Vec<playback::PlaybackSessionResponse>,
     genre_enabled: bool,
 }
 
@@ -1271,12 +1272,19 @@ struct MixDetailTemplate<'a> {
     mix: mixes::SavedMix,
 }
 
+struct RecentPagination {
+    visible: bool,
+    newest_url: Option<String>,
+    next_url: Option<String>,
+}
+
 #[derive(Template)]
 #[template(path = "recent.html")]
 struct RecentTemplate<'a> {
     host_name: &'a str,
     htmx: bool,
-    recent: Vec<mixes::RecentPlay>,
+    recent: Vec<playback::PlaybackSessionResponse>,
+    pagination: RecentPagination,
 }
 
 async fn mixes_page(
@@ -1300,9 +1308,10 @@ async fn mixes_page(
     )
     .await
     .map_err(mix_error_response)?;
-    let recent = mixes::recent_plays(&state.pool, host.id, 12)
+    let recent = playback::recent_sessions(&state.pool, host.id, 12, None)
         .await
-        .map_err(mix_error_response)?;
+        .map_err(playback::error_response)?
+        .sessions;
     let template = MixesTemplate {
         host_name: &host.display_name,
         htmx: is_htmx(&headers),
@@ -1360,16 +1369,35 @@ async fn mix_detail_page(
 
 async fn recent_page(
     State(state): State<Arc<AppState>>,
+    Query(query): Query<RecentQuery>,
     headers: HeaderMap,
 ) -> Result<Html<String>, Response> {
     let host = load_host(&state.pool).await?;
-    let recent = mixes::recent_plays(&state.pool, host.id, 100)
-        .await
-        .map_err(mix_error_response)?;
+    let page = playback::recent_sessions(
+        &state.pool,
+        host.id,
+        query.limit(),
+        query.cursor.as_deref(),
+    )
+    .await
+    .map_err(playback::error_response)?;
+    let next_url = page.next_cursor.as_ref().map(|cursor| {
+        format!("/recent?limit={}&cursor={cursor}", page.limit)
+    });
+    let newest_url = query
+        .cursor
+        .as_ref()
+        .map(|_| format!("/recent?limit={}", page.limit));
+    let pagination = RecentPagination {
+        visible: next_url.is_some() || newest_url.is_some(),
+        newest_url,
+        next_url,
+    };
     let template = RecentTemplate {
         host_name: &host.display_name,
         htmx: is_htmx(&headers),
-        recent,
+        recent: page.sessions,
+        pagination,
     };
     render_template(&template)
 }

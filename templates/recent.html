@@ -3,11 +3,25 @@
 <nav class="breadcrumbs" aria-label="Breadcrumb">
   <a href="/library" hx-get="/library" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">Library</a>
   <span aria-hidden="true">/</span>
-  <span>Recent Plays</span>
+  <span>Recent Sessions</span>
 </nav>
-<section class="recent-plays">
-  <h2>Recent Plays</h2>
-  <p>Local Full Listens, including the saved Mix associated with playback when one was used.</p>
+<section class="recent-plays" aria-labelledby="recent-page-title">
+  <h2 id="recent-page-title">Recent Sessions</h2>
+  <p>Playback Sessions with Full Listens, grouped under their original manual Track, Album, or Mix selection.</p>
   {% include "recent_list.html" %}
+  {% if pagination.visible %}
+  <nav class="recent-pagination" aria-label="Recent Session pages">
+    {% match pagination.newest_url %}
+    {% when Some with (url) %}
+    <a href="{{ url }}" hx-get="{{ url }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true" rel="first">Newest Sessions</a>
+    {% when None %}
+    {% endmatch %}
+    {% match pagination.next_url %}
+    {% when Some with (url) %}
+    <a href="{{ url }}" hx-get="{{ url }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true" rel="next">Older Sessions</a>
+    {% when None %}
+    {% endmatch %}
+  </nav>
+  {% endif %}
 </section>
 {% endblock %}
