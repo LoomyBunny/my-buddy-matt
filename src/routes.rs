@@ -255,7 +255,6 @@ struct ArtistAlbumsTemplate<'a> {
 
 #[derive(sqlx::FromRow)]
 struct AlbumHeader {
-    id: i64,
     title: String,
     album_artist_id: i64,
     album_artist_name: String,
@@ -777,7 +776,7 @@ async fn album_page(
 ) -> Result<Html<String>, Response> {
     let host = load_host(&state.pool).await?;
     let album = sqlx::query_as::<_, AlbumHeader>(
-        "SELECT a.id, a.title, ar.id AS album_artist_id, ar.name AS album_artist_name \
+        "SELECT a.title, ar.id AS album_artist_id, ar.name AS album_artist_name \
          FROM albums a JOIN artists ar ON ar.id = a.album_artist_id \
          WHERE a.id = ? AND EXISTS ( \
            SELECT 1 FROM tracks t \

@@ -3622,6 +3622,16 @@ fn player_status_markup_and_album_track_triggers_expose_identity() {
         1
     );
 
+    // Integration regression: the player and MusicBrainz page share AlbumHeader,
+    // but only the player template needs the separately supplied album_id.
+    let musicbrainz_page = app.get(&format!("/albums/{album_id}/musicbrainz"));
+    assert_eq!(musicbrainz_page.status, 200, "{}", musicbrainz_page.body);
+    assert!(
+        musicbrainz_page
+            .body
+            .contains("MusicBrainz / Picard pilot: Album flac")
+    );
+
     let album_fragment = http_get_hx(app.port, &album_href).unwrap();
     assert_eq!(album_fragment.status, 200);
     assert_play_triggers_expose_identity(&album_fragment.body);
