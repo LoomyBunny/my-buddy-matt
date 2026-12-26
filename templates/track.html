@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% block content %}
       <nav class="breadcrumbs" aria-label="Breadcrumb">
-        <a href="/" hx-get="/" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">Artists</a>
+        <a href="/artists" hx-get="/artists" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">Artists</a>
         <span aria-hidden="true">/</span>
         <a href="/artists/{{ track.album_artist_id }}" hx-get="/artists/{{ track.album_artist_id }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">{{ track.album_artist_name }}</a>
         <span aria-hidden="true">/</span>
@@ -13,7 +13,7 @@
         <h2>{{ track.title }}</h2>
         {% if available %}
         <p class="track-actions">
-          <button type="button" class="track-play" data-play-track data-track-id="{{ track.id }}" data-track-url="/tracks/{{ track.id }}/audio" data-track-title="{{ track.title }}" data-track-duration-ms="{{ track.duration_ms }}">Play Track</button>
+          <button type="button" class="track-play" data-play-track data-track-id="{{ track.id }}" data-track-url="/tracks/{{ track.id }}/audio" data-track-title="{{ track.title }}" data-track-duration-ms="{{ track.duration_ms }}" data-album-placeholder="{{ album_placeholder_svg }}">Play Track</button>
         </p>
         {% else %}
         <p class="empty-note">No Media Files are currently available for this retained Track.</p>

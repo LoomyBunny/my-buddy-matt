@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="albums-page" aria-labelledby="albums-page-title">
+  <div class="section-header">
+    <h2 id="albums-page-title">Albums</h2>
+  </div>
+  {% if albums.is_empty() %}
+  <p class="empty-note">No Albums in your Library yet. <a href="/library" hx-get="/library" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">Scan your Library</a> to get started.</p>
+  {% else %}
+  <ul class="album-list">
+    {% for album in albums %}
+    <li>
+      <a href="/albums/{{ album.id }}" hx-get="/albums/{{ album.id }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">{{ album.title }}</a>
+      <span class="list-meta">{{ album.album_artist_name }} &middot; {{ album.track_count }} Tracks</span>
+    </li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+</section>
+{% endblock %}

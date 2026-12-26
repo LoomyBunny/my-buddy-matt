@@ -1,0 +1,66 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="dashboard">
+  <section class="dashboard-section dashboard-recent" aria-labelledby="recent-title">
+    <div class="section-header">
+      <h2 id="recent-title">Recent Plays</h2>
+      <a href="/recent" hx-get="/recent" hx-target="#content" hx-swap="outerHTML" hx-push-url="true" class="view-all">View all</a>
+    </div>
+    {% if recent.is_empty() %}
+    <p class="empty-note">No Recent Plays yet. Play a Track or a Mix to begin local listening history.</p>
+    {% else %}
+    <ol class="recent-list dashboard-recent-list">
+      {% for play in recent %}
+      <li data-play-id="{{ play.id }}">
+        <span class="recent-event">{{ play.event_type }}</span>
+        {% if play.has_track %}
+        <a href="{{ play.track_url }}" hx-get="{{ play.track_url }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">{{ play.track_title }}</a>
+        {% else %}
+        <span>{{ play.track_title }} (legacy Track)</span>
+        {% endif %}
+        {% if play.has_mix %}
+        &middot; <a href="{{ play.mix_url }}" hx-get="{{ play.mix_url }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">{{ play.mix_label }}</a>
+        {% endif %}
+        <time datetime="{{ play.recorded_at }}">{{ play.recorded_at }}</time>
+      </li>
+      {% endfor %}
+    </ol>
+    {% endif %}
+  </section>
+
+  <section class="dashboard-section dashboard-mixes" aria-labelledby="mixes-title">
+    <div class="section-header">
+      <h2 id="mixes-title">Daily Mixes</h2>
+      <a href="/mixes" hx-get="/mixes" hx-target="#content" hx-swap="outerHTML" hx-push-url="true" class="view-all">View all</a>
+    </div>
+    <div class="mix-preview-grid">
+      {% for mix in mix_previews %}
+      <a href="{{ mix.url }}" hx-get="{{ mix.url }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true" class="mix-preview-card" data-mix-kind="{{ mix.kind.as_str() }}">
+        <h3>{{ mix.kind_label }}</h3>
+        <p class="mix-preview-desc">{{ mix.description }}</p>
+        <span class="mix-preview-count">View Mix</span>
+      </a>
+      {% endfor %}
+    </div>
+  </section>
+
+  <section class="dashboard-section dashboard-artists" aria-labelledby="random-artists-title">
+    <div class="section-header">
+      <h2 id="random-artists-title">Random Artists</h2>
+      <a href="/artists" hx-get="/artists" hx-target="#content" hx-swap="outerHTML" hx-push-url="true" class="view-all">View all</a>
+    </div>
+    {% if random_artists.is_empty() %}
+    <p class="empty-note">No Artists in your Library yet.</p>
+    {% else %}
+    <div class="artist-card-grid dashboard-artist-grid">
+      {% for artist in random_artists %}
+      <a href="/artists/{{ artist.id }}" hx-get="/artists/{{ artist.id }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true" class="artist-card">
+        <div class="artist-card-image">{{ artist.placeholder_svg|safe }}</div>
+        <span class="artist-card-name">{{ artist.name }}</span>
+      </a>
+      {% endfor %}
+    </div>
+    {% endif %}
+  </section>
+</div>
+{% endblock %}

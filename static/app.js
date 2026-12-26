@@ -7,6 +7,160 @@
   var timeLabel = document.getElementById("player-time");
   var seek = document.getElementById("player-seek");
   var errorLabel = document.getElementById("player-error");
+  var thumbnail = document.getElementById("player-thumbnail");
+  var navToggle = document.getElementById("nav-toggle");
+  var sidebar = document.getElementById("sidebar");
+  var sidebarOverlay = document.getElementById("sidebar-overlay");
+
+  // Play buttons carry SVG rendered by Rust. This keeps Unicode initials,
+  // hashing, escaping, and colors identical in every placeholder placement.
+  function updateThumbnail(albumPlaceholder) {
+    if (thumbnail) {
+      thumbnail.innerHTML = albumPlaceholder || "";
+    }
+  }
+
+  var mobileNavigation = window.matchMedia("(max-width: 700px)");
+
+  function setNavigationOpen(open) {
+    if (!navToggle || !sidebar) {
+      return;
+    }
+    var wasOpen = document.body.classList.contains("nav-open");
+    var shouldOpen = mobileNavigation.matches && open;
+    if (!shouldOpen && wasOpen && mobileNavigation.matches && sidebar.contains(document.activeElement)) {
+      navToggle.focus();
+    }
+
+    document.body.classList.toggle("nav-open", shouldOpen);
+    navToggle.setAttribute("aria-expanded", shouldOpen ? "true" : "false");
+    navToggle.setAttribute("aria-label", shouldOpen ? "Close navigation" : "Open navigation");
+    if (sidebarOverlay) {
+      sidebarOverlay.hidden = !shouldOpen;
+    }
+
+    if (mobileNavigation.matches && !shouldOpen) {
+      sidebar.setAttribute("aria-hidden", "true");
+      sidebar.setAttribute("inert", "");
+    } else {
+      sidebar.removeAttribute("aria-hidden");
+      sidebar.removeAttribute("inert");
+    }
+
+    if (shouldOpen && !wasOpen) {
+      var firstLink = sidebar.querySelector("a[href]");
+      if (firstLink) {
+        firstLink.focus();
+      }
+    }
+  }
+
+  function syncNavigationViewport() {
+    setNavigationOpen(false);
+  }
+
+  if (typeof mobileNavigation.addEventListener === "function") {
+    mobileNavigation.addEventListener("change", syncNavigationViewport);
+  } else {
+    mobileNavigation.addListener(syncNavigationViewport);
+  }
+  syncNavigationViewport();
+
+  function syncActiveNavigation() {
+    var path = window.location.pathname;
+    var section = "home";
+    if (path.indexOf("/library") === 0) {
+      section = "library";
+    } else if (path.indexOf("/mixes") === 0) {
+      section = "mixes";
+    } else if (path.indexOf("/recent") === 0) {
+      section = "recent";
+    } else if (path.indexOf("/artists") === 0 || path.indexOf("/tracks") === 0) {
+      section = "artists";
+    } else if (path.indexOf("/albums") === 0) {
+      section = "albums";
+    }
+    document.querySelectorAll("[data-nav]").forEach(function (link) {
+      var active = link.getAttribute("data-nav") === section;
+      link.classList.toggle("active", active);
+      if (active) {
+        link.setAttribute("aria-current", "page");
+      } else {
+        link.removeAttribute("aria-current");
+      }
+    });
+  }
+
+  function filterArtistCards(input) {
+    var query = input.value.trim().toLowerCase();
+    var cards = document.querySelectorAll("#artist-grid .artist-card");
+    var visible = 0;
+    cards.forEach(function (card) {
+      var name = (card.getAttribute("data-artist-name") || card.textContent).toLowerCase();
+      var matches = name.indexOf(query) !== -1;
+      card.hidden = !matches;
+      if (matches) {
+        visible += 1;
+      }
+    });
+    var emptyMessage = document.getElementById("artist-search-empty");
+    if (emptyMessage) {
+      emptyMessage.hidden = visible !== 0;
+    }
+  }
+
+  if (navToggle) {
+    navToggle.addEventListener("click", function () {
+      setNavigationOpen(!document.body.classList.contains("nav-open"));
+    });
+  }
+  if (sidebarOverlay) {
+    sidebarOverlay.addEventListener("click", function () {
+      setNavigationOpen(false);
+      if (navToggle) {
+        navToggle.focus();
+      }
+    });
+  }
+  document.addEventListener("keydown", function (event) {
+    var isOpen = document.body.classList.contains("nav-open");
+    if (event.key === "Escape" && isOpen) {
+      event.preventDefault();
+      setNavigationOpen(false);
+      if (navToggle) {
+        navToggle.focus();
+      }
+      return;
+    }
+    if (event.key !== "Tab" || !isOpen || !sidebar) {
+      return;
+    }
+
+    var focusable = sidebar.querySelectorAll("a[href], button:not([disabled])");
+    var first = focusable[0];
+    var last = focusable[focusable.length - 1];
+    if (!first || !last) {
+      return;
+    }
+    if (event.shiftKey && (document.activeElement === first || !sidebar.contains(document.activeElement))) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && (document.activeElement === last || !sidebar.contains(document.activeElement))) {
+      event.preventDefault();
+      first.focus();
+    }
+  });
+  document.addEventListener("click", function (event) {
+    var link = event.target.closest ? event.target.closest(".sidebar a") : null;
+    if (link) {
+      setNavigationOpen(false);
+    }
+  });
+  document.addEventListener("input", function (event) {
+    if (event.target.id === "artist-search") {
+      filterArtistCards(event.target);
+    }
+  });
 
   var scanDetailsOpen = false;
   var scanDismissed = false;
@@ -47,9 +201,16 @@
 
   document.addEventListener("htmx:afterSwap", function () {
     syncScanPanel(document.getElementById("scan-status"));
+    syncActiveNavigation();
+  });
+  document.addEventListener("htmx:pushedIntoHistory", syncActiveNavigation);
+  window.addEventListener("popstate", function () {
+    setNavigationOpen(false);
+    syncActiveNavigation();
   });
 
   syncScanPanel(document.getElementById("scan-status"));
+  syncActiveNavigation();
 
   if (!audio || !toggle) {
     return;
@@ -257,6 +418,7 @@
         trackLabel.textContent = currentTitle;
       }
       clearError();
+      updateThumbnail("");
     }
 
     updateProgress();
@@ -308,7 +470,7 @@
     }
   }
 
-  function playTrack(url, title, trackId, durationMs, mixGenerationKey, mixId) {
+  function playTrack(url, title, trackId, durationMs, albumPlaceholder, mixGenerationKey, mixId) {
     var previousTrack = currentTrack;
     if (previousTrack && startedEmitted && !completedEmitted) {
       if (audio.ended) {
@@ -343,6 +505,7 @@
       mixId: Number(mixId) > 0 ? Number(mixId) : null,
     };
     currentTitle = currentTrack.title;
+    updateThumbnail(albumPlaceholder);
     resetPlaybackFlags();
     seeking = false;
     clearError();
@@ -379,6 +542,7 @@
       trigger.getAttribute("data-track-title"),
       trigger.getAttribute("data-track-id"),
       trigger.getAttribute("data-track-duration-ms"),
+      trigger.getAttribute("data-album-placeholder"),
       trigger.getAttribute("data-mix-generation-key"),
       trigger.getAttribute("data-mix-id")
     );

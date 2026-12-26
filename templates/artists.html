@@ -1,0 +1,28 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="artists-page" aria-labelledby="artists-page-title">
+  <div class="section-header">
+    <h2 id="artists-page-title">Artists</h2>
+  </div>
+  {% if !artists.is_empty() %}
+  <div class="search-box">
+    <label for="artist-search">Search Artists</label>
+    <input type="search" id="artist-search" placeholder="Filter by name..." autocomplete="off">
+  </div>
+  {% endif %}
+  {% if artists.is_empty() %}
+  <p class="empty-note">No Artists in your Library yet. <a href="/library" hx-get="/library" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">Scan your Library</a> to get started.</p>
+  {% else %}
+  <div class="artist-card-grid" id="artist-grid">
+    {% for artist in artists %}
+    <a href="/artists/{{ artist.id }}" hx-get="/artists/{{ artist.id }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true" class="artist-card" data-artist-name="{{ artist.name }}">
+      <div class="artist-card-image">{{ artist.placeholder_svg|safe }}</div>
+      <span class="artist-card-name">{{ artist.name }}</span>
+      <span class="artist-card-meta">{{ artist.album_count }} Albums &middot; {{ artist.track_count }} Tracks</span>
+    </a>
+    {% endfor %}
+  </div>
+  <p class="empty-note" id="artist-search-empty" role="status" aria-live="polite" hidden>No Artists match your filter.</p>
+  {% endif %}
+</section>
+{% endblock %}

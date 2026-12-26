@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% block content %}
 <nav class="breadcrumbs" aria-label="Breadcrumb">
-  <a href="/" hx-get="/" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">Library</a>
+  <a href="/library" hx-get="/library" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">Library</a>
   <span aria-hidden="true">/</span>
   <span>Daily Mixes</span>
 </nav>
@@ -48,6 +48,7 @@
           data-track-url="{{ track.track_url }}"
           data-track-title="{{ track.title }}"
           data-track-duration-ms="{{ track.duration_ms }}"
+          data-album-placeholder="{{ track.album_placeholder_svg() }}"
           data-mix-generation-key="{{ candidate.generation_key }}">Play</button>
         <a href="/tracks/{{ track.id }}" hx-get="/tracks/{{ track.id }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">{{ track.title }}</a>
         <span class="track-meta">{{ track.artist_names }} · {{ track.album_title }} · {{ track.duration_display }}</span>
