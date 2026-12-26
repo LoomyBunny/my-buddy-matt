@@ -254,6 +254,12 @@
       position_ms: Math.max(0, Math.round(Number.isFinite(positionMs) ? positionMs : 0)),
       duration_ms: Math.max(0, Math.round(Number.isFinite(total) ? total : 0)),
     };
+    if (track.mixGenerationKey) {
+      payload.mix_generation_key = track.mixGenerationKey;
+    }
+    if (Number.isFinite(track.mixId) && track.mixId > 0) {
+      payload.mix_id = track.mixId;
+    }
     fetch("/api/play-events", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -450,7 +456,7 @@
     }
   }
 
-  function playTrack(url, title, trackId, durationMs) {
+  function playTrack(url, title, trackId, durationMs, mixGenerationKey, mixId) {
     var previousTrack = currentTrack;
     if (previousTrack && startedEmitted && !completedEmitted) {
       if (audio.ended) {
@@ -481,6 +487,8 @@
       url: url,
       title: title || "Track",
       durationMs: Number.isFinite(total) && total >= 0 ? total : 0,
+      mixGenerationKey: mixGenerationKey || null,
+      mixId: Number(mixId) > 0 ? Number(mixId) : null,
     };
     currentTitle = currentTrack.title;
     resetPlaybackFlags();
@@ -518,7 +526,9 @@
       url,
       trigger.getAttribute("data-track-title"),
       trigger.getAttribute("data-track-id"),
-      trigger.getAttribute("data-track-duration-ms")
+      trigger.getAttribute("data-track-duration-ms"),
+      trigger.getAttribute("data-mix-generation-key"),
+      trigger.getAttribute("data-mix-id")
     );
   });
 

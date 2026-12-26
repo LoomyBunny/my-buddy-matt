@@ -1,0 +1,1410 @@
+use std::collections::HashMap;
+use std::fmt::{Display, Formatter};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::Result;
+use chrono::{DateTime, Duration, Local, SecondsFormat, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sqlx::{Sqlite, SqlitePool, Transaction};
+
+use crate::library::normalize_component;
+
+const DEFAULT_MIX_SIZE: usize = 25;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum MixKind {
+    Popular30,
+    Popular90,
+    DeepCuts,
+    Discovery,
+}
+
+impl MixKind {
+    pub const ALL: [MixKind; 4] = [
+        MixKind::Popular30,
+        MixKind::Popular90,
+        MixKind::DeepCuts,
+        MixKind::Discovery,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Popular30 => "popular_30",
+            Self::Popular90 => "popular_90",
+            Self::DeepCuts => "deep_cuts",
+            Self::Discovery => "discovery",
+        }
+    }
+
+    pub fn from_str(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.as_str() == value)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Popular30 => "Popular · last 30 days",
+            Self::Popular90 => "Popular · last 90 days",
+            Self::DeepCuts => "Deep Cuts · unheard for 90+ days",
+            Self::Discovery => "Discovery · no Full Listen yet",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Popular30 => "Tracks with a local Full Listen in the last 30 days.",
+            Self::Popular90 => "Tracks with a local Full Listen in the last 90 days.",
+            Self::DeepCuts => "Previously heard Tracks with no Full Listen in the last 90 days.",
+            Self::Discovery => {
+                "Available Tracks with no qualifying Full Listen yet; short starts and skips remain eligible."
+            }
+        }
+    }
+
+    pub fn eligibility(self) -> &'static str {
+        match self {
+            Self::Popular30 => "full_listen_count_30 > 0",
+            Self::Popular90 => "full_listen_count_90 > 0",
+            Self::DeepCuts => "full_listen_count_all > 0 AND full_listen_count_90 = 0",
+            Self::Discovery => "full_listen_count_all = 0",
+        }
+    }
+
+    fn order(self) -> usize {
+        match self {
+            Self::Popular30 => 0,
+            Self::Popular90 => 1,
+            Self::DeepCuts => 2,
+            Self::Discovery => 3,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MixWeights {
+    pub genre: f64,
+    pub history: f64,
+    pub sonic: f64,
+    pub diversity: f64,
+}
+
+impl Default for MixWeights {
+    fn default() -> Self {
+        Self {
+            genre: 0.45,
+            history: 0.35,
+            sonic: 0.15,
+            diversity: 0.05,
+        }
+    }
+}
+
+impl MixWeights {
+    pub fn from_env() -> Self {
+        let defaults = Self::default();
+        Self {
+            genre: env_weight("MIX_GENRE_WEIGHT", defaults.genre),
+            history: env_weight("MIX_HISTORY_WEIGHT", defaults.history),
+            sonic: env_weight("MIX_SONIC_WEIGHT", defaults.sonic),
+            diversity: env_weight("MIX_DIVERSITY_WEIGHT", defaults.diversity),
+        }
+    }
+}
+
+fn env_weight(name: &str, default: f64) -> f64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.parse::<f64>().ok())
+        .filter(|value| value.is_finite() && *value >= 0.0)
+        .unwrap_or(default)
+}
+
+fn mix_size() -> usize {
+    std::env::var("MIX_SIZE")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(DEFAULT_MIX_SIZE)
+}
+
+#[derive(Clone, Debug)]
+pub struct MixTrack {
+    pub id: i64,
+    pub title: String,
+    pub artist_names: String,
+    pub album_id: i64,
+    pub album_title: String,
+    pub duration_ms: i64,
+    pub duration_display: String,
+    pub genres_display: String,
+    pub bpm_display: String,
+    pub key_display: String,
+    pub energy_display: String,
+    pub lufs_display: String,
+    pub score: f64,
+    pub score_display: String,
+    pub track_url: String,
+    pub(crate) artist_ids: Vec<i64>,
+    pub(crate) genres: Vec<String>,
+    pub(crate) genre_scores: HashMap<String, f64>,
+    pub(crate) bpm: Option<f64>,
+    pub(crate) musical_key: Option<String>,
+    pub(crate) energy: Option<f64>,
+    pub(crate) lufs: Option<f64>,
+    pub(crate) all_full_listens: i64,
+    pub(crate) full_listens_30: i64,
+    pub(crate) full_listens_90: i64,
+    pub(crate) last_full_listen: Option<String>,
+    pub(crate) base_score: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct MixCandidate {
+    pub generation_key: String,
+    pub kind: MixKind,
+    pub kind_label: String,
+    pub description: String,
+    pub theme: String,
+    pub day: String,
+    pub tracks: Vec<MixTrack>,
+    pub selection_inputs_json: String,
+    pub weights_json: String,
+    pub saved_mix_id: Option<i64>,
+    pub saved_url: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct SavedMix {
+    pub id: i64,
+    pub generation_key: String,
+    pub kind_label: String,
+    pub theme: String,
+    pub created_at: String,
+    pub selection_inputs_json: String,
+    pub weights_json: String,
+    pub tracks: Vec<MixTrack>,
+}
+
+#[derive(Clone, Debug)]
+pub struct RecentPlay {
+    pub id: i64,
+    pub track_title: String,
+    pub track_url: String,
+    pub has_track: bool,
+    pub mix_id: Option<i64>,
+    pub mix_label: String,
+    pub mix_url: String,
+    pub has_mix: bool,
+    pub recorded_at: String,
+    pub event_type: String,
+}
+
+#[derive(Debug)]
+pub enum MixError {
+    Invalid(String),
+    Internal(anyhow::Error),
+}
+
+impl Display for MixError {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid(message) => formatter.write_str(message),
+            Self::Internal(error) => write!(formatter, "{error:#}"),
+        }
+    }
+}
+
+impl std::error::Error for MixError {}
+
+fn invalid(message: impl Into<String>) -> MixError {
+    MixError::Invalid(message.into())
+}
+
+fn internal<E>(error: E, context: &'static str) -> MixError
+where
+    E: std::error::Error + Send + Sync + 'static,
+{
+    MixError::Internal(anyhow::Error::new(error).context(context))
+}
+
+#[derive(Debug)]
+struct CacheInner {
+    day: String,
+    genre_enabled: bool,
+    candidates: HashMap<String, MixCandidate>,
+}
+
+#[derive(Debug)]
+pub struct MixCache {
+    inner: Mutex<CacheInner>,
+    next_id: AtomicU64,
+}
+
+impl MixCache {
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(CacheInner {
+                day: String::new(),
+                genre_enabled: true,
+                candidates: HashMap::new(),
+            }),
+            next_id: AtomicU64::new(0),
+        }
+    }
+
+    fn valid(&self, day: &str, genre_enabled: bool) -> Option<Vec<MixCandidate>> {
+        let inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        if inner.day != day || inner.genre_enabled != genre_enabled {
+            return None;
+        }
+        let mut candidates = inner.candidates.values().cloned().collect::<Vec<_>>();
+        candidates.sort_by_key(|candidate| candidate.kind.order());
+        Some(candidates)
+    }
+
+    fn replace(&self, day: String, genre_enabled: bool, candidates: Vec<MixCandidate>) {
+        let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        inner.day = day;
+        inner.genre_enabled = genre_enabled;
+        inner.candidates = candidates
+            .into_iter()
+            .map(|candidate| (candidate.generation_key.clone(), candidate))
+            .collect();
+    }
+
+    pub(crate) fn get(&self, generation_key: &str) -> Option<MixCandidate> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .candidates
+            .get(generation_key)
+            .cloned()
+    }
+
+    pub(crate) fn mark_saved(&self, generation_key: &str, mix_id: i64) {
+        let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(candidate) = inner.candidates.get_mut(generation_key) {
+            candidate.saved_mix_id = Some(mix_id);
+            candidate.saved_url = format!("/mixes/{mix_id}");
+        }
+    }
+
+    fn next_generation_key(&self, day: &str, kind: MixKind) -> String {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let counter = self.next_id.fetch_add(1, Ordering::Relaxed);
+        format!(
+            "{day}:{}:{nanos}:{counter}:{}",
+            kind.as_str(),
+            std::process::id()
+        )
+    }
+}
+
+#[derive(Debug, sqlx::FromRow)]
+struct CandidateRow {
+    id: i64,
+    title: String,
+    duration_ms: i64,
+    album_id: i64,
+    album_title: String,
+    album_artist_id: i64,
+    album_artist_name: String,
+    legacy_genre: Option<String>,
+    bpm: Option<f64>,
+    musical_key: Option<String>,
+    energy: Option<f64>,
+    lufs: Option<f64>,
+    genre_scores_json: Option<String>,
+    all_full_listens: i64,
+    full_listens_30: i64,
+    full_listens_90: i64,
+    last_full_listen: Option<String>,
+    saved_score: Option<f64>,
+}
+
+#[derive(Default, Clone)]
+struct Relations {
+    artist_names: Vec<String>,
+    artist_ids: Vec<i64>,
+    genres: Vec<String>,
+}
+
+#[derive(Clone)]
+struct GenreProfile {
+    theme: String,
+    weights: HashMap<String, f64>,
+}
+
+#[derive(Clone)]
+struct ScoredTrack {
+    track: MixTrack,
+    base: f64,
+}
+
+pub async fn daily_candidates(
+    pool: &SqlitePool,
+    cache: &MixCache,
+    user_id: i64,
+    weights: &MixWeights,
+    genre_enabled: bool,
+    refresh: bool,
+) -> Result<Vec<MixCandidate>, MixError> {
+    let day = Local::now().date_naive().to_string();
+    if !refresh && let Some(candidates) = cache.valid(&day, genre_enabled) {
+        return Ok(candidates);
+    }
+
+    let mut candidates = Vec::with_capacity(MixKind::ALL.len());
+    for kind in MixKind::ALL {
+        let candidate =
+            generate_candidate(pool, cache, user_id, weights, genre_enabled, &day, kind).await?;
+        candidates.push(candidate);
+    }
+    cache.replace(day, genre_enabled, candidates);
+    Ok(cache
+        .valid(&Local::now().date_naive().to_string(), genre_enabled)
+        .unwrap_or_default())
+}
+
+async fn generate_candidate(
+    pool: &SqlitePool,
+    cache: &MixCache,
+    user_id: i64,
+    weights: &MixWeights,
+    genre_enabled: bool,
+    day: &str,
+    kind: MixKind,
+) -> Result<MixCandidate, MixError> {
+    let now = Utc::now();
+    let cutoff_30 = (now - Duration::days(30)).to_rfc3339_opts(SecondsFormat::Millis, true);
+    let cutoff_90 = (now - Duration::days(90)).to_rfc3339_opts(SecondsFormat::Millis, true);
+
+    // Load all available tracks, filter by eligibility in Rust so the
+    // combined ranking score can influence pool membership.
+    let all_rows = load_candidate_rows(pool, user_id, &cutoff_30, &cutoff_90).await?;
+    let eligible_rows = all_rows
+        .into_iter()
+        .filter(|row| is_eligible(row, kind))
+        .collect::<Vec<_>>();
+    let candidate_pool_size = eligible_rows.len();
+
+    let eligible_tracks = tracks_from_rows(pool, eligible_rows).await?;
+    let profile = load_genre_profile(
+        pool,
+        user_id,
+        kind,
+        &cutoff_30,
+        &cutoff_90,
+        &eligible_tracks,
+    )
+    .await?;
+    let mut tracks = rank_tracks(eligible_tracks, &profile, kind, weights, genre_enabled, now);
+
+    // Fill remaining slots with any available tracks not already selected,
+    // so a Mix always tries to reach MIX_SIZE even when local listening
+    // history does not cover enough eligible tracks.
+    let target_size = mix_size();
+    if tracks.len() < target_size {
+        let exclude_ids = tracks.iter().map(|t| t.id).collect::<Vec<_>>();
+        let fill_count = target_size - tracks.len();
+        let fill_rows = load_fill_rows(
+            pool,
+            user_id,
+            &cutoff_30,
+            &cutoff_90,
+            &exclude_ids,
+            fill_count,
+        )
+        .await?;
+        let fill_tracks = tracks_from_rows(pool, fill_rows).await?;
+        tracks.extend(fill_tracks);
+    }
+
+    let generation_key = cache.next_generation_key(day, kind);
+    let analyzer_versions = load_analyzer_versions(pool).await?;
+    let selection_inputs = json!({
+        "day": day,
+        "kind": kind.as_str(),
+        "theme": profile.theme,
+        "eligibility": kind.eligibility(),
+        "candidate_pool_size": candidate_pool_size,
+        "genre_enabled": genre_enabled,
+        "genre_profile": profile.weights,
+        "weights": weights,
+        "sonic": {
+            "fields": ["bpm", "musical_key", "energy", "lufs"],
+            "missing_value_policy": "neutral (0.5), never exclusionary",
+            "ordering": "greedy adjacent transition score with Artist/Album penalties",
+            "analyzer_versions": analyzer_versions,
+        },
+        "generated_at": now.to_rfc3339_opts(SecondsFormat::Millis, true),
+    });
+    let selection_inputs_json = serde_json::to_string(&selection_inputs)
+        .map_err(|error| internal(error, "failed to serialize Mix selection inputs"))?;
+    let weights_json = serde_json::to_string(weights)
+        .map_err(|error| internal(error, "failed to serialize Mix weights"))?;
+
+    Ok(MixCandidate {
+        generation_key,
+        kind,
+        kind_label: kind.label().to_string(),
+        description: kind.description().to_string(),
+        theme: profile.theme,
+        day: day.to_string(),
+        tracks,
+        selection_inputs_json,
+        weights_json,
+        saved_mix_id: None,
+        saved_url: String::new(),
+    })
+}
+
+/// Load all available Tracks with their play stats, without eligibility
+/// filtering or LIMIT. Eligibility, ranking, pool truncation, and fill
+/// behaviour are all applied in Rust so the combined score can influence
+/// pool membership and genre-on/off comparisons see the same track pool.
+async fn load_candidate_rows(
+    pool: &SqlitePool,
+    user_id: i64,
+    cutoff_30: &str,
+    cutoff_90: &str,
+) -> Result<Vec<CandidateRow>, MixError> {
+    let sql = "WITH play_stats AS (\
+           SELECT track_id, \
+             SUM(CASE WHEN duration_ms > 0 AND position_ms * 2 >= duration_ms THEN 1 ELSE 0 END) AS all_full_listens, \
+             SUM(CASE WHEN duration_ms > 0 AND position_ms * 2 >= duration_ms AND recorded_at >= ? THEN 1 ELSE 0 END) AS full_listens_30, \
+             SUM(CASE WHEN duration_ms > 0 AND position_ms * 2 >= duration_ms AND recorded_at >= ? THEN 1 ELSE 0 END) AS full_listens_90, \
+             MAX(CASE WHEN duration_ms > 0 AND position_ms * 2 >= duration_ms THEN recorded_at END) AS last_full_listen \
+           FROM play_events \
+           WHERE user_id = ? AND is_legacy = 0 \
+           GROUP BY track_id\
+         ) \
+         SELECT t.id, t.title, t.duration_ms, t.album_id, a.title AS album_title, \
+           ar.id AS album_artist_id, ar.name AS album_artist_name, t.genre AS legacy_genre, \
+           e.bpm, e.musical_key, e.energy, e.lufs, e.genre_scores_json, \
+           COALESCE(ps.all_full_listens, 0) AS all_full_listens, \
+           COALESCE(ps.full_listens_30, 0) AS full_listens_30, \
+           COALESCE(ps.full_listens_90, 0) AS full_listens_90, \
+           ps.last_full_listen, NULL AS saved_score \
+         FROM tracks t \
+         JOIN albums a ON a.id = t.album_id \
+         JOIN artists ar ON ar.id = a.album_artist_id \
+         JOIN media_files preferred ON preferred.id = t.preferred_media_file_id AND preferred.track_id = t.id \
+         LEFT JOIN play_stats ps ON ps.track_id = t.id \
+         LEFT JOIN track_enrichment e ON e.track_id = t.id \
+           AND e.source_media_file_id = t.preferred_media_file_id \
+         ORDER BY t.id";
+    sqlx::query_as::<_, CandidateRow>(sql)
+        .bind(cutoff_30)
+        .bind(cutoff_90)
+        .bind(user_id)
+        .fetch_all(pool)
+        .await
+        .map_err(|error| internal(error, "failed to load Mix candidates"))
+}
+
+/// Check whether a track meets the eligibility rule for a Mix kind.
+/// Operates on the raw play-stat counts from CandidateRow.
+fn is_eligible(row: &CandidateRow, kind: MixKind) -> bool {
+    match kind {
+        MixKind::Popular30 => row.full_listens_30 > 0,
+        MixKind::Popular90 => row.full_listens_90 > 0,
+        MixKind::DeepCuts => row.all_full_listens > 0 && row.full_listens_90 == 0,
+        MixKind::Discovery => row.all_full_listens == 0,
+    }
+}
+
+/// Load additional available tracks to fill a Mix when eligible tracks
+/// don't cover MIX_SIZE. Excludes already-selected track IDs. Ordered
+/// deterministically by track ID so genre-on/off comparisons are stable.
+async fn load_fill_rows(
+    pool: &SqlitePool,
+    user_id: i64,
+    cutoff_30: &str,
+    cutoff_90: &str,
+    exclude_ids: &[i64],
+    limit: usize,
+) -> Result<Vec<CandidateRow>, MixError> {
+    if exclude_ids.is_empty() || limit == 0 {
+        // No exclusions means every track is eligible; just take the first N.
+        let sql = "WITH play_stats AS (\
+           SELECT track_id, \
+             SUM(CASE WHEN duration_ms > 0 AND position_ms * 2 >= duration_ms THEN 1 ELSE 0 END) AS all_full_listens, \
+             SUM(CASE WHEN duration_ms > 0 AND position_ms * 2 >= duration_ms AND recorded_at >= ? THEN 1 ELSE 0 END) AS full_listens_30, \
+             SUM(CASE WHEN duration_ms > 0 AND position_ms * 2 >= duration_ms AND recorded_at >= ? THEN 1 ELSE 0 END) AS full_listens_90, \
+             MAX(CASE WHEN duration_ms > 0 AND position_ms * 2 >= duration_ms THEN recorded_at END) AS last_full_listen \
+           FROM play_events \
+           WHERE user_id = ? AND is_legacy = 0 \
+           GROUP BY track_id\
+         ) \
+         SELECT t.id, t.title, t.duration_ms, t.album_id, a.title AS album_title, \
+           ar.id AS album_artist_id, ar.name AS album_artist_name, t.genre AS legacy_genre, \
+           e.bpm, e.musical_key, e.energy, e.lufs, e.genre_scores_json, \
+           COALESCE(ps.all_full_listens, 0) AS all_full_listens, \
+           COALESCE(ps.full_listens_30, 0) AS full_listens_30, \
+           COALESCE(ps.full_listens_90, 0) AS full_listens_90, \
+           ps.last_full_listen, NULL AS saved_score \
+         FROM tracks t \
+         JOIN albums a ON a.id = t.album_id \
+         JOIN artists ar ON ar.id = a.album_artist_id \
+         JOIN media_files preferred ON preferred.id = t.preferred_media_file_id AND preferred.track_id = t.id \
+         LEFT JOIN play_stats ps ON ps.track_id = t.id \
+         LEFT JOIN track_enrichment e ON e.track_id = t.id \
+           AND e.source_media_file_id = t.preferred_media_file_id \
+         ORDER BY t.id \
+         LIMIT ?";
+        return sqlx::query_as::<_, CandidateRow>(sql)
+            .bind(cutoff_30)
+            .bind(cutoff_90)
+            .bind(user_id)
+            .bind(limit as i64)
+            .fetch_all(pool)
+            .await
+            .map_err(|error| internal(error, "failed to load fill tracks"));
+    }
+
+    let placeholders = vec!["?"; exclude_ids.len()].join(",");
+    let sql = format!(
+        "WITH play_stats AS (\
+           SELECT track_id, \
+             SUM(CASE WHEN duration_ms > 0 AND position_ms * 2 >= duration_ms THEN 1 ELSE 0 END) AS all_full_listens, \
+             SUM(CASE WHEN duration_ms > 0 AND position_ms * 2 >= duration_ms AND recorded_at >= ? THEN 1 ELSE 0 END) AS full_listens_30, \
+             SUM(CASE WHEN duration_ms > 0 AND position_ms * 2 >= duration_ms AND recorded_at >= ? THEN 1 ELSE 0 END) AS full_listens_90, \
+             MAX(CASE WHEN duration_ms > 0 AND position_ms * 2 >= duration_ms THEN recorded_at END) AS last_full_listen \
+           FROM play_events \
+           WHERE user_id = ? AND is_legacy = 0 \
+           GROUP BY track_id\
+         ) \
+         SELECT t.id, t.title, t.duration_ms, t.album_id, a.title AS album_title, \
+           ar.id AS album_artist_id, ar.name AS album_artist_name, t.genre AS legacy_genre, \
+           e.bpm, e.musical_key, e.energy, e.lufs, e.genre_scores_json, \
+           COALESCE(ps.all_full_listens, 0) AS all_full_listens, \
+           COALESCE(ps.full_listens_30, 0) AS full_listens_30, \
+           COALESCE(ps.full_listens_90, 0) AS full_listens_90, \
+           ps.last_full_listen, NULL AS saved_score \
+         FROM tracks t \
+         JOIN albums a ON a.id = t.album_id \
+         JOIN artists ar ON ar.id = a.album_artist_id \
+         JOIN media_files preferred ON preferred.id = t.preferred_media_file_id AND preferred.track_id = t.id \
+         LEFT JOIN play_stats ps ON ps.track_id = t.id \
+         LEFT JOIN track_enrichment e ON e.track_id = t.id \
+           AND e.source_media_file_id = t.preferred_media_file_id \
+         WHERE t.id NOT IN ({placeholders}) \
+         ORDER BY t.id \
+         LIMIT ?"
+    );
+    let mut query = sqlx::query_as::<_, CandidateRow>(&sql)
+        .bind(cutoff_30)
+        .bind(cutoff_90)
+        .bind(user_id);
+    for id in exclude_ids {
+        query = query.bind(id);
+    }
+    query
+        .bind(limit as i64)
+        .fetch_all(pool)
+        .await
+        .map_err(|error| internal(error, "failed to load fill tracks"))
+}
+
+async fn tracks_from_rows(
+    pool: &SqlitePool,
+    rows: Vec<CandidateRow>,
+) -> Result<Vec<MixTrack>, MixError> {
+    let ids = rows.iter().map(|row| row.id).collect::<Vec<_>>();
+    let relations = load_relations(pool, &ids).await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| row_into_track(row, &relations))
+        .collect())
+}
+
+fn row_into_track(row: CandidateRow, relations: &HashMap<i64, Relations>) -> MixTrack {
+    let empty = Relations::default();
+    let relations = relations.get(&row.id).unwrap_or(&empty);
+    let artist_names = if relations.artist_names.is_empty() {
+        row.album_artist_name.clone()
+    } else {
+        relations.artist_names.join(", ")
+    };
+    let artist_ids = if relations.artist_ids.is_empty() {
+        vec![row.album_artist_id]
+    } else {
+        relations.artist_ids.clone()
+    };
+    let mut genres = relations.genres.clone();
+    if genres.is_empty()
+        && let Some(legacy_genre) = row.legacy_genre.as_deref()
+    {
+        let normalized = normalize_component(legacy_genre);
+        if !normalized.is_empty() {
+            genres.push(normalized);
+        }
+    }
+    genres.sort();
+    genres.dedup();
+    let genre_scores = row
+        .genre_scores_json
+        .as_deref()
+        .and_then(|json| serde_json::from_str::<HashMap<String, f64>>(json).ok())
+        .unwrap_or_default();
+    let genres_display = if genres.is_empty() {
+        "Unknown".to_string()
+    } else {
+        genres.join(", ")
+    };
+    let score = row.saved_score.unwrap_or(0.0);
+    MixTrack {
+        id: row.id,
+        title: row.title,
+        artist_names,
+        album_id: row.album_id,
+        album_title: row.album_title,
+        duration_ms: row.duration_ms,
+        duration_display: format_duration(row.duration_ms),
+        genres_display,
+        bpm_display: row
+            .bpm
+            .map(|value| format!("{value:.1} BPM"))
+            .unwrap_or_else(|| "Unknown".to_string()),
+        key_display: row
+            .musical_key
+            .clone()
+            .unwrap_or_else(|| "Unknown".to_string()),
+        energy_display: row
+            .energy
+            .map(|value| format!("{value:.3}"))
+            .unwrap_or_else(|| "Unknown".to_string()),
+        lufs_display: row
+            .lufs
+            .map(|value| format!("{value:.1} LUFS"))
+            .unwrap_or_else(|| "Unknown".to_string()),
+        score,
+        score_display: format!("{score:.3}"),
+        track_url: format!("/tracks/{}/audio", row.id),
+        artist_ids,
+        genres,
+        genre_scores,
+        bpm: row.bpm,
+        musical_key: row.musical_key,
+        energy: row.energy,
+        lufs: row.lufs,
+        all_full_listens: row.all_full_listens,
+        full_listens_30: row.full_listens_30,
+        full_listens_90: row.full_listens_90,
+        last_full_listen: row.last_full_listen,
+        base_score: 0.0,
+    }
+}
+
+async fn load_relations(
+    pool: &SqlitePool,
+    ids: &[i64],
+) -> Result<HashMap<i64, Relations>, MixError> {
+    let mut relations: HashMap<i64, Relations> = HashMap::new();
+    for chunk in ids.chunks(200) {
+        if chunk.is_empty() {
+            continue;
+        }
+        let placeholders = vec!["?"; chunk.len()].join(",");
+        let artist_sql = format!(
+            "SELECT ta.track_id, ta.artist_id, ar.name, ta.position \
+             FROM track_artists ta JOIN artists ar ON ar.id = ta.artist_id \
+             WHERE ta.track_id IN ({placeholders}) \
+             ORDER BY ta.track_id, ta.position, ar.name"
+        );
+        let mut artist_query = sqlx::query_as::<_, (i64, i64, String, i64)>(&artist_sql);
+        for id in chunk {
+            artist_query = artist_query.bind(id);
+        }
+        let artist_rows = artist_query
+            .fetch_all(pool)
+            .await
+            .map_err(|error| internal(error, "failed to load Mix Artists"))?;
+        for (track_id, artist_id, name, _) in artist_rows {
+            let entry = relations.entry(track_id).or_default();
+            entry.artist_ids.push(artist_id);
+            entry.artist_names.push(name);
+        }
+
+        let genre_sql = format!(
+            "SELECT track_id, normalized_value \
+             FROM track_genres \
+             WHERE track_id IN ({placeholders}) AND normalized_value <> 'unknown' \
+             ORDER BY track_id, normalized_value"
+        );
+        let mut genre_query = sqlx::query_as::<_, (i64, String)>(&genre_sql);
+        for id in chunk {
+            genre_query = genre_query.bind(id);
+        }
+        let genre_rows = genre_query
+            .fetch_all(pool)
+            .await
+            .map_err(|error| internal(error, "failed to load Mix genres"))?;
+        for (track_id, genre) in genre_rows {
+            relations.entry(track_id).or_default().genres.push(genre);
+        }
+    }
+    Ok(relations)
+}
+
+async fn load_genre_profile(
+    pool: &SqlitePool,
+    user_id: i64,
+    kind: MixKind,
+    cutoff_30: &str,
+    cutoff_90: &str,
+    rows: &[MixTrack],
+) -> Result<GenreProfile, MixError> {
+    let cutoff = match kind {
+        MixKind::Popular30 => Some(cutoff_30),
+        MixKind::Popular90 => Some(cutoff_90),
+        MixKind::DeepCuts | MixKind::Discovery => None,
+    };
+    let mut sql = "SELECT normalized_value, COUNT(*) AS weight FROM (\
+         SELECT DISTINCT pe.id, g.normalized_value \
+         FROM play_events pe \
+         JOIN track_genres g ON g.track_id = pe.track_id \
+         WHERE pe.user_id = ? AND pe.is_legacy = 0 \
+           AND pe.duration_ms > 0 AND pe.position_ms * 2 >= pe.duration_ms \
+           AND g.normalized_value <> 'unknown'"
+        .to_string();
+    if cutoff.is_some() {
+        sql.push_str(" AND pe.recorded_at >= ?");
+    }
+    sql.push_str(" ) GROUP BY normalized_value ORDER BY weight DESC, normalized_value LIMIT 8");
+    let mut query = sqlx::query_as::<_, (String, i64)>(&sql).bind(user_id);
+    if let Some(cutoff) = cutoff {
+        query = query.bind(cutoff);
+    }
+    let profile_rows = query
+        .fetch_all(pool)
+        .await
+        .map_err(|error| internal(error, "failed to load genre profile"))?;
+
+    let mut counts = HashMap::<String, i64>::new();
+    if profile_rows.is_empty() {
+        for track in rows {
+            for genre in &track.genres {
+                *counts.entry(genre.clone()).or_default() += 1;
+            }
+        }
+    } else {
+        for (genre, weight) in profile_rows {
+            counts.insert(genre, weight);
+        }
+    }
+    let max_weight = counts.values().copied().max().unwrap_or(1).max(1) as f64;
+    let mut weights = counts
+        .into_iter()
+        .map(|(genre, weight)| (genre, weight as f64 / max_weight))
+        .collect::<HashMap<_, _>>();
+    let theme = weights
+        .iter()
+        .max_by(|(left_genre, left_weight), (right_genre, right_weight)| {
+            left_weight
+                .total_cmp(right_weight)
+                .then_with(|| right_genre.cmp(left_genre))
+        })
+        .map(|(genre, _)| genre.clone())
+        .unwrap_or_else(|| "mixed".to_string());
+    if weights.is_empty() {
+        weights.insert("unknown".to_string(), 0.0);
+    }
+    Ok(GenreProfile { theme, weights })
+}
+
+async fn load_analyzer_versions(pool: &SqlitePool) -> Result<Value, MixError> {
+    let rows = sqlx::query_as::<_, (String, String, i64)>(
+        "SELECT analyzer_name, analyzer_version, COUNT(*) AS track_count \
+         FROM track_enrichment GROUP BY analyzer_name, analyzer_version \
+         ORDER BY analyzer_name, analyzer_version",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|error| internal(error, "failed to load analyzer versions"))?;
+    Ok(Value::Array(
+        rows.into_iter()
+            .map(|(name, version, track_count)| {
+                json!({"name": name, "version": version, "track_count": track_count})
+            })
+            .collect(),
+    ))
+}
+
+fn rank_tracks(
+    rows: Vec<MixTrack>,
+    profile: &GenreProfile,
+    kind: MixKind,
+    weights: &MixWeights,
+    genre_enabled: bool,
+    now: DateTime<Utc>,
+) -> Vec<MixTrack> {
+    let mut scored = rows
+        .into_iter()
+        .map(|mut track| {
+            let genre = if genre_enabled {
+                genre_affinity(&track, profile)
+            } else {
+                0.5
+            };
+            let history = history_score(&track, kind, now);
+            let base = if genre_enabled {
+                weights.genre * genre + weights.history * history
+            } else {
+                weights.history * history
+            };
+            track.base_score = base;
+            ScoredTrack { track, base }
+        })
+        .collect::<Vec<_>>();
+    scored.sort_by(|left, right| {
+        right
+            .base
+            .total_cmp(&left.base)
+            .then_with(|| left.track.id.cmp(&right.track.id))
+    });
+    scored.truncate(mix_size());
+    if scored.is_empty() {
+        return Vec::new();
+    }
+
+    let mut remaining = scored;
+    let first = remaining.remove(0);
+    let mut ordered = vec![first.track];
+    ordered[0].score = ordered[0].base_score;
+    ordered[0].score_display = format!("{:.3}", ordered[0].score);
+
+    while !remaining.is_empty() {
+        let previous = ordered.last().expect("ordered Mix has a first Track");
+        let mut best_index = 0;
+        let mut best_score = f64::NEG_INFINITY;
+        for (index, candidate) in remaining.iter().enumerate() {
+            let score = candidate.base
+                + weights.sonic * transition_score(previous, &candidate.track)
+                - weights.diversity * diversity_penalty(previous, &candidate.track);
+            if score > best_score
+                || (score == best_score && candidate.track.id < remaining[best_index].track.id)
+            {
+                best_score = score;
+                best_index = index;
+            }
+        }
+        let mut selected = remaining.remove(best_index);
+        selected.track.score = best_score;
+        selected.track.score_display = format!("{best_score:.3}");
+        ordered.push(selected.track);
+    }
+    ordered
+}
+
+fn genre_affinity(track: &MixTrack, profile: &GenreProfile) -> f64 {
+    if profile.weights.is_empty() || profile.weights.contains_key("unknown") {
+        return 0.5;
+    }
+    let mut affinity: Option<f64> = None;
+    for genre in &track.genres {
+        if let Some(weight) = profile.weights.get(genre) {
+            affinity = Some(affinity.map_or(*weight, |current: f64| current.max(*weight)));
+        }
+    }
+    for (genre, score) in &track.genre_scores {
+        if let Some(weight) = profile.weights.get(genre) {
+            let value = score * weight;
+            affinity = Some(affinity.map_or(value, |current| current.max(value)));
+        }
+    }
+    match affinity {
+        Some(value) => value.clamp(0.0, 1.0),
+        None if track.genres.is_empty() && track.genre_scores.is_empty() => 0.5,
+        None => 0.0,
+    }
+}
+
+fn history_score(track: &MixTrack, kind: MixKind, now: DateTime<Utc>) -> f64 {
+    let count = match kind {
+        MixKind::Popular30 => track.full_listens_30,
+        MixKind::Popular90 => track.full_listens_90,
+        MixKind::DeepCuts | MixKind::Discovery => track.all_full_listens,
+    };
+    let count_score = (count as f64 / 5.0).clamp(0.0, 1.0);
+    let days = track
+        .last_full_listen
+        .as_deref()
+        .and_then(parse_timestamp)
+        .map(|timestamp| {
+            now.signed_duration_since(timestamp).num_seconds().max(0) as f64 / 86_400.0
+        })
+        .unwrap_or(0.0);
+    match kind {
+        MixKind::Popular30 | MixKind::Popular90 => 0.7 * count_score + 0.3 * (1.0 / (1.0 + days)),
+        MixKind::DeepCuts => 0.7 * (days / 365.0).clamp(0.0, 1.0) + 0.3 * count_score,
+        MixKind::Discovery => 0.5,
+    }
+}
+
+fn parse_timestamp(value: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(value)
+        .map(|timestamp| timestamp.with_timezone(&Utc))
+        .ok()
+        .or_else(|| {
+            chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S%.fZ")
+                .ok()
+                .map(|timestamp| timestamp.and_utc())
+        })
+}
+
+fn transition_score(previous: &MixTrack, candidate: &MixTrack) -> f64 {
+    let bpm = match (previous.bpm, candidate.bpm) {
+        (Some(left), Some(right)) => 1.0 - (left - right).abs() / 40.0,
+        _ => 0.5,
+    }
+    .clamp(0.0, 1.0);
+    let key = match (&previous.musical_key, &candidate.musical_key) {
+        (Some(left), Some(right)) => key_compatibility(left, right),
+        _ => 0.5,
+    };
+    let energy = match (previous.energy, candidate.energy) {
+        (Some(left), Some(right)) => 1.0 - (left - right).abs(),
+        _ => 0.5,
+    }
+    .clamp(0.0, 1.0);
+    let loudness = match (previous.lufs, candidate.lufs) {
+        (Some(left), Some(right)) => 1.0 - (left - right).abs() / 12.0,
+        _ => 0.5,
+    }
+    .clamp(0.0, 1.0);
+    (bpm + key + energy + loudness) / 4.0
+}
+
+fn key_compatibility(left: &str, right: &str) -> f64 {
+    let left = left.trim().to_lowercase();
+    let right = right.trim().to_lowercase();
+    if left == right {
+        return 1.0;
+    }
+    let relative = [
+        ("c major", "a minor"),
+        ("g major", "e minor"),
+        ("d major", "b minor"),
+        ("a major", "f# minor"),
+        ("e major", "c# minor"),
+        ("b major", "g# minor"),
+        ("f# major", "d# minor"),
+        ("c# major", "a# minor"),
+        ("f major", "d minor"),
+        ("bb major", "g minor"),
+        ("eb major", "c minor"),
+        ("ab major", "f minor"),
+        ("db major", "bb minor"),
+        ("gb major", "eb minor"),
+    ];
+    if relative.iter().any(|(major, minor)| {
+        (left == *major && right == *minor) || (left == *minor && right == *major)
+    }) {
+        0.8
+    } else {
+        0.25
+    }
+}
+
+fn diversity_penalty(previous: &MixTrack, candidate: &MixTrack) -> f64 {
+    if previous.album_id == candidate.album_id {
+        return 1.0;
+    }
+    if previous
+        .artist_ids
+        .iter()
+        .any(|artist| candidate.artist_ids.contains(artist))
+    {
+        0.5
+    } else {
+        0.0
+    }
+}
+
+fn format_duration(duration_ms: i64) -> String {
+    let total_seconds = duration_ms.max(0) / 1000;
+    format!("{}:{:02}", total_seconds / 60, total_seconds % 60)
+}
+
+pub async fn resolve_mix_for_event(
+    cache: &MixCache,
+    transaction: &mut Transaction<'_, Sqlite>,
+    user_id: i64,
+    track_id: i64,
+    generation_key: Option<&str>,
+    mix_id: Option<i64>,
+    event_type: &str,
+) -> Result<Option<i64>, MixError> {
+    if let Some(mix_id) = mix_id {
+        let valid = sqlx::query_scalar::<_, i64>(
+            "SELECT m.id FROM mixes m \
+             WHERE m.id = ? AND m.user_id = ? AND EXISTS (\
+               SELECT 1 FROM mix_tracks mt WHERE mt.mix_id = m.id AND mt.track_id = ?\
+             )",
+        )
+        .bind(mix_id)
+        .bind(user_id)
+        .bind(track_id)
+        .fetch_optional(&mut **transaction)
+        .await
+        .map_err(|error| internal(error, "failed to validate Mix for Play Event"))?;
+        return match valid {
+            Some(id) => Ok(Some(id)),
+            None => Err(invalid("Mix does not contain this Track for this User")),
+        };
+    }
+
+    let Some(generation_key) = generation_key else {
+        return Ok(None);
+    };
+    if let Some(saved_id) = sqlx::query_scalar::<_, i64>(
+        "SELECT id FROM mixes WHERE generation_key = ? AND user_id = ?",
+    )
+    .bind(generation_key)
+    .bind(user_id)
+    .fetch_optional(&mut **transaction)
+    .await
+    .map_err(|error| internal(error, "failed to look up saved Mix"))?
+    {
+        let valid = sqlx::query_scalar::<_, i64>(
+            "SELECT mix_id FROM mix_tracks WHERE mix_id = ? AND track_id = ?",
+        )
+        .bind(saved_id)
+        .bind(track_id)
+        .fetch_optional(&mut **transaction)
+        .await
+        .map_err(|error| internal(error, "failed to validate saved Mix Track"))?;
+        return match valid {
+            Some(_) => Ok(Some(saved_id)),
+            None => Err(invalid("saved Mix does not contain this Track")),
+        };
+    }
+
+    if event_type != "started" {
+        return Ok(None);
+    }
+    let candidate = cache
+        .get(generation_key)
+        .ok_or_else(|| invalid("Mix candidate is no longer available; refresh Mixes"))?;
+    if !candidate.tracks.iter().any(|track| track.id == track_id) {
+        return Err(invalid("Mix candidate does not contain this Track"));
+    }
+    save_candidate_tx(transaction, &candidate, user_id)
+        .await
+        .map(Some)
+}
+
+async fn save_candidate_tx(
+    transaction: &mut Transaction<'_, Sqlite>,
+    candidate: &MixCandidate,
+    user_id: i64,
+) -> Result<i64, MixError> {
+    sqlx::query(
+        "INSERT INTO mixes (\
+           user_id, mix_type, theme, generation_key, selection_inputs_json, weights_json\
+         ) VALUES (?, ?, ?, ?, ?, ?) \
+         ON CONFLICT(generation_key) DO NOTHING",
+    )
+    .bind(user_id)
+    .bind(candidate.kind.as_str())
+    .bind(&candidate.theme)
+    .bind(&candidate.generation_key)
+    .bind(&candidate.selection_inputs_json)
+    .bind(&candidate.weights_json)
+    .execute(&mut **transaction)
+    .await
+    .map_err(|error| internal(error, "failed to save Mix"))?;
+    let mix_id = sqlx::query_scalar::<_, i64>(
+        "SELECT id FROM mixes WHERE generation_key = ? AND user_id = ?",
+    )
+    .bind(&candidate.generation_key)
+    .bind(user_id)
+    .fetch_one(&mut **transaction)
+    .await
+    .map_err(|error| internal(error, "failed to load saved Mix ID"))?;
+
+    for (position, track) in candidate.tracks.iter().enumerate() {
+        sqlx::query(
+            "INSERT OR IGNORE INTO mix_tracks (\
+               mix_id, position, track_id, score, \
+               snapshot_title, snapshot_artist_names, snapshot_album_title, \
+               snapshot_genres_display, snapshot_bpm, snapshot_musical_key, \
+               snapshot_energy, snapshot_lufs, snapshot_duration_ms\
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(mix_id)
+        .bind(position as i64)
+        .bind(track.id)
+        .bind(track.score)
+        .bind(&track.title)
+        .bind(&track.artist_names)
+        .bind(&track.album_title)
+        .bind(&track.genres_display)
+        .bind(track.bpm)
+        .bind(&track.musical_key)
+        .bind(track.energy)
+        .bind(track.lufs)
+        .bind(track.duration_ms)
+        .execute(&mut **transaction)
+        .await
+        .map_err(|error| internal(error, "failed to save Mix Track"))?;
+    }
+    Ok(mix_id)
+}
+
+#[derive(sqlx::FromRow)]
+struct SavedMixRow {
+    id: i64,
+    generation_key: String,
+    mix_type: String,
+    theme: String,
+    selection_inputs_json: String,
+    weights_json: String,
+    created_at: String,
+}
+
+#[derive(sqlx::FromRow)]
+struct SavedMixTrackRow {
+    track_id: i64,
+    score: f64,
+    snapshot_title: String,
+    snapshot_artist_names: String,
+    snapshot_album_title: String,
+    snapshot_genres_display: String,
+    snapshot_bpm: Option<f64>,
+    snapshot_musical_key: Option<String>,
+    snapshot_energy: Option<f64>,
+    snapshot_lufs: Option<f64>,
+    snapshot_duration_ms: i64,
+}
+
+pub async fn load_saved_mix(
+    pool: &SqlitePool,
+    mix_id: i64,
+    user_id: i64,
+) -> Result<Option<SavedMix>, MixError> {
+    let row = sqlx::query_as::<_, SavedMixRow>(
+        "SELECT id, generation_key, mix_type, theme, selection_inputs_json, weights_json, created_at \
+         FROM mixes WHERE id = ? AND user_id = ?",
+    )
+    .bind(mix_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|error| internal(error, "failed to load saved Mix"))?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let kind = MixKind::from_str(&row.mix_type)
+        .ok_or_else(|| invalid("saved Mix has an unknown Mix type"))?;
+
+    // Read entirely from snapshot columns — no live joins. The saved Mix is
+    // a true immutable snapshot independent of later library changes.
+    let track_rows = sqlx::query_as::<_, SavedMixTrackRow>(
+        "SELECT track_id, score, \
+           snapshot_title, snapshot_artist_names, snapshot_album_title, \
+           snapshot_genres_display, snapshot_bpm, snapshot_musical_key, \
+           snapshot_energy, snapshot_lufs, snapshot_duration_ms \
+         FROM mix_tracks \
+         WHERE mix_id = ? ORDER BY position",
+    )
+    .bind(mix_id)
+    .fetch_all(pool)
+    .await
+    .map_err(|error| internal(error, "failed to load saved Mix Tracks"))?;
+
+    let tracks = track_rows
+        .into_iter()
+        .map(|row| {
+            let key_display = row
+                .snapshot_musical_key
+                .clone()
+                .unwrap_or_else(|| "Unknown".to_string());
+            MixTrack {
+                id: row.track_id,
+                title: row.snapshot_title,
+                artist_names: row.snapshot_artist_names,
+                album_id: 0,
+                album_title: row.snapshot_album_title,
+                duration_ms: row.snapshot_duration_ms,
+                duration_display: format_duration(row.snapshot_duration_ms),
+                genres_display: row.snapshot_genres_display,
+                bpm_display: row
+                    .snapshot_bpm
+                    .map(|v| format!("{v:.1} BPM"))
+                    .unwrap_or_else(|| "Unknown".to_string()),
+                key_display,
+                energy_display: row
+                    .snapshot_energy
+                    .map(|v| format!("{v:.3}"))
+                    .unwrap_or_else(|| "Unknown".to_string()),
+                lufs_display: row
+                    .snapshot_lufs
+                    .map(|v| format!("{v:.1} LUFS"))
+                    .unwrap_or_else(|| "Unknown".to_string()),
+                score: row.score,
+                score_display: format!("{:.3}", row.score),
+                track_url: format!("/tracks/{}/audio", row.track_id),
+                artist_ids: Vec::new(),
+                genres: Vec::new(),
+                genre_scores: HashMap::new(),
+                bpm: row.snapshot_bpm,
+                musical_key: row.snapshot_musical_key,
+                energy: row.snapshot_energy,
+                lufs: row.snapshot_lufs,
+                all_full_listens: 0,
+                full_listens_30: 0,
+                full_listens_90: 0,
+                last_full_listen: None,
+                base_score: 0.0,
+            }
+        })
+        .collect();
+
+    Ok(Some(SavedMix {
+        id: row.id,
+        generation_key: row.generation_key,
+        kind_label: kind.label().to_string(),
+        theme: row.theme,
+        created_at: row.created_at,
+        selection_inputs_json: row.selection_inputs_json,
+        weights_json: row.weights_json,
+        tracks,
+    }))
+}
+
+pub async fn recent_plays(
+    pool: &SqlitePool,
+    user_id: i64,
+    limit: i64,
+) -> Result<Vec<RecentPlay>, MixError> {
+    let rows = sqlx::query_as::<
+        _,
+        (
+            i64,
+            Option<i64>,
+            String,
+            String,
+            String,
+            Option<i64>,
+            Option<String>,
+            Option<String>,
+        ),
+    >(
+        "SELECT pe.id, \
+           CASE WHEN pe.is_legacy = 1 THEN NULL ELSE pe.track_id END AS track_id, \
+           pe.track_title, pe.recorded_at, pe.event_type, pe.mix_id, m.mix_type, m.theme \
+         FROM play_events pe LEFT JOIN mixes m ON m.id = pe.mix_id \
+         WHERE pe.user_id = ? \
+         ORDER BY pe.recorded_at DESC, pe.id DESC LIMIT ?",
+    )
+    .bind(user_id)
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+    .map_err(|error| internal(error, "failed to load Recent Plays"))?;
+    Ok(rows
+        .into_iter()
+        .map(
+            |(id, track_id, track_title, recorded_at, event_type, mix_id, mix_type, theme)| {
+                let mix_label = match (mix_type, theme) {
+                    (Some(kind), Some(theme)) => MixKind::from_str(&kind)
+                        .map(|kind| format!("{} · {}", kind.label(), theme))
+                        .unwrap_or(theme),
+                    _ => String::new(),
+                };
+                RecentPlay {
+                    id,
+                    track_title,
+                    track_url: track_id
+                        .map(|track_id| format!("/tracks/{track_id}"))
+                        .unwrap_or_default(),
+                    has_track: track_id.is_some(),
+                    mix_id,
+                    mix_label,
+                    mix_url: mix_id.map(|id| format!("/mixes/{id}")).unwrap_or_default(),
+                    has_mix: mix_id.is_some(),
+                    recorded_at,
+                    event_type,
+                }
+            },
+        )
+        .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        MixKind, MixTrack, MixWeights, diversity_penalty, key_compatibility, transition_score,
+    };
+    use std::collections::HashMap;
+
+    fn track(id: i64, album_id: i64, artist_ids: Vec<i64>) -> MixTrack {
+        MixTrack {
+            id,
+            title: format!("Track {id}"),
+            artist_names: "Artist".to_string(),
+            album_id,
+            album_title: "Album".to_string(),
+            duration_ms: 1000,
+            duration_display: "0:01".to_string(),
+            genres_display: "rock".to_string(),
+            bpm_display: "120 BPM".to_string(),
+            key_display: "C major".to_string(),
+            energy_display: "0.5".to_string(),
+            lufs_display: "-14 LUFS".to_string(),
+            score: 0.0,
+            score_display: "0.000".to_string(),
+            track_url: format!("/tracks/{id}/audio"),
+            artist_ids,
+            genres: vec!["rock".to_string()],
+            genre_scores: HashMap::new(),
+            bpm: Some(120.0),
+            musical_key: Some("C major".to_string()),
+            energy: Some(0.5),
+            lufs: Some(-14.0),
+            all_full_listens: 0,
+            full_listens_30: 0,
+            full_listens_90: 0,
+            last_full_listen: None,
+            base_score: 0.0,
+        }
+    }
+
+    #[test]
+    fn missing_sonic_values_are_neutral() {
+        let mut left = track(1, 1, vec![1]);
+        let mut right = track(2, 2, vec![2]);
+        left.bpm = None;
+        left.musical_key = None;
+        left.energy = None;
+        left.lufs = None;
+        right.bpm = None;
+        right.musical_key = None;
+        right.energy = None;
+        right.lufs = None;
+        assert_eq!(transition_score(&left, &right), 0.5);
+    }
+
+    #[test]
+    fn relative_keys_and_adjacent_diversity_are_scored() {
+        assert_eq!(key_compatibility("C major", "A minor"), 0.8);
+        let left = track(1, 1, vec![1]);
+        let right = track(2, 1, vec![1]);
+        assert_eq!(diversity_penalty(&left, &right), 1.0);
+    }
+
+    #[test]
+    fn weights_have_finite_defaults() {
+        let weights = MixWeights::default();
+        assert!(weights.genre > 0.0 && weights.history > 0.0 && weights.sonic > 0.0);
+        assert_eq!(MixKind::ALL.len(), 4);
+    }
+}

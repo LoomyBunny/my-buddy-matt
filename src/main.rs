@@ -1,6 +1,8 @@
 mod config;
 mod db;
+mod enrichment;
 mod library;
+mod mixes;
 mod routes;
 
 use std::sync::Arc;
@@ -31,6 +33,8 @@ async fn main() -> Result<()> {
         music_dir: config.music_dir.clone(),
         scan_options: scan_options.clone(),
         scan_coordinator: scan_coordinator.clone(),
+        mix_cache: Arc::new(mixes::MixCache::new()),
+        mix_weights: mixes::MixWeights::from_env(),
     });
 
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", config.port))

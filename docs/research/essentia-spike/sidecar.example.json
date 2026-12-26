@@ -1,0 +1,520 @@
+{
+  "schema_version": "my-buddy-matt/essentia-sidecar-v1",
+  "created_utc": "2026-12-24T03:43:03.239546+00:00",
+  "usage": "personal-noncommercial-evaluation; no model redistribution",
+  "source": {
+    "filename": "01 - Are You Ready.flac",
+    "format": "flac",
+    "sha256": "bbbd840ada9c60ca216c41454c2fb57ce76deb7830a77de954850d600ad420a9",
+    "duration_seconds": 285.133333
+  },
+  "analyzer": {
+    "name": "essentia",
+    "version": "2.1-beta6-dev",
+    "runtime": "essentia-tensorflow==2.1b6.dev1389; bundled libtensorflow 2.5.0; CPU",
+    "numpy_version": "1.26.4",
+    "ffmpeg_version": "ffmpeg version 6.1.1-3ubuntu5 Copyright (c) 2000-2023 the FFmpeg developers"
+  },
+  "models": {
+    "embedding": {
+      "name": "discogs-effnet-bs64-1",
+      "version": "1",
+      "release_date": "2022-02-17",
+      "framework_version": "2.8.0",
+      "sha256": "3ed9af50d5367c0b9c795b294b00e7599e4943244f4cbd376869f3bfc87721b1",
+      "url": "https://essentia.upf.edu/models/feature-extractors/discogs-effnet/discogs-effnet-bs64-1.pb"
+    },
+    "classifier": {
+      "name": "mtg_jamendo_genre-discogs-effnet-1",
+      "version": "1",
+      "release_date": "2022-11-20",
+      "framework_version": "2.8.0",
+      "sha256": "a46f94fd85b03b403d6498a820e3ee652e05a24fc2a344d84545ac36224e698e",
+      "url": "https://essentia.upf.edu/models/classification-heads/mtg_jamendo_genre/mtg_jamendo_genre-discogs-effnet-1.pb"
+    }
+  },
+  "status": "ok",
+  "genres": {
+    "type": "multi-label",
+    "aggregation": "arithmetic mean over embedding timestamps",
+    "frame_count": 286,
+    "threshold": 0.5,
+    "score_semantics": "independent sigmoid scores; not mutually exclusive probabilities; threshold is illustrative, not calibrated",
+    "scores": [
+      {
+        "index": 0,
+        "label": "60s",
+        "score": 0.0016435850411653519
+      },
+      {
+        "index": 1,
+        "label": "70s",
+        "score": 0.0025808236096054316
+      },
+      {
+        "index": 2,
+        "label": "80s",
+        "score": 0.004399255383759737
+      },
+      {
+        "index": 3,
+        "label": "90s",
+        "score": 0.007318861782550812
+      },
+      {
+        "index": 4,
+        "label": "acidjazz",
+        "score": 0.0011226057540625334
+      },
+      {
+        "index": 5,
+        "label": "alternative",
+        "score": 0.1940297931432724
+      },
+      {
+        "index": 6,
+        "label": "alternativerock",
+        "score": 0.02378251403570175
+      },
+      {
+        "index": 7,
+        "label": "ambient",
+        "score": 0.029911134392023087
+      },
+      {
+        "index": 8,
+        "label": "atmospheric",
+        "score": 0.0074383169412612915
+      },
+      {
+        "index": 9,
+        "label": "blues",
+        "score": 0.008121992461383343
+      },
+      {
+        "index": 10,
+        "label": "bluesrock",
+        "score": 0.0020727685187011957
+      },
+      {
+        "index": 11,
+        "label": "bossanova",
+        "score": 0.00043406791519373655
+      },
+      {
+        "index": 12,
+        "label": "breakbeat",
+        "score": 0.0013981565134599805
+      },
+      {
+        "index": 13,
+        "label": "celtic",
+        "score": 0.0035824000369757414
+      },
+      {
+        "index": 14,
+        "label": "chanson",
+        "score": 0.001068169018253684
+      },
+      {
+        "index": 15,
+        "label": "chillout",
+        "score": 0.009641113691031933
+      },
+      {
+        "index": 16,
+        "label": "choir",
+        "score": 0.0010155338095501065
+      },
+      {
+        "index": 17,
+        "label": "classical",
+        "score": 0.011508540250360966
+      },
+      {
+        "index": 18,
+        "label": "classicrock",
+        "score": 0.005257373675704002
+      },
+      {
+        "index": 19,
+        "label": "club",
+        "score": 0.00035470977309159935
+      },
+      {
+        "index": 20,
+        "label": "contemporary",
+        "score": 0.0016204796265810728
+      },
+      {
+        "index": 21,
+        "label": "country",
+        "score": 0.0013830548850819468
+      },
+      {
+        "index": 22,
+        "label": "dance",
+        "score": 0.001291598891839385
+      },
+      {
+        "index": 23,
+        "label": "darkambient",
+        "score": 0.002299748593941331
+      },
+      {
+        "index": 24,
+        "label": "darkwave",
+        "score": 0.002610228955745697
+      },
+      {
+        "index": 25,
+        "label": "deephouse",
+        "score": 0.00023992026399355382
+      },
+      {
+        "index": 26,
+        "label": "disco",
+        "score": 0.0007000102195888758
+      },
+      {
+        "index": 27,
+        "label": "downtempo",
+        "score": 0.002602097811177373
+      },
+      {
+        "index": 28,
+        "label": "drumnbass",
+        "score": 0.0011342595098540187
+      },
+      {
+        "index": 29,
+        "label": "dub",
+        "score": 0.0005049514002166688
+      },
+      {
+        "index": 30,
+        "label": "dubstep",
+        "score": 0.001399552565999329
+      },
+      {
+        "index": 31,
+        "label": "easylistening",
+        "score": 0.01664215885102749
+      },
+      {
+        "index": 32,
+        "label": "edm",
+        "score": 0.00035511786700226367
+      },
+      {
+        "index": 33,
+        "label": "electronic",
+        "score": 0.04983566701412201
+      },
+      {
+        "index": 34,
+        "label": "electronica",
+        "score": 0.000786269549280405
+      },
+      {
+        "index": 35,
+        "label": "electropop",
+        "score": 0.0026417807675898075
+      },
+      {
+        "index": 36,
+        "label": "ethno",
+        "score": 0.0016877443995326757
+      },
+      {
+        "index": 37,
+        "label": "eurodance",
+        "score": 0.0001538570213597268
+      },
+      {
+        "index": 38,
+        "label": "experimental",
+        "score": 0.022728292271494865
+      },
+      {
+        "index": 39,
+        "label": "folk",
+        "score": 0.01157339010387659
+      },
+      {
+        "index": 40,
+        "label": "funk",
+        "score": 0.013699072413146496
+      },
+      {
+        "index": 41,
+        "label": "fusion",
+        "score": 0.004338380414992571
+      },
+      {
+        "index": 42,
+        "label": "groove",
+        "score": 0.0025063969660550356
+      },
+      {
+        "index": 43,
+        "label": "grunge",
+        "score": 0.08215106278657913
+      },
+      {
+        "index": 44,
+        "label": "hard",
+        "score": 0.01581132598221302
+      },
+      {
+        "index": 45,
+        "label": "hardrock",
+        "score": 0.17442254722118378
+      },
+      {
+        "index": 46,
+        "label": "hiphop",
+        "score": 0.0024768002331256866
+      },
+      {
+        "index": 47,
+        "label": "house",
+        "score": 0.0006787998136132956
+      },
+      {
+        "index": 48,
+        "label": "idm",
+        "score": 0.0005582435405813158
+      },
+      {
+        "index": 49,
+        "label": "improvisation",
+        "score": 0.0011749004479497671
+      },
+      {
+        "index": 50,
+        "label": "indie",
+        "score": 0.11455737054347992
+      },
+      {
+        "index": 51,
+        "label": "industrial",
+        "score": 0.006769078318029642
+      },
+      {
+        "index": 52,
+        "label": "instrumentalpop",
+        "score": 0.009975551627576351
+      },
+      {
+        "index": 53,
+        "label": "instrumentalrock",
+        "score": 0.04508418217301369
+      },
+      {
+        "index": 54,
+        "label": "jazz",
+        "score": 0.0038532044272869825
+      },
+      {
+        "index": 55,
+        "label": "jazzfusion",
+        "score": 0.000311507930746302
+      },
+      {
+        "index": 56,
+        "label": "latin",
+        "score": 0.0016261250711977482
+      },
+      {
+        "index": 57,
+        "label": "lounge",
+        "score": 0.004844317678362131
+      },
+      {
+        "index": 58,
+        "label": "medieval",
+        "score": 0.0007410799153149128
+      },
+      {
+        "index": 59,
+        "label": "metal",
+        "score": 0.1550314575433731
+      },
+      {
+        "index": 60,
+        "label": "minimal",
+        "score": 0.0017324598738923669
+      },
+      {
+        "index": 61,
+        "label": "newage",
+        "score": 0.006144357845187187
+      },
+      {
+        "index": 62,
+        "label": "newwave",
+        "score": 0.0054198880679905415
+      },
+      {
+        "index": 63,
+        "label": "orchestral",
+        "score": 0.005018971860408783
+      },
+      {
+        "index": 64,
+        "label": "pop",
+        "score": 0.12864433228969574
+      },
+      {
+        "index": 65,
+        "label": "popfolk",
+        "score": 0.007920628413558006
+      },
+      {
+        "index": 66,
+        "label": "poprock",
+        "score": 0.07140003889799118
+      },
+      {
+        "index": 67,
+        "label": "postrock",
+        "score": 0.04372610151767731
+      },
+      {
+        "index": 68,
+        "label": "progressive",
+        "score": 0.07429428398609161
+      },
+      {
+        "index": 69,
+        "label": "psychedelic",
+        "score": 0.012260816991329193
+      },
+      {
+        "index": 70,
+        "label": "punkrock",
+        "score": 0.06757286190986633
+      },
+      {
+        "index": 71,
+        "label": "rap",
+        "score": 0.0024424337316304445
+      },
+      {
+        "index": 72,
+        "label": "reggae",
+        "score": 0.0022458606399595737
+      },
+      {
+        "index": 73,
+        "label": "rnb",
+        "score": 0.0030547096394002438
+      },
+      {
+        "index": 74,
+        "label": "rock",
+        "score": 0.6655147671699524
+      },
+      {
+        "index": 75,
+        "label": "rocknroll",
+        "score": 0.013525841757655144
+      },
+      {
+        "index": 76,
+        "label": "singersongwriter",
+        "score": 0.005422164220362902
+      },
+      {
+        "index": 77,
+        "label": "soul",
+        "score": 0.0016826239880174398
+      },
+      {
+        "index": 78,
+        "label": "soundtrack",
+        "score": 0.04961850494146347
+      },
+      {
+        "index": 79,
+        "label": "swing",
+        "score": 0.0003155626473017037
+      },
+      {
+        "index": 80,
+        "label": "symphonic",
+        "score": 0.005067800637334585
+      },
+      {
+        "index": 81,
+        "label": "synthpop",
+        "score": 0.0010273243533447385
+      },
+      {
+        "index": 82,
+        "label": "techno",
+        "score": 0.0011515507940202951
+      },
+      {
+        "index": 83,
+        "label": "trance",
+        "score": 0.0012845832388848066
+      },
+      {
+        "index": 84,
+        "label": "triphop",
+        "score": 0.006557864136993885
+      },
+      {
+        "index": 85,
+        "label": "world",
+        "score": 0.004688451997935772
+      },
+      {
+        "index": 86,
+        "label": "worldfusion",
+        "score": 0.0006544526549987495
+      }
+    ],
+    "labels_at_or_above_threshold": [
+      "rock"
+    ]
+  },
+  "low_level": {
+    "bpm": 144.99143981933594,
+    "bpm_confidence": 1.6354389190673828,
+    "key": "D",
+    "scale": "major",
+    "key_strength": 0.8362149000167847,
+    "energy": {
+      "algorithm": "Energy on the complete mono signal",
+      "definition": "sum(x[i]^2); RMS=sqrt(energy/sample_count); RMS dBFS=20*log10(RMS)",
+      "sum_squared_samples": 772658.5,
+      "rms": 0.24788514578420004,
+      "rms_dbfs": -12.114989940419154,
+      "seconds": 0.08088880899595097
+    },
+    "loudness": {
+      "algorithm": "FFmpeg ebur128=peak=true",
+      "integrated_lufs": -8.3,
+      "loudness_range_lu": 4.3,
+      "true_peak_dbfs": 2.0
+    }
+  },
+  "runtime": {
+    "genre_wall_seconds": 4.14,
+    "genre_peak_rss_bytes": 795607040,
+    "genre_internal_seconds": 3.2604702450043987,
+    "low_level_wall_seconds": 4.73,
+    "low_level_peak_rss_bytes": 404586496,
+    "loudness_wall_seconds": 2.43,
+    "loudness_peak_rss_bytes": 56823808
+  },
+  "warnings": [
+    "CUDA/libcudart was unavailable; TensorFlow inference succeeded on CPU.",
+    "Official model-page and downloaded LICENSE notices conflict; see REPORT.md and artifacts/MODEL-LICENSE.txt.",
+    "FFmpeg measured true peak above 0 dBFS; the value is preserved without clipping or normalization."
+  ],
+  "errors": []
+}
