@@ -28,6 +28,7 @@ const SUPPORTED_EXTENSIONS: &[&str] = &[
 pub struct ScanOptions {
     pub batch_size: usize,
     pub batch_delay: Duration,
+    pub test_gate_dir: Option<PathBuf>,
 }
 
 pub struct ScanCoordinator {
@@ -237,6 +238,9 @@ async fn scan_library(
     let mut batch = PendingBatch::default();
     let mut processed_since_flush = 0usize;
     let mut pending_dirs = vec![music_dir.to_path_buf()];
+    let mut test_gate_index = 0usize;
+    wait_for_test_gate(options, test_gate_index).await?;
+    test_gate_index += 1;
 
     while let Some(dir) = pending_dirs.pop() {
         let dir_for_task = dir.clone();
@@ -255,9 +259,15 @@ async fn scan_library(
                 batch.errors.push((relative_path(music_dir, &dir), message));
                 processed_since_flush += 1;
                 if processed_since_flush >= options.batch_size {
-                    flush_batch(pool, &mut summary, &mut batch).await?;
+                    flush_batch_with_test_gate(
+                        pool,
+                        &mut summary,
+                        &mut batch,
+                        options,
+                        &mut test_gate_index,
+                    )
+                    .await?;
                     processed_since_flush = 0;
-                    pause_for_tests(options.batch_delay).await;
                 }
                 continue;
             }
@@ -294,9 +304,15 @@ async fn scan_library(
             }
 
             if processed_since_flush >= options.batch_size {
-                flush_batch(pool, &mut summary, &mut batch).await?;
+                flush_batch_with_test_gate(
+                    pool,
+                    &mut summary,
+                    &mut batch,
+                    options,
+                    &mut test_gate_index,
+                )
+                .await?;
                 processed_since_flush = 0;
-                pause_for_tests(options.batch_delay).await;
             }
         }
 
@@ -306,12 +322,58 @@ async fn scan_library(
     }
 
     if processed_since_flush > 0 || !batch.media_files.is_empty() || !batch.errors.is_empty() {
-        flush_batch(pool, &mut summary, &mut batch).await?;
-        pause_for_tests(options.batch_delay).await;
+        flush_batch_with_test_gate(
+            pool,
+            &mut summary,
+            &mut batch,
+            options,
+            &mut test_gate_index,
+        )
+        .await?;
     }
 
     finish_scan(pool, &mut summary, &seen_paths).await?;
     Ok(summary)
+}
+
+async fn flush_batch_with_test_gate(
+    pool: &SqlitePool,
+    summary: &mut ScanSummary,
+    batch: &mut PendingBatch,
+    options: &ScanOptions,
+    test_gate_index: &mut usize,
+) -> Result<()> {
+    flush_batch(pool, summary, batch).await?;
+    wait_for_test_gate(options, *test_gate_index).await?;
+    *test_gate_index += 1;
+    pause_for_tests(options.batch_delay).await;
+    Ok(())
+}
+
+async fn wait_for_test_gate(options: &ScanOptions, index: usize) -> Result<()> {
+    let Some(dir) = &options.test_gate_dir else {
+        return Ok(());
+    };
+
+    // Test-only synchronization: publish waiting-N, then wait for release-N.
+    fs::create_dir_all(dir).with_context(|| {
+        format!(
+            "failed to create scan test gate directory {}",
+            dir.display()
+        )
+    })?;
+    let waiting = dir.join(format!("waiting-{index}"));
+    let release = dir.join(format!("release-{index}"));
+    fs::write(&waiting, b"waiting").with_context(|| {
+        format!(
+            "failed to write scan test gate marker {}",
+            waiting.display()
+        )
+    })?;
+    while !release.exists() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    Ok(())
 }
 
 async fn pause_for_tests(delay: Duration) {
