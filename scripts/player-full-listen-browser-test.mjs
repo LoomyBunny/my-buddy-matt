@@ -202,6 +202,94 @@ async function waitForPlaying(description = "Track playback") {
   return playerState();
 }
 
+async function clickTrackImmediately(selector, trackId, description) {
+  await execute(`
+    const audio = document.getElementById("player-audio");
+    if (window.__immediatePlaybackProbe?.audio === audio) return true;
+
+    const probe = window.__immediatePlaybackProbe = { audio, active: null, records: [] };
+    const pathFor = (value) => {
+      if (!value) return "";
+      try { return new URL(String(value), document.baseURI).pathname; }
+      catch { return String(value); }
+    };
+    const record = (operation, url) => {
+      if (probe.active) {
+        probe.active.operations.push({ operation, path: pathFor(url) });
+      }
+    };
+
+    const srcDescriptor = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, "src");
+    Object.defineProperty(audio, "src", {
+      configurable: true,
+      enumerable: srcDescriptor.enumerable,
+      get() { return srcDescriptor.get.call(this); },
+      set(value) {
+        record("src", value);
+        return srcDescriptor.set.call(this, value);
+      },
+    });
+    for (const method of ["load", "play"]) {
+      const original = audio[method].bind(audio);
+      audio[method] = function (...args) {
+        record(method, audio.src);
+        return original(...args);
+      };
+    }
+    const originalFetch = window.fetch.bind(window);
+    window.fetch = function (...args) {
+      const input = args[0];
+      record("fetch", typeof input === "string" ? input : input?.url);
+      return originalFetch(...args);
+    };
+
+    // Capture before the app's handlers and snapshot afterwards. Operations
+    // deferred to a Promise or timer fall outside this dispatch record.
+    document.addEventListener("click", function (event) {
+      const trigger = event.target.closest?.("[data-play-track], #player-toggle");
+      if (trigger) probe.active = { operations: [] };
+    }, true);
+    document.addEventListener("click", function () {
+      if (!probe.active) return;
+      probe.records.push(probe.active);
+      probe.active = null;
+    });
+    return true;
+  `);
+
+  const recordIndex = await execute(`return window.__immediatePlaybackProbe.records.length;`);
+  await click(selector);
+  const record = await execute(
+    `return window.__immediatePlaybackProbe.records[${recordIndex}] || null;`,
+  );
+  assert.ok(record, `${description}: click dispatch was not observed`);
+  const expectedPath = `/tracks/${trackId}/audio`;
+  const selected = record.operations
+    .map((operation, index) => ({ ...operation, index }))
+    .filter((operation) => operation.path === expectedPath);
+  const srcIndex = selected.findIndex((operation) => operation.operation === "src");
+  const loadIndex = selected.findIndex((operation, index) =>
+    operation.operation === "load" && index > srcIndex && srcIndex >= 0);
+  const playIndex = selected.findIndex((operation, index) =>
+    operation.operation === "play" && index > loadIndex && loadIndex >= 0);
+  assert.ok(
+    srcIndex >= 0 && loadIndex >= 0 && playIndex >= 0,
+    `${description}: selected src/load/play must occur synchronously in the click dispatch: ${JSON.stringify(record)}`,
+  );
+  assert.equal(
+    record.operations.some((operation) =>
+      /^\/tracks\/\d+\/audio$/.test(operation.path) && operation.path !== expectedPath),
+    false,
+    `${description}: another Track's audio was requested: ${JSON.stringify(record)}`,
+  );
+  assert.equal(
+    record.operations.some((operation) =>
+      operation.operation === "fetch" && operation.path === "/api/recommendations/local"),
+    false,
+    `${description}: recommendations were requested in the click dispatch`,
+  );
+}
+
 async function pausePlayback() {
   const state = await playerState();
   if (!state.paused) await click("#player-toggle");
@@ -445,7 +533,7 @@ try {
 
   // Individual Track buttons immediately play a one-item Session. No
   // recommendation request or pre-playback Queue construction is permitted.
-  await click(`[data-play-track][data-track-id="${a1}"]`);
+  await clickTrackImmediately(`[data-play-track][data-track-id="${a1}"]`, a1, "initial Track click");
   let state = await waitForPlaying("initial Track-only Session");
   assert.equal(state.selectionKind, "track");
   assert.equal(state.selectionId, a1);
@@ -457,6 +545,7 @@ try {
   assert.equal(matchingRequests("/api/recommendations/local").length, 0);
   const firstAudio = requests.find((request) => /^\/tracks\/\d+\/audio/.test(request.path));
   assert.ok(firstAudio, "the selected Track audio must be requested immediately");
+  assert.equal(new URL(firstAudio.path, appUrl).pathname, `/tracks/${a1}/audio`);
   const originalSession = state.sessionId;
   const originalPlayback = state.playbackId;
   assert.match(originalSession, /^session-/);
@@ -559,7 +648,7 @@ try {
   assert.equal((await api("/api/full-listens?limit=100")).full_listens.length, 1);
   assert.equal(matchingRequests("/api/recommendations/local").length, 0);
 
-  await click("#player-toggle");
+  await clickTrackImmediately("#player-toggle", a1, "Replay after explicit-skip exhaustion");
   state = await waitForPlaying("Replay after explicit-skip exhaustion");
   assert.notEqual(state.sessionId, originalSession);
   assert.notEqual(state.playbackId, originalPlayback);
@@ -586,7 +675,7 @@ try {
   assert.equal((await api("/api/full-listens?limit=100")).full_listens.length, 1);
   assert.equal(matchingRequests("/api/recommendations/local").length, 0);
 
-  await click("#player-toggle");
+  await clickTrackImmediately("#player-toggle", a1, "Replay after natural-end exhaustion");
   state = await waitForPlaying("Replay after natural-end exhaustion");
   assert.notEqual(state.sessionId, replaySession);
   assert.notEqual(state.playbackId, replayPlayback);
@@ -595,7 +684,7 @@ try {
   const secondReplaySession = state.sessionId;
 
   // A new manual pick starts another fresh Track-only Session.
-  await click(`[data-play-track][data-track-id="${a2}"]`);
+  await clickTrackImmediately(`[data-play-track][data-track-id="${a2}"]`, a2, "manual Track pick");
   state = await waitForPlaying("manual-pick boundary");
   assert.notEqual(state.sessionId, secondReplaySession);
   assert.equal(state.selectionKind, "track");
@@ -737,7 +826,11 @@ try {
   await rename(failedFile, missingFile);
   const saveCountBeforeFailure = matchingRequests("/api/mix-candidates/save").length;
   const recommendationCountBeforeFailure = matchingRequests("/api/recommendations/local").length;
-  await click(`[data-mix-kind="popular_30"] [data-play-track][data-track-id="${failedCandidateId}"]`);
+  await clickTrackImmediately(
+    `[data-mix-kind="popular_30"] [data-play-track][data-track-id="${failedCandidateId}"]`,
+    failedCandidateId,
+    "missing Candidate Track click",
+  );
   await waitForScript(`return document.getElementById("player").getAttribute("data-playback-state") === "error";`, "missing Candidate audio failure");
   await delay(300);
   assert.equal(matchingRequests("/api/mix-candidates/save").length, saveCountBeforeFailure, "failed audio must not save a Candidate");
@@ -745,7 +838,11 @@ try {
   assert.equal((await api("/api/full-listens?limit=100")).full_listens.length, 1);
   await rename(missingFile, failedFile);
 
-  await click(`[data-mix-kind="discovery"] [data-play-track][data-track-id="${candidateIds[0]}"]`);
+  await clickTrackImmediately(
+    `[data-mix-kind="discovery"] [data-play-track][data-track-id="${candidateIds[0]}"]`,
+    candidateIds[0],
+    "Candidate Track click",
+  );
   state = await waitForPlaying("Candidate Track-only Session");
   assert.equal(state.selectionKind, "track");
   assert.equal(state.selectionId, candidateIds[0]);
@@ -768,7 +865,11 @@ try {
       .map((button) => Number(button.getAttribute("data-track-id")));
   `);
   assert.deepEqual(savedIds, candidateIds);
-  await click(`.mix-detail [data-play-track][data-track-id="${savedIds[0]}"]`);
+  await clickTrackImmediately(
+    `.mix-detail [data-play-track][data-track-id="${savedIds[0]}"]`,
+    savedIds[0],
+    "saved Mix Track click",
+  );
   state = await waitForPlaying("saved Mix Track-only button");
   assert.equal(state.selectionKind, "track");
   assert.equal(state.selectionId, savedIds[0]);
@@ -789,7 +890,11 @@ try {
   // Mix, not another Mix or a raw started event.
   await driver("POST", `/session/${sessionId}/url`, { url: `${browserUrl}/mixes` });
   await waitForScript(`return document.readyState === "complete" && Boolean(document.querySelector('[data-mix-kind="discovery"] [data-play-track]'));`, "Candidate reload");
-  await click(`[data-mix-kind="discovery"] [data-play-track][data-track-id="${candidateIds[0]}"]`);
+  await clickTrackImmediately(
+    `[data-mix-kind="discovery"] [data-play-track][data-track-id="${candidateIds[0]}"]`,
+    candidateIds[0],
+    "Candidate save retry Track click",
+  );
   await waitForPlaying("Candidate save retry playback");
   await waitForNode(() => matchingRequests("/api/mix-candidates/save").length === 2, "idempotent Candidate save retry");
   const secondSave = matchingRequests("/api/mix-candidates/save")[1];
@@ -804,7 +909,7 @@ try {
   // than accumulated media content, confirming rate-independent measurement.
   await driver("POST", `/session/${sessionId}/url`, { url: `${browserUrl}/tracks/${a1}` });
   await waitForScript(`return document.readyState === "complete" && Boolean(document.querySelector(".track-detail [data-play-track]"));`, "Track detail");
-  await click(".track-detail [data-play-track]");
+  await clickTrackImmediately(".track-detail [data-play-track]", a1, "Track detail click");
   state = await waitForPlaying("Track detail Track-only Session");
   assert.equal(state.selectionKind, "track");
   assert.equal(state.selectionId, a1);
@@ -862,12 +967,14 @@ try {
   assert.equal(state.paused, true);
   assert.equal(state.seekDisabled, true);
   assert.equal(state.sessionId, "");
-  await click("#player-toggle");
+  const explicitTrack = Number(state.src.match(/\/tracks\/(\d+)\/audio/)[1]);
+  await clickTrackImmediately("#player-toggle", explicitTrack, "later Replay after explicit-skip exhaustion");
   state = await waitForPlaying("Replay after explicit-skip exhaustion");
   assert.notEqual(state.sessionId, explicitSession);
   assert.notEqual(state.playbackId, explicitPlayback);
   assert.equal(state.selectionKind, "track");
-  assert.deepEqual(state.queueIds, [state.selectionId]);
+  assert.equal(state.selectionId, explicitTrack);
+  assert.deepEqual(state.queueIds, [explicitTrack]);
   assert.equal(matchingRequests("/api/recommendations/local").length, 2);
   assert.ok(state.currentTime < 1, "Replay must not resume the skipped Track Playback");
   await pausePlayback();
@@ -919,7 +1026,7 @@ try {
 
   // The same deterministic crossing immediately before unload must be flushed
   // with keepalive before the Session ends, then stored across a real reload.
-  await click(".track-detail [data-play-track]");
+  await clickTrackImmediately(".track-detail [data-play-track]", a1, "Track detail click before unload boundary");
   state = await waitForPlaying("playback before unload threshold boundary");
   const unloadSession = state.sessionId;
   const unloadPlayback = state.playbackId;
@@ -974,7 +1081,7 @@ try {
   assert.equal(matchingRequests("/api/recommendations/local").length, 2);
   assert.equal(matchingRequests("/api/play-events").length, 0);
 
-  console.log("Focused Full Listen browser verification passed: accumulation, threshold seek/unload boundaries, retry idempotency, Track-only fallback, dedicated Album/Mix Queues, skips, exhaustion, HTMX/reload, Candidate saving, and exact-zero volume.");
+  console.log("Focused Full Listen browser verification passed: accumulation, threshold seek/unload boundaries, retry idempotency, synchronous selected-Track dispatch, Track-only fallback, dedicated Album/Mix Queues, skips, exhaustion, HTMX/reload, Candidate saving, and exact-zero volume.");
 } catch (error) {
   console.error(error.stack || error);
   if (appLog) console.error(`App output:\n${appLog}`);
