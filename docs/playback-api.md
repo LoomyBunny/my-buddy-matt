@@ -138,6 +138,75 @@ Rows are ordered by `crossed_at` descending and ID descending. Recent rendering 
 - `GET /api/mixes/{id}/play-stats` counts only Full Listens whose Session selected that Mix and whose Track belongs to that Mix. Outside listens and unrelated post-Mix recommendations add zero. Two qualifying member Tracks produce `Mix +2`.
 - Popular 30, Popular 90, Deep Cuts, Discovery, recency windows, and genre profiles all read these Full Listen rows, never raw callback counts.
 
+## Prepared Up Next lists (#20)
+
+Successful local Library scans prepare bounded, ordered Up Next prefixes in app-owned SQLite. Preparation is local, deterministic, batched, and resumable; it makes no outbound provider requests and does not write Media Files, Track Identity, Full Listens, Playback Sessions, Mix Plays, saved Mixes, or Enrichment. The active Playback Queue remains client-held and is not these prepared lists.
+
+### Read one Track's prepared list
+
+```http
+GET /api/tracks/{id}/up-next
+```
+
+A missing Track returns `404`. An existing Track returns `200` with one of four statuses:
+
+- `ready`: `candidates` contains the stored prefix in position order. An empty array is a valid exhausted list, not missing data.
+- `pending`: this anchor has not been processed in the current run.
+- `unavailable`: the retained Track has no available Preferred Media File and was explicitly marked unavailable.
+- `stale`: the stored list's scanner generation, ranker version, ranking date, weights, or ranking-input revision is no longer current. No candidates are returned.
+
+```json
+{
+  "status": "ready",
+  "anchor_track_id": 100,
+  "candidates": [
+    {
+      "id": 103,
+      "title": "Next Track",
+      "artist_names": "Artist",
+      "album_id": 43,
+      "album_title": "Next Album",
+      "duration_ms": 240000,
+      "url": "/tracks/103",
+      "audio_url": "/tracks/103/audio",
+      "album_placeholder_svg": "<svg …>",
+      "score": 0.73,
+      "score_display": "0.730"
+    }
+  ],
+  "provenance": {
+    "scanner_generation": "64-character-content-hash",
+    "ranker_version": "local-up-next-v1",
+    "ranking_date": "2026-12-26",
+    "input_fingerprint": "64-character-input-hash",
+    "input_revision": 4,
+    "prepared_at": "2026-12-26T10:00:00.000Z"
+  },
+  "current_provenance": {
+    "scanner_generation": "64-character-content-hash",
+    "ranker_version": "local-up-next-v1",
+    "ranking_date": "2026-12-26",
+    "input_fingerprint": "64-character-input-hash",
+    "input_revision": 4,
+    "prepared_at": null
+  }
+}
+```
+
+`provenance` describes the stored list; `current_provenance` describes the current run and input revision. They differ for stale data. The read performs only prepared-header/item SELECTs and never invokes ranking. The anchor is excluded at preparation time and storage enforces candidate uniqueness. Album/Mix/already-queued exclusions are applied as a stable filter by the playback consumer (#21), without reordering the remaining stored candidates.
+
+### Processing status and validity
+
+```http
+GET /api/up-next/status
+```
+
+The response includes `state`, `scanner_generation`, `ranker_version`, `ranking_date`, `input_revision`, `total_tracks`, `completed_tracks`, `reused_tracks`, `candidate_limit`, `batch_size`, and `failure_message`. States include `pending`, `scanning`, `processing`, `completed`, `stale`, and `failed`. Scan completion and Up Next completion are separate: current per-Track lists can be read while later batches are still processing.
+
+The scanner generation is a deterministic hash of the Library projection used by ranking, not a counter incremented at scan start. An unchanged restart/rescan therefore resumes or reuses the same run and preserves `prepared_at`. Changed Library content creates a new generation and explicitly fences old lists. New Full Listens and imported Enrichment increment the input revision in the same transaction as their own writes; idempotent Full Listen retries do not. Weight or UTC-date changes also make old data stale. A successful rescan prepares a new input revision; changing history does not start an unbounded automatic ranking loop.
+
+`local-up-next-v1` shares a full-playable-Library base-score snapshot and applies the existing anchored greedy sonic/diversity ordering only for the stored prefix. Its shared full-pool fallback genre profile is deliberately versioned separately from `local-mix-v1`, whose profile can vary with request exclusions. The default candidate limit is 25 and the default anchor batch size is 8. Tests can bound them with `MY_BUDDY_MATT_TEST_UP_NEXT_CANDIDATE_LIMIT` and `MY_BUDDY_MATT_TEST_UP_NEXT_BATCH_SIZE`; `MY_BUDDY_MATT_TEST_UP_NEXT_DELAY_MS` and `MY_BUDDY_MATT_TEST_UP_NEXT_GATE_DIR` provide deterministic restart coverage.
+
 ## Stateless local recommendations
 
 ```http
@@ -196,6 +265,8 @@ The response is:
 The `local-mix-v1` profile uses only local SQLite state: the existing all-time Full Listen genre profile, all-time Full Listen count/recency, configured genre/history/sonic/diversity weights, and greedy adjacent sonic transitions with Artist/Album penalties. The current Track anchors the first transition. Recency is evaluated at UTC midnight on `ranking_date`, and Track ID is the deterministic tie-breaker, so identical local state and configuration produce identical ordering and scores throughout that UTC day. The endpoint performs no outbound calls and writes no Session, Full Listen, Candidate, or Queue state.
 
 ### Fixed client-held Queue procedure for #15
+
+This remains the current player contract until #21. That ticket replaces the recommendation request in step 2 with the prepared Up Next read above and retains the immediate fallback for pending/stale data.
 
 1. At manual Session start, form the selected Track, ordered Album, or saved Mix context on the client.
 2. Call this endpoint once with the manual selection, starting/current Track, all context/already-queued Track IDs in `exclude_track_ids`, and `limit: null` to retrieve the complete post-context ordering.

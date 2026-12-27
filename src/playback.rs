@@ -11,6 +11,7 @@ use sqlx::sqlite::SqliteConnection;
 use sqlx::{FromRow, Sqlite, SqlitePool, Transaction};
 
 use crate::mixes::MixKind;
+use crate::up_next;
 
 static FULL_LISTEN_WRITE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -675,6 +676,11 @@ pub async fn record_full_listen(
     let stored = load_full_listen_by_playback(&mut transaction, user_id, track_playback_id)
         .await?
         .ok_or_else(|| invalid_data("stored Full Listen could not be reloaded"))?;
+    up_next::invalidate_ranking_inputs_tx(&mut transaction)
+        .await
+        .map_err(|error| {
+            PlaybackError::Internal(error.context("failed to invalidate prepared Up Next data"))
+        })?;
     transaction
         .commit()
         .await

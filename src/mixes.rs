@@ -885,6 +885,30 @@ fn rank_local_tracks(
     )
 }
 
+fn ranking_base_score(
+    track: &MixTrack,
+    profile: &GenreProfile,
+    kind: RankingKind,
+    weights: &MixWeights,
+    genre_enabled: bool,
+    now: DateTime<Utc>,
+) -> f64 {
+    let genre = if genre_enabled {
+        genre_affinity(track, profile)
+    } else {
+        0.5
+    };
+    let history = match kind {
+        RankingKind::Mix(kind) => history_score(track, kind, now),
+        RankingKind::LocalRecommendation => local_history_score(track, now),
+    };
+    if genre_enabled {
+        weights.genre * genre + weights.history * history
+    } else {
+        weights.history * history
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn rank_tracks_inner(
     rows: Vec<MixTrack>,
@@ -899,20 +923,7 @@ fn rank_tracks_inner(
     let mut scored = rows
         .into_iter()
         .map(|mut track| {
-            let genre = if genre_enabled {
-                genre_affinity(&track, profile)
-            } else {
-                0.5
-            };
-            let history = match kind {
-                RankingKind::Mix(kind) => history_score(&track, kind, now),
-                RankingKind::LocalRecommendation => local_history_score(&track, now),
-            };
-            let base = if genre_enabled {
-                weights.genre * genre + weights.history * history
-            } else {
-                weights.history * history
-            };
+            let base = ranking_base_score(&track, profile, kind, weights, genre_enabled, now);
             track.base_score = base;
             ScoredTrack { track, base }
         })
@@ -946,9 +957,8 @@ fn rank_tracks_inner(
         let mut best_index = 0;
         let mut best_score = f64::NEG_INFINITY;
         for (index, candidate) in remaining.iter().enumerate() {
-            let score = candidate.base
-                + weights.sonic * transition_score(previous, &candidate.track)
-                - weights.diversity * diversity_penalty(previous, &candidate.track);
+            let score =
+                anchored_ordering_score(previous, &candidate.track, candidate.base, weights);
             if score > best_score
                 || (score == best_score && candidate.track.id < remaining[best_index].track.id)
             {
@@ -1102,6 +1112,16 @@ fn diversity_penalty(previous: &MixTrack, candidate: &MixTrack) -> f64 {
     }
 }
 
+fn anchored_ordering_score(
+    previous: &MixTrack,
+    candidate: &MixTrack,
+    base_score: f64,
+    weights: &MixWeights,
+) -> f64 {
+    base_score + weights.sonic * transition_score(previous, candidate)
+        - weights.diversity * diversity_penalty(previous, candidate)
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RecommendationSelection {
     Track(i64),
@@ -1159,6 +1179,121 @@ pub struct LocalRecommendationResponse {
     pub total_matching: usize,
     pub exhausted: bool,
     pub ranking_profile: LocalRankingProfile,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct LocalRankingSnapshot {
+    pub tracks: Vec<MixTrack>,
+    pub ranking_date: String,
+}
+
+/// Load and score the complete playable Library once so multiple anchors can
+/// share the same base scores and all-time Discovery genre profile.
+pub(crate) async fn local_ranking_snapshot(
+    pool: &SqlitePool,
+    user_id: i64,
+    weights: &MixWeights,
+) -> Result<LocalRankingSnapshot, MixError> {
+    // Match local recommendations' UTC-midnight recency and daily stability.
+    let ranking_date = Utc::now().date_naive();
+    let now = ranking_date
+        .and_hms_opt(0, 0, 0)
+        .expect("midnight is a valid time")
+        .and_utc();
+    let cutoff_30 = (now - Duration::days(30)).to_rfc3339_opts(SecondsFormat::Millis, true);
+    let cutoff_90 = (now - Duration::days(90)).to_rfc3339_opts(SecondsFormat::Millis, true);
+    let rows = load_candidate_rows(pool, user_id, &cutoff_30, &cutoff_90).await?;
+    let mut tracks = tracks_from_rows(pool, rows).await?;
+    // In particular, the fallback profile uses the full playable pool rather
+    // than an anchor-specific or manually filtered candidate subset.
+    let profile = load_genre_profile(
+        pool,
+        user_id,
+        MixKind::Discovery,
+        &cutoff_30,
+        &cutoff_90,
+        &tracks,
+    )
+    .await?;
+    for track in &mut tracks {
+        track.base_score = ranking_base_score(
+            track,
+            &profile,
+            RankingKind::LocalRecommendation,
+            weights,
+            true,
+            now,
+        );
+    }
+    tracks.sort_by(|left, right| {
+        right
+            .base_score
+            .total_cmp(&left.base_score)
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    Ok(LocalRankingSnapshot {
+        tracks,
+        ranking_date: ranking_date.to_string(),
+    })
+}
+
+/// Select an anchored greedy prefix without cloning the snapshot's full Track
+/// list. The anchor itself is never eligible for selection.
+pub(crate) fn rank_local_prefix(
+    snapshot: &LocalRankingSnapshot,
+    anchor_track_id: i64,
+    weights: &MixWeights,
+    limit: usize,
+) -> Option<Vec<MixTrack>> {
+    let anchor_index = snapshot
+        .tracks
+        .iter()
+        .position(|track| track.id == anchor_track_id)?;
+    if limit == 0 {
+        return Some(Vec::new());
+    }
+
+    let mut used = snapshot
+        .tracks
+        .iter()
+        .map(|track| track.id == anchor_track_id)
+        .collect::<Vec<_>>();
+    let mut previous_index = anchor_index;
+    let mut selected = Vec::with_capacity(limit.min(snapshot.tracks.len().saturating_sub(1)));
+    while selected.len() < limit {
+        let previous = &snapshot.tracks[previous_index];
+        let Some(mut best_index) = (0..snapshot.tracks.len()).find(|index| !used[*index]) else {
+            break;
+        };
+        let mut best_score = f64::NEG_INFINITY;
+        for (index, candidate) in snapshot.tracks.iter().enumerate() {
+            if used[index] {
+                continue;
+            }
+            let score = anchored_ordering_score(previous, candidate, candidate.base_score, weights);
+            if score > best_score
+                || (score == best_score && candidate.id < snapshot.tracks[best_index].id)
+            {
+                best_score = score;
+                best_index = index;
+            }
+        }
+        used[best_index] = true;
+        selected.push((best_index, best_score));
+        previous_index = best_index;
+    }
+
+    Some(
+        selected
+            .into_iter()
+            .map(|(index, score)| {
+                let mut track = snapshot.tracks[index].clone();
+                track.score = score;
+                track.score_display = format!("{score:.3}");
+                track
+            })
+            .collect(),
+    )
 }
 
 /// Rank every playable Track outside the manual context and explicit

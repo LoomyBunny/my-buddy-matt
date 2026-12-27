@@ -124,14 +124,30 @@ impl TestApp {
         self.wait_until_scan_state("completed");
     }
 
+    fn wait_until_up_next_completed(&self) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline {
+            if let Ok(response) = http_get(self.port, "/api/up-next/status")
+                && response.status == 200
+                && response.body.contains("\"state\":\"completed\"")
+            {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let last = http_get(self.port, "/api/up-next/status")
+            .map(|response| response.body)
+            .unwrap_or_default();
+        panic!("Up Next preparation did not complete; last status:\n{last}");
+    }
+
     fn get(&self, path: &str) -> HttpResponse {
         http_get(self.port, path).expect("HTTP request should succeed")
     }
 }
 
-fn release_scan_gate(gate_dir: &Path, index: usize) {
+fn wait_for_test_gate(gate_dir: &Path, index: usize) {
     let waiting = gate_dir.join(format!("waiting-{index}"));
-    let release = gate_dir.join(format!("release-{index}"));
     let deadline = Instant::now() + Duration::from_secs(15);
     while !waiting.exists() {
         assert!(
@@ -140,6 +156,11 @@ fn release_scan_gate(gate_dir: &Path, index: usize) {
         );
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+fn release_scan_gate(gate_dir: &Path, index: usize) {
+    wait_for_test_gate(gate_dir, index);
+    let release = gate_dir.join(format!("release-{index}"));
     fs::write(release, b"release").expect("release scan test gate");
 }
 
@@ -3184,9 +3205,13 @@ async fn enrichment_import_persists_valid_sidecar_and_rejects_invalid_sources() 
 
     let app = TestApp::start(&fixture.data_dir, &fixture.music_dir);
     app.wait_until_scan_completed();
+    app.wait_until_up_next_completed();
 
     let pool = app_database(&fixture.data_dir).await;
     let track_id = track_id_by_title(&pool, "Same Song").await;
+    let prepared_before: serde_json::Value =
+        serde_json::from_str(&app.get(&format!("/api/tracks/{track_id}/up-next")).body).unwrap();
+    assert_eq!(prepared_before["status"], "ready");
     let preferred_id =
         sqlx::query_scalar::<_, i64>("SELECT preferred_media_file_id FROM tracks WHERE id = ?")
             .bind(track_id)
@@ -3217,6 +3242,20 @@ async fn enrichment_import_persists_valid_sidecar_and_rejects_invalid_sources() 
     });
     let ok = http_post_json(app.port, "/api/enrichment/import", &import_body.to_string()).unwrap();
     assert_eq!(ok.status, 201, "valid import should succeed: {}", ok.body);
+    let prepared_after: serde_json::Value =
+        serde_json::from_str(&app.get(&format!("/api/tracks/{track_id}/up-next")).body).unwrap();
+    assert_eq!(
+        prepared_after["status"], "stale",
+        "Enrichment commits invalidate prepared ranking inputs atomically"
+    );
+    assert!(
+        prepared_after["current_provenance"]["input_revision"]
+            .as_i64()
+            .unwrap()
+            > prepared_before["provenance"]["input_revision"]
+                .as_i64()
+                .unwrap()
+    );
     let summary: serde_json::Value = serde_json::from_str(&ok.body).unwrap();
     assert_eq!(summary["track_id"].as_i64(), Some(track_id));
     assert_eq!(summary["genre_count"].as_i64(), Some(87));
@@ -4671,6 +4710,654 @@ async fn recent_cursor_uses_the_same_latest_full_listen_row_for_ordering() {
         )),
         vec!["2026-12-25T09:00:00.000Z", "2026-12-25T12:00:00.000Z"],
         "the expandable Full Listens retain their ascending crossing order"
+    );
+    pool.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prepared_up_next_is_deterministic_ordered_and_duplicate_free() {
+    let fixture = TestFixture::new();
+    for index in 0..5 {
+        write_tagged_flac_with_genres(
+            &fixture.music_dir.join(format!("track{index}.flac")),
+            &format!("Track {index}"),
+            &format!("Artist {index}"),
+            &format!("Album {index}"),
+            &["Rock"],
+        );
+    }
+    // A second encoding represents the same logical Track and must not produce
+    // a duplicate prepared candidate.
+    fs::copy(
+        fixture.music_dir.join("track1.flac"),
+        fixture.music_dir.join("track1-alternate.flac"),
+    )
+    .unwrap();
+
+    let app = TestApp::start_with_env(
+        &fixture.data_dir,
+        &fixture.music_dir,
+        &[
+            ("MY_BUDDY_MATT_TEST_UP_NEXT_BATCH_SIZE", "2"),
+            ("MY_BUDDY_MATT_TEST_UP_NEXT_CANDIDATE_LIMIT", "3"),
+        ],
+    );
+    app.wait_until_scan_completed();
+    app.wait_until_up_next_completed();
+
+    let pool = app_database(&fixture.data_dir).await;
+    let titles = (0..5)
+        .map(|index| format!("Track {index}"))
+        .collect::<Vec<_>>();
+    let mut track_ids = Vec::new();
+    for title in &titles {
+        track_ids.push(track_id_by_title(&pool, title).await);
+    }
+    let anchor = track_ids[2];
+    let response = app.get(&format!("/api/tracks/{anchor}/up-next"));
+    assert_eq!(response.status, 200, "{}", response.body);
+    let prepared: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+    assert_eq!(prepared["status"], "ready");
+    assert_eq!(prepared["anchor_track_id"], anchor);
+    assert_eq!(prepared["provenance"]["ranker_version"], "local-up-next-v1");
+    assert!(
+        prepared["provenance"]["scanner_generation"]
+            .as_str()
+            .is_some_and(|generation| !generation.is_empty())
+    );
+    assert!(
+        prepared["provenance"]["prepared_at"]
+            .as_str()
+            .is_some_and(|timestamp| !timestamp.is_empty())
+    );
+
+    let candidates = prepared["candidates"].as_array().unwrap();
+    let candidate_ids = candidates
+        .iter()
+        .map(|track| track["id"].as_i64().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        candidate_ids,
+        vec![track_ids[0], track_ids[1], track_ids[3]],
+        "equal-scoring candidates use Track ID order and exclude the anchor"
+    );
+    assert_eq!(
+        candidate_ids
+            .iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        candidate_ids.len()
+    );
+    for candidate in candidates {
+        assert_eq!(
+            app.get(candidate["audio_url"].as_str().unwrap()).status,
+            200,
+            "every prepared candidate must remain playable"
+        );
+    }
+
+    let retry = app.get(&format!("/api/tracks/{anchor}/up-next"));
+    assert_eq!(retry.status, 200);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&retry.body).unwrap(),
+        prepared,
+        "the read contract returns stored data without reranking"
+    );
+
+    let status: serde_json::Value =
+        serde_json::from_str(&app.get("/api/up-next/status").body).unwrap();
+    assert_eq!(status["state"], "completed");
+    assert_eq!(status["total_tracks"], 5);
+    assert_eq!(status["completed_tracks"], 5);
+    assert_eq!(status["candidate_limit"], 3);
+    assert_eq!(
+        status["scanner_generation"],
+        prepared["provenance"]["scanner_generation"]
+    );
+    pool.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prepared_up_next_restart_resumes_batches_and_reuses_completed_lists() {
+    let fixture = TestFixture::new();
+    for index in 0..5 {
+        write_tagged_flac_with_genres(
+            &fixture.music_dir.join(format!("track{index}.flac")),
+            &format!("Track {index}"),
+            &format!("Artist {index}"),
+            &format!("Album {index}"),
+            &["Jazz"],
+        );
+    }
+    let first_gate = fixture.data_dir.join("up-next-gate-first");
+    let first_gate_env = first_gate.to_string_lossy().into_owned();
+    let first_envs = [
+        ("MY_BUDDY_MATT_TEST_UP_NEXT_BATCH_SIZE", "2"),
+        ("MY_BUDDY_MATT_TEST_UP_NEXT_CANDIDATE_LIMIT", "2"),
+        (
+            "MY_BUDDY_MATT_TEST_UP_NEXT_GATE_DIR",
+            first_gate_env.as_str(),
+        ),
+    ];
+    let first_app = TestApp::start_with_env(&fixture.data_dir, &fixture.music_dir, &first_envs);
+    first_app.wait_until_scan_completed();
+    wait_for_test_gate(&first_gate, 0);
+
+    let pool = app_database(&fixture.data_dir).await;
+    let first_anchor = track_id_by_title(&pool, "Track 0").await;
+    pool.close().await;
+    let first_status: serde_json::Value =
+        serde_json::from_str(&first_app.get("/api/up-next/status").body).unwrap();
+    assert_eq!(first_status["state"], "processing");
+    assert_eq!(first_status["completed_tracks"], 2);
+    assert_eq!(first_status["total_tracks"], 5);
+    let first_prepared_response = first_app.get(&format!("/api/tracks/{first_anchor}/up-next"));
+    assert_eq!(first_prepared_response.status, 200);
+    let first_prepared: serde_json::Value =
+        serde_json::from_str(&first_prepared_response.body).unwrap();
+    assert_eq!(first_prepared["status"], "ready");
+    drop(first_app);
+
+    let second_gate = fixture.data_dir.join("up-next-gate-second");
+    let second_gate_env = second_gate.to_string_lossy().into_owned();
+    let second_envs = [
+        ("MY_BUDDY_MATT_TEST_UP_NEXT_BATCH_SIZE", "2"),
+        ("MY_BUDDY_MATT_TEST_UP_NEXT_CANDIDATE_LIMIT", "2"),
+        (
+            "MY_BUDDY_MATT_TEST_UP_NEXT_GATE_DIR",
+            second_gate_env.as_str(),
+        ),
+    ];
+    let second_app = TestApp::start_with_env(&fixture.data_dir, &fixture.music_dir, &second_envs);
+    second_app.wait_until_scan_completed();
+    wait_for_test_gate(&second_gate, 0);
+    let resumed_status: serde_json::Value =
+        serde_json::from_str(&second_app.get("/api/up-next/status").body).unwrap();
+    assert_eq!(resumed_status["state"], "processing");
+    assert_eq!(
+        resumed_status["completed_tracks"], 4,
+        "restart continues after the durable keyset instead of repeating batch one"
+    );
+    assert_eq!(
+        resumed_status["scanner_generation"], first_status["scanner_generation"],
+        "an unchanged Library keeps the same scanner generation"
+    );
+    let resumed_prepared: serde_json::Value = serde_json::from_str(
+        &second_app
+            .get(&format!("/api/tracks/{first_anchor}/up-next"))
+            .body,
+    )
+    .unwrap();
+    assert_eq!(
+        resumed_prepared, first_prepared,
+        "restart must not rewrite an already completed list"
+    );
+
+    release_scan_gate(&second_gate, 0);
+    wait_for_test_gate(&second_gate, 1);
+    let completed_status: serde_json::Value =
+        serde_json::from_str(&second_app.get("/api/up-next/status").body).unwrap();
+    assert_eq!(completed_status["state"], "completed");
+    assert_eq!(completed_status["completed_tracks"], 5);
+    release_scan_gate(&second_gate, 1);
+    drop(second_app);
+
+    let third_envs = [
+        ("MY_BUDDY_MATT_TEST_UP_NEXT_BATCH_SIZE", "2"),
+        ("MY_BUDDY_MATT_TEST_UP_NEXT_CANDIDATE_LIMIT", "2"),
+    ];
+    let third_app = TestApp::start_with_env(&fixture.data_dir, &fixture.music_dir, &third_envs);
+    third_app.wait_until_scan_completed();
+    third_app.wait_until_up_next_completed();
+    let reused_status: serde_json::Value =
+        serde_json::from_str(&third_app.get("/api/up-next/status").body).unwrap();
+    assert_eq!(reused_status["state"], "completed");
+    assert_eq!(reused_status["completed_tracks"], 5);
+    assert_eq!(reused_status["reused_tracks"], 5);
+    let reused_prepared: serde_json::Value = serde_json::from_str(
+        &third_app
+            .get(&format!("/api/tracks/{first_anchor}/up-next"))
+            .body,
+    )
+    .unwrap();
+    assert_eq!(
+        reused_prepared, first_prepared,
+        "an unchanged completed run is reused byte-for-byte"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prepared_up_next_ranking_input_changes_are_stale_and_reprepared() {
+    let fixture = TestFixture::new();
+    for index in 0..4 {
+        write_tagged_flac_with_genres(
+            &fixture.music_dir.join(format!("track{index}.flac")),
+            &format!("Track {index}"),
+            &format!("Artist {index}"),
+            &format!("Album {index}"),
+            &["Rock"],
+        );
+    }
+    let app = TestApp::start_with_env(
+        &fixture.data_dir,
+        &fixture.music_dir,
+        &[("MY_BUDDY_MATT_TEST_UP_NEXT_CANDIDATE_LIMIT", "3")],
+    );
+    app.wait_until_scan_completed();
+    app.wait_until_up_next_completed();
+    let pool = app_database(&fixture.data_dir).await;
+    let mut ids = Vec::new();
+    for index in 0..4 {
+        ids.push(track_id_by_title(&pool, &format!("Track {index}")).await);
+    }
+    let anchor = ids[0];
+    let before: serde_json::Value =
+        serde_json::from_str(&app.get(&format!("/api/tracks/{anchor}/up-next")).body).unwrap();
+    assert_eq!(before["status"], "ready");
+
+    let heard_duration =
+        sqlx::query_scalar::<_, i64>("SELECT duration_ms FROM tracks WHERE id = ?")
+            .bind(ids[3])
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let heard_body = manual_track_full_listen_body(
+        ids[3],
+        "up-next-input-playback",
+        &rfc3339_days_ago(1),
+        heard_duration,
+        heard_duration,
+    );
+    let heard = put_full_listen(
+        app.port,
+        "up-next-input-session",
+        "up-next-input-playback",
+        &heard_body,
+    )
+    .unwrap();
+    assert_eq!(heard.status, 201, "{}", heard.body);
+
+    let stale: serde_json::Value =
+        serde_json::from_str(&app.get(&format!("/api/tracks/{anchor}/up-next")).body).unwrap();
+    assert_eq!(stale["status"], "stale");
+    assert_eq!(stale["candidates"], serde_json::json!([]));
+    assert_eq!(
+        stale["provenance"]["input_revision"],
+        before["provenance"]["input_revision"]
+    );
+    assert!(
+        stale["current_provenance"]["input_revision"]
+            .as_i64()
+            .unwrap()
+            > before["provenance"]["input_revision"].as_i64().unwrap()
+    );
+    let stale_status: serde_json::Value =
+        serde_json::from_str(&app.get("/api/up-next/status").body).unwrap();
+    assert_eq!(stale_status["state"], "stale");
+
+    let protected_counts = || async {
+        sqlx::query_as::<_, (i64, i64, i64, i64, i64, i64, i64)>(
+            "SELECT \
+               (SELECT COUNT(*) FROM media_files), \
+               (SELECT COUNT(*) FROM tracks), \
+               (SELECT COUNT(*) FROM track_full_listens), \
+               (SELECT COUNT(*) FROM playback_sessions), \
+               (SELECT COUNT(*) FROM mixes), \
+               (SELECT COUNT(*) FROM mix_tracks), \
+               (SELECT COUNT(*) FROM track_enrichment)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    let counts_before = protected_counts().await;
+    let identities_before = sqlx::query_as::<_, (i64, Option<String>)>(
+        "SELECT id, normalized_identity_key FROM tracks ORDER BY id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+
+    let rescan = http_request(app.port, "POST", "/rescan", &[], None).unwrap();
+    assert_eq!(rescan.status, 303);
+    app.wait_until_scan_completed();
+    app.wait_until_up_next_completed();
+    let reprepared: serde_json::Value =
+        serde_json::from_str(&app.get(&format!("/api/tracks/{anchor}/up-next")).body).unwrap();
+    assert_eq!(reprepared["status"], "ready");
+    assert_eq!(
+        reprepared["provenance"]["scanner_generation"],
+        before["provenance"]["scanner_generation"]
+    );
+    assert!(
+        reprepared["provenance"]["input_revision"].as_i64().unwrap()
+            > before["provenance"]["input_revision"].as_i64().unwrap()
+    );
+    assert_eq!(protected_counts().await, counts_before);
+    assert_eq!(
+        sqlx::query_as::<_, (i64, Option<String>)>(
+            "SELECT id, normalized_identity_key FROM tracks ORDER BY id",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap(),
+        identities_before,
+        "post-scan preparation must not rewrite Track Identity"
+    );
+
+    let revision = reprepared["provenance"]["input_revision"].as_i64().unwrap();
+    let retry = put_full_listen(
+        app.port,
+        "up-next-input-session",
+        "up-next-input-playback",
+        &heard_body,
+    )
+    .unwrap();
+    assert_eq!(retry.status, 200);
+    let after_retry: serde_json::Value =
+        serde_json::from_str(&app.get(&format!("/api/tracks/{anchor}/up-next")).body).unwrap();
+    assert_eq!(after_retry["status"], "ready");
+    assert_eq!(
+        after_retry["provenance"]["input_revision"].as_i64(),
+        Some(revision),
+        "an idempotent callback retry is not a new ranking input"
+    );
+    pool.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prepared_up_next_invalidates_old_generations_and_marks_unavailable_tracks() {
+    let fixture = TestFixture::new();
+    for index in 0..5 {
+        write_tagged_flac_with_genres(
+            &fixture.music_dir.join(format!("track{index}.flac")),
+            &format!("Track {index}"),
+            &format!("Artist {index}"),
+            &format!("Album {index}"),
+            &["Jazz"],
+        );
+    }
+    let gate_dir = fixture.data_dir.join("up-next-generation-gate");
+    let gate_env = gate_dir.to_string_lossy().into_owned();
+    let app = TestApp::start_with_env(
+        &fixture.data_dir,
+        &fixture.music_dir,
+        &[
+            ("MY_BUDDY_MATT_TEST_UP_NEXT_BATCH_SIZE", "2"),
+            ("MY_BUDDY_MATT_TEST_UP_NEXT_CANDIDATE_LIMIT", "2"),
+            ("MY_BUDDY_MATT_TEST_UP_NEXT_GATE_DIR", gate_env.as_str()),
+        ],
+    );
+    app.wait_until_scan_completed();
+    for index in 0..3 {
+        release_scan_gate(&gate_dir, index);
+    }
+    app.wait_until_up_next_completed();
+
+    let pool = app_database(&fixture.data_dir).await;
+    let first_anchor = track_id_by_title(&pool, "Track 0").await;
+    let removed_anchor = track_id_by_title(&pool, "Track 4").await;
+    pool.close().await;
+    let old_prepared: serde_json::Value = serde_json::from_str(
+        &app.get(&format!("/api/tracks/{removed_anchor}/up-next"))
+            .body,
+    )
+    .unwrap();
+    assert_eq!(old_prepared["status"], "ready");
+
+    // Reuse the gate directory for the manual rescan, but make its first gate
+    // new so the old last Track can be observed while the new run is partial.
+    fs::remove_file(gate_dir.join("waiting-0")).unwrap();
+    fs::remove_file(gate_dir.join("release-0")).unwrap();
+    fs::remove_file(fixture.music_dir.join("track4.flac")).unwrap();
+    write_tagged_flac_with_genres(
+        &fixture.music_dir.join("new.flac"),
+        "New Track",
+        "New Artist",
+        "New Album",
+        &["Jazz"],
+    );
+    let rescan = http_request(app.port, "POST", "/rescan", &[], None).unwrap();
+    assert_eq!(rescan.status, 303);
+    app.wait_until_scan_completed();
+    wait_for_test_gate(&gate_dir, 0);
+
+    let processing: serde_json::Value =
+        serde_json::from_str(&app.get("/api/up-next/status").body).unwrap();
+    assert_eq!(processing["state"], "processing");
+    assert_eq!(processing["completed_tracks"], 2);
+    assert_ne!(
+        processing["scanner_generation"],
+        old_prepared["provenance"]["scanner_generation"]
+    );
+    let stale: serde_json::Value = serde_json::from_str(
+        &app.get(&format!("/api/tracks/{removed_anchor}/up-next"))
+            .body,
+    )
+    .unwrap();
+    assert_eq!(stale["status"], "stale");
+    assert_eq!(stale["candidates"], serde_json::json!([]));
+    assert_eq!(
+        stale["provenance"]["scanner_generation"],
+        old_prepared["provenance"]["scanner_generation"]
+    );
+    assert_eq!(
+        stale["current_provenance"]["scanner_generation"],
+        processing["scanner_generation"]
+    );
+
+    release_scan_gate(&gate_dir, 0);
+    app.wait_until_up_next_completed();
+    let unavailable: serde_json::Value = serde_json::from_str(
+        &app.get(&format!("/api/tracks/{removed_anchor}/up-next"))
+            .body,
+    )
+    .unwrap();
+    assert_eq!(unavailable["status"], "unavailable");
+    assert_eq!(unavailable["candidates"], serde_json::json!([]));
+    assert_eq!(
+        unavailable["provenance"]["scanner_generation"],
+        processing["scanner_generation"]
+    );
+
+    let pool = app_database(&fixture.data_dir).await;
+    let new_anchor = track_id_by_title(&pool, "New Track").await;
+    pool.close().await;
+    let new_prepared: serde_json::Value =
+        serde_json::from_str(&app.get(&format!("/api/tracks/{new_anchor}/up-next")).body).unwrap();
+    assert_eq!(new_prepared["status"], "ready");
+    let candidate_ids = new_prepared["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|candidate| candidate["id"].as_i64().unwrap())
+        .collect::<Vec<_>>();
+    assert!(!candidate_ids.contains(&new_anchor));
+    assert!(!candidate_ids.contains(&removed_anchor));
+    assert_eq!(
+        candidate_ids
+            .iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        candidate_ids.len()
+    );
+
+    let first_prepared: serde_json::Value =
+        serde_json::from_str(&app.get(&format!("/api/tracks/{first_anchor}/up-next")).body)
+            .unwrap();
+    assert_eq!(first_prepared["status"], "ready");
+    assert!(
+        first_prepared["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|candidate| candidate["id"].as_i64() != Some(removed_anchor))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prepared_up_next_processes_large_library_in_bounded_batches() {
+    const TRACK_COUNT: i64 = 2_000;
+    const RELATION_COUNT: i64 = 100;
+    let fixture = TestFixture::new();
+    let app = TestApp::start_with_env(
+        &fixture.data_dir,
+        &fixture.music_dir,
+        &[
+            ("MY_BUDDY_MATT_TEST_UP_NEXT_BATCH_SIZE", "64"),
+            ("MY_BUDDY_MATT_TEST_UP_NEXT_CANDIDATE_LIMIT", "3"),
+        ],
+    );
+    app.wait_until_scan_completed();
+    app.wait_until_up_next_completed();
+
+    // Arrange a large logical Library without thousands of tag writes. Every
+    // Media File is a real fixture-backed file with current size/mtime and
+    // scanner versions, so the HTTP rescan exercises the unchanged-file path.
+    let bulk_dir = fixture.music_dir.join("bulk");
+    fs::create_dir_all(&bulk_dir).unwrap();
+    let source = fixture_path("track.flac");
+    let source_sha = sha256_hex(&source);
+    let pool = app_database(&fixture.data_dir).await;
+    let mut tx = pool.begin().await.unwrap();
+    for relation in 0..RELATION_COUNT {
+        sqlx::query("INSERT INTO artists (id, name) VALUES (?, ?)")
+            .bind(relation + 1)
+            .bind(format!("Bulk Artist {relation:03}"))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO albums (id, title, album_artist_id) VALUES (?, ?, ?)")
+            .bind(relation + 1)
+            .bind(format!("Bulk Album {relation:03}"))
+            .bind(relation + 1)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+    }
+    for index in 0..TRACK_COUNT {
+        let relation = index % RELATION_COUNT;
+        let genre = if index % 2 == 0 { "Rock" } else { "Jazz" };
+        let title = format!("Bulk Track {index:05}");
+        sqlx::query(
+            "INSERT INTO tracks (\
+                id, preferred_media_file_id, normalized_identity_key, title, album_id, \
+                disc_number, track_number, year, genre, duration_ms\
+             ) VALUES (?, NULL, ?, ?, ?, 1, ?, 2026, ?, 180000)",
+        )
+        .bind(index + 1)
+        .bind(format!("bulk-track-identity:{index}"))
+        .bind(&title)
+        .bind(relation + 1)
+        .bind(index + 1)
+        .bind(genre)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO track_artists (track_id, artist_id, position) VALUES (?, ?, 0)")
+            .bind(index + 1)
+            .bind(relation + 1)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO track_genres (track_id, normalized_value, source) \
+             VALUES (?, ?, 'embedded-tag')",
+        )
+        .bind(index + 1)
+        .bind(genre.to_lowercase())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+
+        let relative_path = format!("bulk/track{index:05}.flac");
+        let destination = fixture.music_dir.join(&relative_path);
+        if fs::hard_link(&source, &destination).is_err() {
+            fs::copy(&source, &destination).unwrap();
+        }
+        let metadata = fs::metadata(&destination).unwrap();
+        let modified_ns = metadata
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+            .min(i64::MAX as u128) as i64;
+        sqlx::query(
+            "INSERT INTO media_files (\
+                id, track_id, path, identity_diagnostic, file_size, modified_ns, \
+                fidelity_rank, genres_version, identifier_version, content_sha256\
+             ) VALUES (?, ?, ?, NULL, ?, ?, 0, 1, 1, ?)",
+        )
+        .bind(index + 1)
+        .bind(index + 1)
+        .bind(&relative_path)
+        .bind(metadata.len() as i64)
+        .bind(modified_ns)
+        .bind(&source_sha)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE tracks SET preferred_media_file_id = ? WHERE id = ?")
+            .bind(index + 1)
+            .bind(index + 1)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+    }
+    tx.commit().await.unwrap();
+
+    let rescan = http_request(app.port, "POST", "/rescan", &[], None).unwrap();
+    assert_eq!(rescan.status, 303);
+    app.wait_until_scan_completed();
+    app.wait_until_up_next_completed();
+    let status: serde_json::Value =
+        serde_json::from_str(&app.get("/api/up-next/status").body).unwrap();
+    assert_eq!(status["state"], "completed");
+    assert_eq!(status["total_tracks"], TRACK_COUNT);
+    assert_eq!(status["completed_tracks"], TRACK_COUNT);
+    assert_eq!(status["batch_size"], 64);
+    assert_eq!(status["candidate_limit"], 3);
+
+    for index in [0, TRACK_COUNT / 2, TRACK_COUNT - 1] {
+        let title = format!("Bulk Track {index:05}");
+        let anchor = track_id_by_title(&pool, &title).await;
+        let prepared: serde_json::Value =
+            serde_json::from_str(&app.get(&format!("/api/tracks/{anchor}/up-next")).body).unwrap();
+        assert_eq!(prepared["status"], "ready");
+        assert_eq!(
+            prepared["provenance"]["scanner_generation"],
+            status["scanner_generation"]
+        );
+        let candidates = prepared["candidates"].as_array().unwrap();
+        assert_eq!(candidates.len(), 3);
+        let ids = candidates
+            .iter()
+            .map(|candidate| candidate["id"].as_i64().unwrap())
+            .collect::<Vec<_>>();
+        assert!(!ids.contains(&anchor));
+        assert_eq!(
+            ids.iter().collect::<std::collections::HashSet<_>>().len(),
+            ids.len()
+        );
+        assert_eq!(
+            app.get(candidates[0]["audio_url"].as_str().unwrap()).status,
+            200
+        );
+    }
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM tracks")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        TRACK_COUNT
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM media_files")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        TRACK_COUNT
     );
     pool.close().await;
 }

@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use my_buddy_matt::config::Config;
-use my_buddy_matt::{db, library, mixes, musicbrainz, routes};
+use my_buddy_matt::{db, library, mixes, musicbrainz, routes, scan_lifecycle, up_next};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -15,21 +15,29 @@ async fn main() -> Result<()> {
 
     let config = Config::from_env()?;
     let pool = db::open(&config.data_dir).await?;
-    library::begin_scan(&pool).await?;
+    scan_lifecycle::begin_scan(&pool).await?;
     let scan_options = library::ScanOptions {
         batch_size: config.scan_batch_size,
         batch_delay: config.scan_batch_delay,
         test_gate_dir: config.test_scan_gate_dir,
     };
+    let up_next_options = up_next::UpNextOptions {
+        batch_size: config.up_next_batch_size,
+        candidate_limit: config.up_next_candidate_limit,
+        batch_delay: config.up_next_batch_delay,
+        test_gate_dir: config.test_up_next_gate_dir,
+    };
+    let mix_weights = mixes::MixWeights::from_env();
     let scan_coordinator = Arc::new(library::ScanCoordinator::new(true));
     let state = Arc::new(routes::AppState {
         pool: pool.clone(),
         music_dir: config.music_dir.clone(),
         scan_options: scan_options.clone(),
+        up_next_options: up_next_options.clone(),
         scan_coordinator: scan_coordinator.clone(),
         mix_cache: Arc::new(mixes::MixCache::new()),
         daily_artists_cache: Arc::new(routes::DailyArtistsCache::new()),
-        mix_weights: mixes::MixWeights::from_env(),
+        mix_weights: mix_weights.clone(),
         musicbrainz: Arc::new(musicbrainz::MusicBrainzService::production(pool.clone())),
         expected_authorities: Arc::from(config.expected_authorities.clone()),
     });
@@ -41,7 +49,14 @@ async fn main() -> Result<()> {
     let scan_pool = pool;
     let scan_music_dir = config.music_dir.clone();
     tokio::spawn(async move {
-        library::run_scan(scan_pool, scan_music_dir, scan_options).await;
+        scan_lifecycle::run_scan(
+            scan_pool,
+            scan_music_dir,
+            scan_options,
+            up_next_options,
+            mix_weights,
+        )
+        .await;
         scan_coordinator.finish();
     });
 

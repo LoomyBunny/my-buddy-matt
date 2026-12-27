@@ -55,6 +55,10 @@ docker compose up -d
 | `MIX_HISTORY_WEIGHT` | `0.35`   | Local listening history weight                  |
 | `MIX_SONIC_WEIGHT`   | `0.15`   | Sonic transition weight                         |
 | `MIX_DIVERSITY_WEIGHT` | `0.05` | Adjacent Artist/Album penalty weight          |
+| `MY_BUDDY_MATT_TEST_UP_NEXT_BATCH_SIZE` | `8` | Anchor Tracks per persistent Up Next write batch |
+| `MY_BUDDY_MATT_TEST_UP_NEXT_CANDIDATE_LIMIT` | `25` | Maximum prepared candidates stored per Track |
+| `MY_BUDDY_MATT_TEST_UP_NEXT_DELAY_MS` | `0` | Test delay between Up Next batches |
+| `MY_BUDDY_MATT_TEST_UP_NEXT_GATE_DIR` | unset | Test gate directory for restart/resume synchronization |
 | `ENRICHMENT_ALLOWED_EMBEDDING_SHA256` | pinned spike model | Override the accepted Essentia embedding extractor hash |
 | `ENRICHMENT_ALLOWED_CLASSIFIER_SHA256` | pinned spike model | Override the accepted Essentia genre classifier hash |
 
@@ -66,7 +70,7 @@ Optional sonic Enrichment (BPM, key, energy, loudness, genre scores) can be impo
 
 ### Playback and recommendation contracts
 
-Playback Sessions, idempotent Full Listens, Mix Candidate saving, cursor-paginated Recent queries, listening aggregates, and the stateless local recommendation endpoint are specified in [docs/playback-api.md](docs/playback-api.md). The active Playback Queue remains client-held; recommendations use local Library, Full Listen, Metadata, and Enrichment data without outbound calls.
+Playback Sessions, idempotent Full Listens, Mix Candidate saving, cursor-paginated Recent queries, listening aggregates, persistent prepared Up Next reads, and the stateless local recommendation endpoint are specified in [docs/playback-api.md](docs/playback-api.md). The active Playback Queue remains client-held; prepared lists and recommendations use local Library, Full Listen, Metadata, and Enrichment data without outbound calls.
 
 ### Read-only MusicBrainz/Picard pilot
 

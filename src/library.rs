@@ -190,7 +190,7 @@ pub async fn begin_scan(pool: &SqlitePool) -> Result<()> {
     Ok(())
 }
 
-pub async fn run_scan(pool: SqlitePool, music_dir: PathBuf, options: ScanOptions) {
+pub async fn run_scan(pool: SqlitePool, music_dir: PathBuf, options: ScanOptions) -> bool {
     match scan_library(&pool, &music_dir, &options).await {
         Ok(summary) => {
             tracing::info!(
@@ -202,12 +202,14 @@ pub async fn run_scan(pool: SqlitePool, music_dir: PathBuf, options: ScanOptions
                 removed = summary.removed,
                 "finished Library scan"
             );
+            true
         }
         Err(error) => {
             tracing::error!(%error, "Library scan failed");
             if let Err(status_error) = mark_failed(&pool, &format!("{error:#}")).await {
                 tracing::error!(%status_error, "failed to record failed Library scan status");
             }
+            false
         }
     }
 }

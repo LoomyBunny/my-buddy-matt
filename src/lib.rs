@@ -8,3 +8,5 @@ pub mod musicbrainz;
 pub mod placeholder;
 pub mod playback;
 pub mod routes;
+pub mod scan_lifecycle;
+pub mod up_next;

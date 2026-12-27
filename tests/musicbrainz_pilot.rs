@@ -585,6 +585,7 @@ async fn start_app(fixture: &PilotFixture, service: MusicBrainzService) -> Runni
             batch_delay: Duration::ZERO,
             test_gate_dir: None,
         },
+        up_next_options: my_buddy_matt::up_next::UpNextOptions::default(),
         scan_coordinator: Arc::new(library::ScanCoordinator::new(false)),
         mix_cache: Arc::new(MixCache::new()),
         daily_artists_cache: Arc::new(DailyArtistsCache::new()),

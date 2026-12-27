@@ -10,6 +10,8 @@ use tokio::io::AsyncReadExt;
 use unicode_casefold::UnicodeCaseFold;
 use unicode_normalization::UnicodeNormalization;
 
+use crate::up_next;
+
 const SIDECAR_SCHEMA_VERSION: &str = "my-buddy-matt/essentia-sidecar-v1";
 const GENRE_COUNT: usize = 87;
 
@@ -260,6 +262,11 @@ pub async fn import_sidecar(
     .execute(&mut *transaction)
     .await
     .map_err(|error| internal(error, "failed to upsert Track enrichment"))?;
+    up_next::invalidate_ranking_inputs_tx(&mut transaction)
+        .await
+        .map_err(|error| {
+            ImportError::Internal(error.context("failed to invalidate prepared Up Next data"))
+        })?;
 
     transaction
         .commit()

@@ -69,8 +69,16 @@ A period of playback begun by a **User**'s explicit selection of a **Track**, **
 _Avoid_: Play Event, listening session
 
 **Playback Queue**:
-The fixed, Session-local sequence of **Tracks** formed when a **Playback Session** starts, with selected **Album** or **Mix** Tracks first and locally ranked Tracks afterward. A Track is not repeated within a Session.
+The fixed, Session-local sequence of **Tracks** formed when a **Playback Session** starts, with selected **Album** or **Mix** Tracks first and **Up Next** candidates afterward. A Track is not repeated within a Session.
 _Avoid_: Dynamic queue, endless queue
+
+**Up Next**:
+The ordered **Track** candidates eligible to follow another Track in a **Playback Queue**. The anchor Track and duplicates are excluded; selected context and already-queued Tracks are filtered without reordering the remaining candidates.
+_Avoid_: Endless radio, dynamic recommendations
+
+**Prepared Up Next List**:
+A bounded, persistent snapshot of **Up Next** candidates for one anchor **Track**, with scanner-generation and ranking-input provenance. It is distinct from the active **Playback Queue** and may be ready, pending, unavailable, or stale.
+_Avoid_: Saved Mix, server-held Session Queue
 
 **Track Playback**:
 One playback of a **Track** within a **Playback Session**, from its selection or auto-play until another Track begins or the Session ends. At most one **Full Listen** can be earned per Track Playback.

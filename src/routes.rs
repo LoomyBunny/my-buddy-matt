@@ -23,6 +23,8 @@ use crate::mixes::{self, MixCache, MixKind, MixWeights};
 use crate::musicbrainz::{self, MusicBrainzService};
 use crate::placeholder::Placeholder;
 use crate::playback::{self, FullListenRequest};
+use crate::scan_lifecycle;
+use crate::up_next::{self, UpNextOptions};
 
 const HTMX_JS: &[u8] = include_bytes!("../static/htmx.min.js");
 const APP_JS: &[u8] = include_bytes!("../static/app.js");
@@ -32,6 +34,7 @@ pub struct AppState {
     pub pool: SqlitePool,
     pub music_dir: PathBuf,
     pub scan_options: ScanOptions,
+    pub up_next_options: UpNextOptions,
     pub scan_coordinator: Arc<ScanCoordinator>,
     pub mix_cache: Arc<MixCache>,
     pub daily_artists_cache: Arc<DailyArtistsCache>,
@@ -129,6 +132,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route("/api/full-listens", get(list_full_listens))
         .route("/api/recommendations/local", post(local_recommendations))
+        .route("/api/up-next/status", get(up_next_status))
+        .route("/api/tracks/:id/up-next", get(prepared_up_next))
         .route("/api/mix-candidates/save", post(save_mix_candidate))
         .route(
             "/api/tracks/:id/listening-stats",
@@ -602,7 +607,7 @@ async fn rescan(
     headers: HeaderMap,
 ) -> Result<Response, Response> {
     if state.scan_coordinator.try_start() {
-        if let Err(error) = crate::library::begin_scan(&state.pool).await {
+        if let Err(error) = scan_lifecycle::begin_scan(&state.pool).await {
             state.scan_coordinator.finish();
             return Err(internal_error(error, "failed to start manual Library scan"));
         }
@@ -610,9 +615,11 @@ async fn rescan(
         let pool = state.pool.clone();
         let music_dir = state.music_dir.clone();
         let options = state.scan_options.clone();
+        let up_next_options = state.up_next_options.clone();
+        let weights = state.mix_weights.clone();
         let coordinator = state.scan_coordinator.clone();
         tokio::spawn(async move {
-            crate::library::run_scan(pool, music_dir, options).await;
+            scan_lifecycle::run_scan(pool, music_dir, options, up_next_options, weights).await;
             coordinator.finish();
         });
     }
@@ -1584,6 +1591,30 @@ async fn local_recommendations(
     .await
     .map_err(mix_error_response)?;
     Ok(Json(response))
+}
+
+async fn up_next_status(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<up_next::UpNextStatus>, Response> {
+    let host = load_host(&state.pool).await?;
+    let status = up_next::status(&state.pool, host.id, &state.mix_weights)
+        .await
+        .map_err(|error| internal_error(error, "failed to load Up Next status"))?;
+    Ok(Json(status))
+}
+
+async fn prepared_up_next(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+) -> Result<Response, Response> {
+    let host = load_host(&state.pool).await?;
+    let prepared = up_next::get_prepared_up_next(&state.pool, host.id, id, &state.mix_weights)
+        .await
+        .map_err(|error| internal_error(error, "failed to load prepared Up Next list"))?;
+    match prepared {
+        Some(prepared) => Ok(Json(prepared).into_response()),
+        None => Ok(StatusCode::NOT_FOUND.into_response()),
+    }
 }
 
 #[derive(Debug, Deserialize)]

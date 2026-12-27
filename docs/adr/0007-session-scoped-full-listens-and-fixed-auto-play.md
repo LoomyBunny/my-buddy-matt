@@ -1,5 +1,7 @@
 # Session-scoped Full Listens and fixed local auto-play
 
+> ADR-0009 adds persistent prepared Up Next lists and their validity model. The Session, Full Listen, Mix Play, and client-held active-Queue decisions here remain; player consumption of prepared lists is tracked in #21.
+
 We replace raw started/progress/completed/skipped Play Events with **Playback Sessions** and **Track Full Listen occurrences**. A Full Listen requires accumulated playback of at least 50% of a Track's media duration—repeated passages count, while pauses, buffering, and seeks do not—and each Session has a fixed local **Playback Queue** that prioritizes the selected Album or Mix before locally ranked recommendations. This keeps **Recent** grouped by manual intent and prevents callback volume, playback speed, or seeking from inflating listening history.
 
 **Considered Options**: We rejected retaining the raw event stream because routine callbacks duplicate Full Listens, grow quickly, and have no current product use. We rejected deriving Mix popularity from every historical play of member Tracks because frequently heard songs would make a new or poor-flowing Mix look popular; Mix Plays must be scoped to Sessions where that Mix was selected and to Tracks belonging to it. We rejected continuously reordering the queue because playback would change beneath the User, and rejected inferring Album or Mix context from the page containing a Track button because identical Track actions would then have different meanings.

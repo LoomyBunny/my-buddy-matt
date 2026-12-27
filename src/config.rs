@@ -8,6 +8,8 @@ pub const DEFAULT_MUSIC_DIR: &str = "/music";
 pub const DEFAULT_DATA_DIR: &str = "/data";
 pub const DEFAULT_PORT: u16 = 8080;
 pub const DEFAULT_SCAN_BATCH_SIZE: usize = 25;
+pub const DEFAULT_UP_NEXT_BATCH_SIZE: usize = 8;
+pub const DEFAULT_UP_NEXT_CANDIDATE_LIMIT: usize = 25;
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -18,6 +20,10 @@ pub struct Config {
     pub scan_batch_size: usize,
     pub scan_batch_delay: Duration,
     pub test_scan_gate_dir: Option<PathBuf>,
+    pub up_next_batch_size: usize,
+    pub up_next_candidate_limit: usize,
+    pub up_next_batch_delay: Duration,
+    pub test_up_next_gate_dir: Option<PathBuf>,
 }
 
 impl Config {
@@ -66,6 +72,33 @@ impl Config {
         };
         let test_scan_gate_dir =
             optional_env("MY_BUDDY_MATT_TEST_SCAN_GATE_DIR")?.map(PathBuf::from);
+        let up_next_batch_size = match optional_env("MY_BUDDY_MATT_TEST_UP_NEXT_BATCH_SIZE")? {
+            Some(value) => value
+                .parse::<usize>()
+                .with_context(|| format!("invalid Up Next batch size {value:?}"))?,
+            None => DEFAULT_UP_NEXT_BATCH_SIZE,
+        };
+        if up_next_batch_size == 0 {
+            anyhow::bail!("MY_BUDDY_MATT_TEST_UP_NEXT_BATCH_SIZE must be at least 1");
+        }
+        let up_next_candidate_limit =
+            match optional_env("MY_BUDDY_MATT_TEST_UP_NEXT_CANDIDATE_LIMIT")? {
+                Some(value) => value
+                    .parse::<usize>()
+                    .with_context(|| format!("invalid Up Next candidate limit {value:?}"))?,
+                None => DEFAULT_UP_NEXT_CANDIDATE_LIMIT,
+            };
+        if up_next_candidate_limit == 0 {
+            anyhow::bail!("MY_BUDDY_MATT_TEST_UP_NEXT_CANDIDATE_LIMIT must be at least 1");
+        }
+        let up_next_delay_ms = match optional_env("MY_BUDDY_MATT_TEST_UP_NEXT_DELAY_MS")? {
+            Some(value) => value
+                .parse::<u64>()
+                .with_context(|| format!("invalid Up Next delay {value:?}"))?,
+            None => 0,
+        };
+        let test_up_next_gate_dir =
+            optional_env("MY_BUDDY_MATT_TEST_UP_NEXT_GATE_DIR")?.map(PathBuf::from);
 
         Ok(Self {
             music_dir,
@@ -75,6 +108,10 @@ impl Config {
             scan_batch_size,
             scan_batch_delay: Duration::from_millis(scan_delay_ms),
             test_scan_gate_dir,
+            up_next_batch_size,
+            up_next_candidate_limit,
+            up_next_batch_delay: Duration::from_millis(up_next_delay_ms),
+            test_up_next_gate_dir,
         })
     }
 }
