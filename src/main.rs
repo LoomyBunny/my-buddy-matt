@@ -15,7 +15,7 @@ async fn main() -> Result<()> {
 
     let config = Config::from_env()?;
     let pool = db::open(&config.data_dir).await?;
-    scan_lifecycle::begin_scan(&pool).await?;
+    let worker_token = scan_lifecycle::begin_scan(&pool).await?;
     let scan_options = library::ScanOptions {
         batch_size: config.scan_batch_size,
         batch_delay: config.scan_batch_delay,
@@ -55,9 +55,10 @@ async fn main() -> Result<()> {
             scan_options,
             up_next_options,
             mix_weights,
+            scan_coordinator,
+            worker_token,
         )
         .await;
-        scan_coordinator.finish();
     });
 
     tracing::info!(

@@ -151,8 +151,7 @@ impl DirectoryItem {
 }
 
 pub async fn begin_scan(pool: &SqlitePool) -> Result<()> {
-    let mut tx = pool
-        .begin()
+    let mut tx = crate::db::begin_immediate(pool)
         .await
         .context("failed to start scan status transaction")?;
 
@@ -555,8 +554,7 @@ async fn flush_batch(
     summary: &mut ScanSummary,
     batch: &mut PendingBatch,
 ) -> Result<()> {
-    let mut tx = pool
-        .begin()
+    let mut tx = crate::db::begin_immediate(pool)
         .await
         .context("failed to start scan batch transaction")?;
 
@@ -957,8 +955,7 @@ async fn finish_scan(
     summary: &mut ScanSummary,
     seen_paths: &HashSet<String>,
 ) -> Result<()> {
-    let mut tx = pool
-        .begin()
+    let mut tx = crate::db::begin_immediate(pool)
         .await
         .context("failed to start scan finalization transaction")?;
 

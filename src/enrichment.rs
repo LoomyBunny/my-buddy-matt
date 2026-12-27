@@ -193,10 +193,9 @@ pub async fn import_sidecar(
 
     // Recheck the sourcing rule in the write transaction so a scanner change
     // cannot attach a hash for one encoding to a newly preferred encoding.
-    let mut transaction = pool
-        .begin()
-        .await
-        .map_err(|error| internal(error, "failed to start enrichment transaction"))?;
+    let mut transaction = crate::db::begin_immediate(pool).await.map_err(|error| {
+        ImportError::Internal(error.context("failed to start enrichment transaction"))
+    })?;
     let current_source = sqlx::query_as::<_, (Option<i64>, String)>(
         "SELECT t.preferred_media_file_id, mf.path \
          FROM tracks t JOIN media_files mf ON mf.track_id = t.id \

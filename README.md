@@ -55,7 +55,7 @@ docker compose up -d
 | `MIX_HISTORY_WEIGHT` | `0.35`   | Local listening history weight                  |
 | `MIX_SONIC_WEIGHT`   | `0.15`   | Sonic transition weight                         |
 | `MIX_DIVERSITY_WEIGHT` | `0.05` | Adjacent Artist/Album penalty weight          |
-| `MY_BUDDY_MATT_TEST_UP_NEXT_BATCH_SIZE` | `8` | Anchor Tracks per persistent Up Next write batch |
+| `MY_BUDDY_MATT_TEST_UP_NEXT_BATCH_SIZE` | `256` | Anchor Tracks per persistent Up Next write batch |
 | `MY_BUDDY_MATT_TEST_UP_NEXT_CANDIDATE_LIMIT` | `25` | Maximum prepared candidates stored per Track |
 | `MY_BUDDY_MATT_TEST_UP_NEXT_DELAY_MS` | `0` | Test delay between Up Next batches |
 | `MY_BUDDY_MATT_TEST_UP_NEXT_GATE_DIR` | unset | Test gate directory for restart/resume synchronization |
@@ -89,6 +89,15 @@ music and data directories and exercise it through HTTP. `tests/musicbrainz_pilo
 boots the real router with injected mock MusicBrainz transports and a fake clock;
 its format, throttling, retry, versioned-cache, licensing, and offline tests make
 no real outbound provider calls.
+
+The prepared-Up-Next acceptance test also builds the documented production shape
+(58,566 logical Tracks and 118,478 Media Files) from real tagged fixtures, then
+uses the default 25-candidate limit. It is ignored during routine test runs to
+avoid resource contention and needs temporary disk space. It builds 200 verified tagged templates and patches fixed-width titles, uses 256-file scan batches, the default 256-Track Up Next batches, and inexpensive status polling, but still parses every Media File and checks the exact production counts. The release command also avoids debug-binary overhead:
+
+```sh
+cargo test --release --locked --test app_shell prepared_up_next_processes_production_scale_library_in_bounded_batches -- --ignored --exact --nocapture
+```
 
 ### Player browser smoke test
 

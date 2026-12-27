@@ -1,0 +1,706 @@
+use std::collections::HashMap;
+use std::fmt::{Display, Formatter};
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow};
+use chrono::{DateTime, NaiveDate, Utc};
+use sqlx::{QueryBuilder, Sqlite, SqlitePool, Transaction};
+
+use super::provenance::library_generation;
+use super::{
+    RANKER_VERSION, RUN_COLUMNS, RunInput, RunRow, UpNextOptions, fingerprint, load_run,
+    load_state, load_state_tx, weights_fingerprint,
+};
+use crate::db::HOST_ROLE;
+use crate::mixes::{self, LocalBaseProfile, MixWeights};
+
+#[derive(Debug)]
+struct Superseded;
+
+impl Display for Superseded {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Up Next run was superseded")
+    }
+}
+
+impl std::error::Error for Superseded {}
+
+pub async fn mark_scan_started(pool: &SqlitePool, worker_token: &str) -> Result<()> {
+    sqlx::query(
+        "UPDATE up_next_state SET scan_state = 'scanning', scan_token = ?, \
+         failure_message = NULL WHERE id = 1",
+    )
+    .bind(worker_token)
+    .execute(pool)
+    .await
+    .context("failed to mark Up Next data as scanning")?;
+    Ok(())
+}
+
+pub async fn mark_scan_failed(pool: &SqlitePool, worker_token: &str, message: &str) -> Result<()> {
+    let mut tx = crate::db::begin_immediate(pool).await?;
+    sqlx::query(
+        "UPDATE up_next_runs SET status = 'failed', failure_message = ?, \
+         updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
+         WHERE id = (SELECT current_run_id FROM up_next_state WHERE id = 1) \
+           AND status = 'processing' AND worker_token = ? \
+           AND (SELECT scan_token FROM up_next_state WHERE id = 1) = ?",
+    )
+    .bind(message)
+    .bind(worker_token)
+    .bind(worker_token)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "UPDATE up_next_state SET scan_state = 'failed', failure_message = ? \
+         WHERE id = 1 AND scan_token = ?",
+    )
+    .bind(message)
+    .bind(worker_token)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn run_is_processable(
+    tx: &mut Transaction<'_, Sqlite>,
+    run: &RunRow,
+    worker_token: &str,
+) -> Result<bool> {
+    let state = load_state_tx(tx).await?;
+    let (status, current_worker_token) = sqlx::query_as::<_, (String, Option<String>)>(
+        "SELECT status, worker_token FROM up_next_runs WHERE id = ?",
+    )
+    .bind(run.id)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(state.current_run_id == Some(run.id)
+        && state.scan_state == "idle"
+        && state.scan_token.as_deref() == Some(worker_token)
+        && state.input_revision == run.input_revision
+        && status == "processing"
+        && current_worker_token.as_deref() == Some(worker_token))
+}
+
+async fn prepare_run(
+    pool: &SqlitePool,
+    input: &RunInput<'_>,
+    options: &UpNextOptions,
+) -> Result<(i64, bool)> {
+    let mut tx = crate::db::begin_immediate(pool).await?;
+    let state = load_state_tx(&mut tx).await?;
+    if state.scan_state != "scanning"
+        || state.scan_token.as_deref() != Some(input.worker_token)
+        || state.input_revision != input.input_revision
+    {
+        tx.rollback().await?;
+        return Err(anyhow!(Superseded));
+    }
+    let select = format!(
+        "SELECT {RUN_COLUMNS} FROM up_next_runs \
+         WHERE user_id = ? AND scanner_generation = ? AND ranker_version = ? \
+           AND input_fingerprint = ? AND input_revision = ? AND candidate_limit = ?"
+    );
+    let existing = sqlx::query_as::<_, RunRow>(&select)
+        .bind(input.user_id)
+        .bind(input.scanner_generation)
+        .bind(RANKER_VERSION)
+        .bind(input.input_fingerprint)
+        .bind(input.input_revision)
+        .bind(options.candidate_limit as i64)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+    let (run_id, already_completed) = if let Some(run) = existing {
+        if run.status == "completed" {
+            sqlx::query("UPDATE up_next_runs SET reused_tracks = total_tracks WHERE id = ?")
+                .bind(run.id)
+                .execute(&mut *tx)
+                .await?;
+        } else {
+            sqlx::query(
+                "UPDATE up_next_runs SET status = 'processing', batch_size = ?, \
+                 worker_token = ?, failure_message = NULL, finished_at = NULL, \
+                 updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?",
+            )
+            .bind(options.batch_size as i64)
+            .bind(input.worker_token)
+            .bind(run.id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        (run.id, run.status == "completed")
+    } else {
+        let total_tracks = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM tracks")
+            .fetch_one(&mut *tx)
+            .await?;
+        let run_id = sqlx::query(
+            "INSERT INTO up_next_runs (\
+                user_id, scanner_generation, ranker_version, input_fingerprint, \
+                input_revision, ranking_date, weights_fingerprint, candidate_limit, \
+                batch_size, worker_token, status, total_tracks\
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'processing', ?)",
+        )
+        .bind(input.user_id)
+        .bind(input.scanner_generation)
+        .bind(RANKER_VERSION)
+        .bind(input.input_fingerprint)
+        .bind(input.input_revision)
+        .bind(input.ranking_date)
+        .bind(input.weights_hash)
+        .bind(options.candidate_limit as i64)
+        .bind(options.batch_size as i64)
+        .bind(input.worker_token)
+        .bind(total_tracks)
+        .execute(&mut *tx)
+        .await?
+        .last_insert_rowid();
+        (run_id, false)
+    };
+
+    sqlx::query(
+        "UPDATE up_next_state SET current_run_id = ?, scan_state = 'idle', \
+         scan_token = ?, failure_message = NULL WHERE id = 1",
+    )
+    .bind(run_id)
+    .bind(input.worker_token)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok((run_id, already_completed))
+}
+
+async fn ensure_genre_profile(
+    pool: &SqlitePool,
+    run: &RunRow,
+    worker_token: &str,
+) -> Result<LocalBaseProfile> {
+    let stored = sqlx::query_as::<_, (String, f64)>(
+        "SELECT normalized_value, weight FROM up_next_genre_profile \
+         WHERE run_id = ? ORDER BY normalized_value",
+    )
+    .bind(run.id)
+    .fetch_all(pool)
+    .await?;
+    if !stored.is_empty() {
+        return Ok(LocalBaseProfile {
+            weights: stored.into_iter().collect::<HashMap<_, _>>(),
+        });
+    }
+
+    let profile = mixes::load_local_base_profile(pool, run.user_id)
+        .await
+        .map_err(|error| anyhow!(error.to_string()))?;
+    let mut tx = crate::db::begin_immediate(pool).await?;
+    if !run_is_processable(&mut tx, run, worker_token).await? {
+        tx.rollback().await?;
+        return Err(anyhow!(Superseded));
+    }
+    for (genre, weight) in &profile.weights {
+        sqlx::query(
+            "INSERT INTO up_next_genre_profile (run_id, normalized_value, weight) \
+             VALUES (?, ?, ?) ON CONFLICT(run_id, normalized_value) DO NOTHING",
+        )
+        .bind(run.id)
+        .bind(genre)
+        .bind(weight)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(profile)
+}
+
+fn ranking_time(run: &RunRow) -> Result<DateTime<Utc>> {
+    NaiveDate::parse_from_str(&run.ranking_date, "%Y-%m-%d")
+        .map(|date| {
+            date.and_hms_opt(0, 0, 0)
+                .expect("midnight is a valid time")
+                .and_utc()
+        })
+        .with_context(|| format!("invalid Up Next ranking date {}", run.ranking_date))
+}
+
+async fn score_batches(
+    pool: &SqlitePool,
+    run_id: i64,
+    weights: &MixWeights,
+    options: &UpNextOptions,
+    worker_token: &str,
+) -> Result<()> {
+    let run = load_run(pool, run_id)
+        .await?
+        .ok_or_else(|| anyhow!("Up Next run {run_id} disappeared"))?;
+    let playable_total = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM tracks t \
+         JOIN media_files preferred \
+           ON preferred.id = t.preferred_media_file_id AND preferred.track_id = t.id",
+    )
+    .fetch_one(pool)
+    .await?;
+    if run.scored_tracks >= playable_total {
+        return Ok(());
+    }
+
+    let profile = ensure_genre_profile(pool, &run, worker_token).await?;
+    let now = ranking_time(&run)?;
+    let mut gate_index = 0usize;
+    loop {
+        let run = load_run(pool, run_id)
+            .await?
+            .ok_or_else(|| anyhow!("Up Next run {run_id} disappeared"))?;
+        if run.scored_tracks >= playable_total {
+            break;
+        }
+        let mut batch = mixes::load_local_base_batch(
+            pool,
+            run.user_id,
+            run.score_cursor,
+            options.batch_size,
+            now,
+        )
+        .await
+        .map_err(|error| anyhow!(error.to_string()))?;
+        if batch.is_empty() {
+            break;
+        }
+        mixes::score_local_base_batch(&mut batch, &profile, weights, now);
+        let last_track_id = batch.last().expect("nonempty batch").id;
+
+        let mut tx = crate::db::begin_immediate(pool).await?;
+        if !run_is_processable(&mut tx, &run, worker_token).await? {
+            tx.rollback().await?;
+            return Err(anyhow!(Superseded));
+        }
+        let mut insert = QueryBuilder::<Sqlite>::new(
+            "INSERT INTO up_next_base_scores (run_id, track_id, base_score) ",
+        );
+        insert.push_values(batch.iter(), |mut values, track| {
+            values
+                .push_bind(run_id)
+                .push_bind(track.id)
+                .push_bind(track.base_score);
+        });
+        insert.build().execute(&mut *tx).await?;
+        sqlx::query(
+            "UPDATE up_next_runs SET \
+                scored_tracks = scored_tracks + ?, score_cursor = ?, \
+                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
+                WHERE id = ? AND worker_token = ?",
+        )
+        .bind(batch.len() as i64)
+        .bind(last_track_id)
+        .bind(run_id)
+        .bind(worker_token)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        wait_for_test_gate(options, gate_index, "scoring-", worker_token).await?;
+        gate_index += 1;
+        if !options.batch_delay.is_zero() {
+            tokio::time::sleep(options.batch_delay).await;
+        }
+    }
+
+    let stored_scores =
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM up_next_base_scores WHERE run_id = ?")
+            .bind(run_id)
+            .fetch_one(pool)
+            .await?;
+    if stored_scores != playable_total {
+        anyhow::bail!(
+            "Up Next scoring ended with {stored_scores} of {playable_total} playable Tracks"
+        );
+    }
+    Ok(())
+}
+
+async fn ensure_base_order(pool: &SqlitePool, run_id: i64, worker_token: &str) -> Result<()> {
+    let run = load_run(pool, run_id)
+        .await?
+        .ok_or_else(|| anyhow!("Up Next run {run_id} disappeared"))?;
+    if run.order_ready == 1 {
+        return Ok(());
+    }
+    let mut tx = crate::db::begin_immediate(pool).await?;
+    if !run_is_processable(&mut tx, &run, worker_token).await? {
+        tx.rollback().await?;
+        return Err(anyhow!(Superseded));
+    }
+    sqlx::query(
+        "INSERT OR IGNORE INTO up_next_base_order (run_id, position, track_id, base_score) \
+         SELECT run_id, \
+           ROW_NUMBER() OVER (ORDER BY base_score DESC, track_id ASC) - 1, \
+           track_id, base_score \
+         FROM up_next_base_scores WHERE run_id = ?",
+    )
+    .bind(run_id)
+    .execute(&mut *tx)
+    .await?;
+    let (expected, actual) = sqlx::query_as::<_, (i64, i64)>(
+        "SELECT \
+           (SELECT COUNT(*) FROM up_next_base_scores WHERE run_id = ?), \
+           (SELECT COUNT(*) FROM up_next_base_order WHERE run_id = ?)",
+    )
+    .bind(run_id)
+    .bind(run_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if expected != actual {
+        anyhow::bail!("Up Next base ordering stored {actual} of {expected} Tracks");
+    }
+    sqlx::query(
+        "UPDATE up_next_runs SET order_ready = 1, \
+         updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
+         WHERE id = ? AND worker_token = ?",
+    )
+    .bind(run_id)
+    .bind(worker_token)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn wait_for_prepare_test_gate(options: &UpNextOptions, worker_token: &str) -> Result<()> {
+    let Some(dir) = &options.test_gate_dir else {
+        return Ok(());
+    };
+    std::fs::create_dir_all(dir)?;
+    if !dir.join("prepare-gate-enabled").exists() {
+        return Ok(());
+    }
+    let waiting = dir.join(format!("prepare-waiting-{worker_token}"));
+    let release = dir.join(format!("prepare-release-{worker_token}"));
+    std::fs::write(&waiting, b"waiting")?;
+    while !release.exists() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    Ok(())
+}
+
+fn mark_prepare_finished(options: &UpNextOptions, worker_token: &str) -> Result<()> {
+    if let Some(dir) = &options.test_gate_dir
+        && dir.join("prepare-gate-enabled").exists()
+    {
+        std::fs::write(
+            dir.join(format!("prepare-finished-{worker_token}")),
+            b"finished",
+        )?;
+    }
+    Ok(())
+}
+
+async fn wait_for_test_gate(
+    options: &UpNextOptions,
+    index: usize,
+    prefix: &str,
+    worker_token: &str,
+) -> Result<()> {
+    let Some(dir) = &options.test_gate_dir else {
+        return Ok(());
+    };
+    std::fs::create_dir_all(dir).with_context(|| {
+        format!(
+            "failed to create Up Next test gate directory {}",
+            dir.display()
+        )
+    })?;
+    let waiting = dir.join(format!("{prefix}waiting-{index}"));
+    let release = dir.join(format!("{prefix}release-{index}"));
+    std::fs::write(&waiting, b"waiting").with_context(|| {
+        format!(
+            "failed to write Up Next test gate marker {}",
+            waiting.display()
+        )
+    })?;
+    while !release.exists() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let failure = dir.join(format!("{prefix}fail-{worker_token}-{index}"));
+    if failure.exists() {
+        anyhow::bail!("injected Up Next failure for attempt {worker_token}");
+    }
+    Ok(())
+}
+
+async fn complete_if_drained(pool: &SqlitePool, run: &RunRow, worker_token: &str) -> Result<()> {
+    let mut tx = crate::db::begin_immediate(pool).await?;
+    if !run_is_processable(&mut tx, run, worker_token).await? {
+        tx.rollback().await?;
+        return Err(anyhow!(Superseded));
+    }
+    sqlx::query(
+        "UPDATE up_next_runs SET status = 'completed', \
+         finished_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), \
+         updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
+         WHERE id = ? AND worker_token = ?",
+    )
+    .bind(run.id)
+    .bind(worker_token)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn process_anchor_batches(
+    pool: &SqlitePool,
+    run_id: i64,
+    options: &UpNextOptions,
+    worker_token: &str,
+) -> Result<()> {
+    let max_track_id = sqlx::query_scalar::<_, i64>("SELECT COALESCE(MAX(id), 0) FROM tracks")
+        .fetch_one(pool)
+        .await?;
+    let mut gate_index = 0usize;
+    loop {
+        let run = load_run(pool, run_id)
+            .await?
+            .ok_or_else(|| anyhow!("Up Next run {run_id} disappeared"))?;
+        if run.status == "completed" {
+            return Ok(());
+        }
+        let batch =
+            sqlx::query_as::<_, (i64,)>("SELECT id FROM tracks WHERE id > ? ORDER BY id LIMIT ?")
+                .bind(run.last_track_id)
+                .bind(options.batch_size as i64)
+                .fetch_all(pool)
+                .await
+                .context("failed to load Up Next anchor batch")?;
+        if batch.is_empty() {
+            complete_if_drained(pool, &run, worker_token).await?;
+            return Ok(());
+        }
+        let final_batch = batch.last().is_some_and(|track| track.0 == max_track_id);
+        let mut tx = crate::db::begin_immediate(pool).await?;
+        if !run_is_processable(&mut tx, &run, worker_token).await? {
+            tx.rollback().await?;
+            return Err(anyhow!(Superseded));
+        }
+        let reused = sqlx::query_scalar::<_, i64>(
+            "WITH batch AS (\
+               SELECT id FROM tracks WHERE id > ? ORDER BY id LIMIT ?\
+             ) \
+             SELECT COUNT(*) FROM batch b \
+             CROSS JOIN up_next_lists l \
+             WHERE l.user_id = ? AND l.track_id = b.id AND l.run_id = ?",
+        )
+        .bind(run.last_track_id)
+        .bind(options.batch_size as i64)
+        .bind(run.user_id)
+        .bind(run_id)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        // Preserve current lists and their candidates. Only lists being
+        // replaced by this run have their old candidate rows removed.
+        sqlx::query(
+            "WITH batch AS (\
+               SELECT id FROM tracks WHERE id > ? ORDER BY id LIMIT ?\
+             ) \
+             DELETE FROM up_next_candidates \
+             WHERE user_id = ? AND anchor_track_id IN (SELECT id FROM batch) \
+               AND EXISTS (\
+                 SELECT 1 FROM up_next_lists l \
+                 WHERE l.user_id = up_next_candidates.user_id \
+                   AND l.track_id = up_next_candidates.anchor_track_id \
+                   AND l.run_id <> ?\
+               )",
+        )
+        .bind(run.last_track_id)
+        .bind(options.batch_size as i64)
+        .bind(run.user_id)
+        .bind(run_id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "WITH batch AS (\
+               SELECT id FROM tracks WHERE id > ? ORDER BY id LIMIT ?\
+             ) \
+             INSERT INTO up_next_lists (user_id, track_id, run_id, status, prepared_at) \
+             SELECT ?, t.id, ?, \
+               CASE WHEN preferred.id IS NULL THEN 'unavailable' ELSE 'ready' END, \
+               strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
+             FROM batch b \
+             CROSS JOIN tracks t ON t.id = b.id \
+             LEFT JOIN media_files preferred \
+               ON preferred.id = t.preferred_media_file_id AND preferred.track_id = t.id \
+             WHERE true \
+             ON CONFLICT(user_id, track_id) DO UPDATE SET \
+               run_id = excluded.run_id, status = excluded.status, \
+               prepared_at = excluded.prepared_at \
+             WHERE up_next_lists.run_id <> excluded.run_id",
+        )
+        .bind(run.last_track_id)
+        .bind(options.batch_size as i64)
+        .bind(run.user_id)
+        .bind(run_id)
+        .execute(&mut *tx)
+        .await?;
+
+        // Only global positions 0..=limit can contribute to a prefix. If the
+        // anchor is in that range, later rows shift down one; otherwise the
+        // first `limit` rows are already the answer. This is one indexed join
+        // per batch rather than one window query per anchor.
+        sqlx::query(
+            "WITH batch AS (\
+               SELECT id FROM tracks WHERE id > ? ORDER BY id LIMIT ?\
+             ) \
+             INSERT INTO up_next_candidates (\
+               user_id, anchor_track_id, position, candidate_track_id, score\
+             ) \
+             SELECT al.user_id, al.track_id, \
+               candidate.position - (candidate.position > anchor.position), \
+               candidate.track_id, candidate.base_score \
+             FROM batch b \
+             CROSS JOIN up_next_lists al \
+               ON al.user_id = ? AND al.track_id = b.id \
+              AND al.run_id = ? AND al.status = 'ready' \
+             CROSS JOIN up_next_base_order anchor \
+               ON anchor.run_id = al.run_id AND anchor.track_id = al.track_id \
+             CROSS JOIN up_next_base_order candidate \
+               ON candidate.run_id = al.run_id AND candidate.position <= ? \
+             WHERE candidate.track_id <> anchor.track_id \
+               AND candidate.position - (candidate.position > anchor.position) < ? \
+               AND NOT EXISTS (\
+                 SELECT 1 FROM up_next_candidates existing \
+                 WHERE existing.user_id = al.user_id \
+                   AND existing.anchor_track_id = al.track_id\
+               )",
+        )
+        .bind(run.last_track_id)
+        .bind(options.batch_size as i64)
+        .bind(run.user_id)
+        .bind(run_id)
+        .bind(options.candidate_limit as i64)
+        .bind(options.candidate_limit as i64)
+        .execute(&mut *tx)
+        .await?;
+
+        let last_track_id = batch.last().expect("nonempty batch").0;
+        sqlx::query(
+            "UPDATE up_next_runs SET \
+                completed_tracks = completed_tracks + ?, reused_tracks = reused_tracks + ?, \
+                last_track_id = ?, status = ?, \
+                finished_at = CASE WHEN ? = 'completed' \
+                  THEN strftime('%Y-%m-%dT%H:%M:%fZ', 'now') ELSE NULL END, \
+                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
+             WHERE id = ? AND worker_token = ?",
+        )
+        .bind(batch.len() as i64)
+        .bind(reused)
+        .bind(last_track_id)
+        .bind(if final_batch {
+            "completed"
+        } else {
+            "processing"
+        })
+        .bind(if final_batch {
+            "completed"
+        } else {
+            "processing"
+        })
+        .bind(run_id)
+        .bind(worker_token)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+
+        wait_for_test_gate(options, gate_index, "", worker_token).await?;
+        gate_index += 1;
+        if !options.batch_delay.is_zero() {
+            tokio::time::sleep(options.batch_delay).await;
+        }
+        if final_batch {
+            return Ok(());
+        }
+    }
+}
+
+async fn process_run(
+    pool: &SqlitePool,
+    run_id: i64,
+    weights: &MixWeights,
+    options: &UpNextOptions,
+    worker_token: &str,
+) -> Result<()> {
+    let run = load_run(pool, run_id)
+        .await?
+        .ok_or_else(|| anyhow!("Up Next run {run_id} disappeared"))?;
+    if run.worker_token.as_deref() != Some(worker_token) {
+        return Err(anyhow!(Superseded));
+    }
+    score_batches(pool, run_id, weights, options, worker_token).await?;
+    ensure_base_order(pool, run_id, worker_token).await?;
+    process_anchor_batches(pool, run_id, options, worker_token).await
+}
+
+pub async fn process_after_scan(
+    pool: &SqlitePool,
+    weights: &MixWeights,
+    options: &UpNextOptions,
+    worker_token: &str,
+) -> Result<()> {
+    if options.batch_size == 0 || options.candidate_limit == 0 {
+        anyhow::bail!("Up Next batch size and candidate limit must be positive");
+    }
+    let prepared = prepare_after_scan(pool, weights, options, worker_token).await;
+    let (run_id, already_completed) = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) if error.downcast_ref::<Superseded>().is_some() => return Ok(()),
+        Err(error) => {
+            let message = format!("{error:#}");
+            if let Err(status_error) = mark_scan_failed(pool, worker_token, &message).await {
+                tracing::error!(%status_error, "failed to record Up Next failure");
+            }
+            return Err(error);
+        }
+    };
+    if already_completed {
+        return Ok(());
+    }
+    match process_run(pool, run_id, weights, options, worker_token).await {
+        Err(error) if error.downcast_ref::<Superseded>().is_some() => Ok(()),
+        Err(error) => {
+            let message = format!("{error:#}");
+            if let Err(status_error) = mark_scan_failed(pool, worker_token, &message).await {
+                tracing::error!(%status_error, "failed to record Up Next run failure");
+            }
+            Err(error)
+        }
+        Ok(()) => Ok(()),
+    }
+}
+
+async fn prepare_after_scan(
+    pool: &SqlitePool,
+    weights: &MixWeights,
+    options: &UpNextOptions,
+    worker_token: &str,
+) -> Result<(i64, bool)> {
+    let user_id = sqlx::query_scalar::<_, i64>("SELECT id FROM users WHERE role = ?")
+        .bind(HOST_ROLE)
+        .fetch_one(pool)
+        .await
+        .context("failed to load Host User for Up Next preparation")?;
+    let scanner_generation = library_generation(pool).await?;
+    let ranking_date = Utc::now().date_naive().to_string();
+    let weights_hash = weights_fingerprint(weights)?;
+    let input_fingerprint = fingerprint(&(RANKER_VERSION, &ranking_date, &weights_hash))?;
+    let state = load_state(pool).await?;
+    let input = RunInput {
+        user_id,
+        worker_token,
+        scanner_generation: &scanner_generation,
+        input_fingerprint: &input_fingerprint,
+        input_revision: state.input_revision,
+        ranking_date: &ranking_date,
+        weights_hash: &weights_hash,
+    };
+    wait_for_prepare_test_gate(options, worker_token).await?;
+    let prepared = prepare_run(pool, &input, options).await;
+    mark_prepare_finished(options, worker_token)?;
+    prepared
+}

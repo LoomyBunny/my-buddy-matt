@@ -607,10 +607,13 @@ async fn rescan(
     headers: HeaderMap,
 ) -> Result<Response, Response> {
     if state.scan_coordinator.try_start() {
-        if let Err(error) = scan_lifecycle::begin_scan(&state.pool).await {
-            state.scan_coordinator.finish();
-            return Err(internal_error(error, "failed to start manual Library scan"));
-        }
+        let worker_token = match scan_lifecycle::begin_scan(&state.pool).await {
+            Ok(worker_token) => worker_token,
+            Err(error) => {
+                state.scan_coordinator.finish();
+                return Err(internal_error(error, "failed to start manual Library scan"));
+            }
+        };
 
         let pool = state.pool.clone();
         let music_dir = state.music_dir.clone();
@@ -619,8 +622,16 @@ async fn rescan(
         let weights = state.mix_weights.clone();
         let coordinator = state.scan_coordinator.clone();
         tokio::spawn(async move {
-            scan_lifecycle::run_scan(pool, music_dir, options, up_next_options, weights).await;
-            coordinator.finish();
+            scan_lifecycle::run_scan(
+                pool,
+                music_dir,
+                options,
+                up_next_options,
+                weights,
+                coordinator,
+                worker_token,
+            )
+            .await;
         });
     }
 

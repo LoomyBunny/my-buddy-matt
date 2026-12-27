@@ -896,7 +896,7 @@ impl MusicBrainzService {
     }
 
     async fn link_existing(&self, album_id: i64, key: &CacheKey) -> Result<()> {
-        let mut tx = self.pool().begin().await?;
+        let mut tx = crate::db::begin_immediate(self.pool()).await?;
         self.link(&mut tx, album_id, key).await?;
         tx.commit().await?;
         Ok(())
@@ -959,7 +959,7 @@ impl MusicBrainzService {
                     + chrono::Duration::from_std(retry_after.unwrap_or(Duration::from_secs(1)))?,
             ),
         };
-        let mut tx = self.pool().begin().await?;
+        let mut tx = crate::db::begin_immediate(self.pool()).await?;
         let version = sqlx::query_scalar::<_, i64>(
             "SELECT COALESCE(MAX(version), 0) + 1 \
             FROM musicbrainz_raw_responses WHERE provider = ? AND entity_type = ? \
@@ -3529,7 +3529,7 @@ impl MusicBrainzService {
         evidence.push(format!("Matcher: {MATCHER_VERSION}"));
         evidence
             .push("Supplementary tags/genres/ratings/annotations: unused and undisplayed".into());
-        let mut tx = self.pool().begin().await?;
+        let mut tx = crate::db::begin_immediate(self.pool()).await?;
         sqlx::query(
             "INSERT INTO musicbrainz_album_verifications \
             (album_id, user_id, release_mbid, state, evidence_json, source_url, fetched_at, \
@@ -3684,7 +3684,7 @@ impl MusicBrainzService {
         };
         let parsed: SearchResponse = serde_json::from_slice(&response.body)
             .context("failed to parse MusicBrainz Release search response")?;
-        let mut tx = self.pool().begin().await?;
+        let mut tx = crate::db::begin_immediate(self.pool()).await?;
         sqlx::query(
             "DELETE FROM musicbrainz_release_candidates WHERE album_id = ? AND state = 'candidate'",
         )
@@ -3721,7 +3721,7 @@ impl MusicBrainzService {
         let _guard = self.inner.run_lock.lock().await;
         validate_mbid(release_mbid).map_err(MusicBrainzError::Invalid)?;
         let release_mbid = release_mbid.to_ascii_lowercase();
-        let mut tx = self.pool().begin().await?;
+        let mut tx = crate::db::begin_immediate(self.pool()).await?;
         let updated = sqlx::query(
             "UPDATE musicbrainz_release_candidates \
             SET state = 'rejected', updated_at = ? WHERE album_id = ? AND release_mbid = ?",
@@ -3868,7 +3868,7 @@ impl MusicBrainzService {
         if self.load_album(album_id, true).await?.is_none() {
             return Err(MusicBrainzError::NotFound("Album not found".into()));
         }
-        let mut tx = self.pool().begin().await?;
+        let mut tx = crate::db::begin_immediate(self.pool()).await?;
         for table in [
             "musicbrainz_album_verifications",
             "musicbrainz_track_verifications",

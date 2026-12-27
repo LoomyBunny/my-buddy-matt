@@ -2,8 +2,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
+use sqlx::{Sqlite, SqlitePool, Transaction};
 
 pub const DATABASE_FILENAME: &str = "app.db";
 pub const HOST_ROLE: &str = "host";
@@ -40,6 +40,14 @@ pub async fn open(data_dir: &Path) -> Result<SqlitePool> {
     ensure_default_host(&pool).await?;
 
     Ok(pool)
+}
+
+/// Begin a write transaction before any reads. Deferred SQLite transactions
+/// can otherwise be invalidated by a concurrent commit before their first write.
+pub async fn begin_immediate(pool: &SqlitePool) -> Result<Transaction<'_, Sqlite>> {
+    pool.begin_with("BEGIN IMMEDIATE")
+        .await
+        .context("failed to begin immediate SQLite transaction")
 }
 
 async fn ensure_default_host(pool: &SqlitePool) -> Result<()> {

@@ -4,12 +4,12 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 
+use crate::up_next::UpNextOptions;
+
 pub const DEFAULT_MUSIC_DIR: &str = "/music";
 pub const DEFAULT_DATA_DIR: &str = "/data";
 pub const DEFAULT_PORT: u16 = 8080;
 pub const DEFAULT_SCAN_BATCH_SIZE: usize = 25;
-pub const DEFAULT_UP_NEXT_BATCH_SIZE: usize = 8;
-pub const DEFAULT_UP_NEXT_CANDIDATE_LIMIT: usize = 25;
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -72,11 +72,12 @@ impl Config {
         };
         let test_scan_gate_dir =
             optional_env("MY_BUDDY_MATT_TEST_SCAN_GATE_DIR")?.map(PathBuf::from);
+        let up_next_defaults = UpNextOptions::default();
         let up_next_batch_size = match optional_env("MY_BUDDY_MATT_TEST_UP_NEXT_BATCH_SIZE")? {
             Some(value) => value
                 .parse::<usize>()
                 .with_context(|| format!("invalid Up Next batch size {value:?}"))?,
-            None => DEFAULT_UP_NEXT_BATCH_SIZE,
+            None => up_next_defaults.batch_size,
         };
         if up_next_batch_size == 0 {
             anyhow::bail!("MY_BUDDY_MATT_TEST_UP_NEXT_BATCH_SIZE must be at least 1");
@@ -86,7 +87,7 @@ impl Config {
                 Some(value) => value
                     .parse::<usize>()
                     .with_context(|| format!("invalid Up Next candidate limit {value:?}"))?,
-                None => DEFAULT_UP_NEXT_CANDIDATE_LIMIT,
+                None => up_next_defaults.candidate_limit,
             };
         if up_next_candidate_limit == 0 {
             anyhow::bail!("MY_BUDDY_MATT_TEST_UP_NEXT_CANDIDATE_LIMIT must be at least 1");

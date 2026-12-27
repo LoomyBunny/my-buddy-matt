@@ -176,7 +176,7 @@ A missing Track returns `404`. An existing Track returns `200` with one of four 
   ],
   "provenance": {
     "scanner_generation": "64-character-content-hash",
-    "ranker_version": "local-up-next-v1",
+    "ranker_version": "local-up-next-v2",
     "ranking_date": "2026-12-26",
     "input_fingerprint": "64-character-input-hash",
     "input_revision": 4,
@@ -184,7 +184,7 @@ A missing Track returns `404`. An existing Track returns `200` with one of four 
   },
   "current_provenance": {
     "scanner_generation": "64-character-content-hash",
-    "ranker_version": "local-up-next-v1",
+    "ranker_version": "local-up-next-v2",
     "ranking_date": "2026-12-26",
     "input_fingerprint": "64-character-input-hash",
     "input_revision": 4,
@@ -193,7 +193,7 @@ A missing Track returns `404`. An existing Track returns `200` with one of four 
 }
 ```
 
-`provenance` describes the stored list; `current_provenance` describes the current run and input revision. They differ for stale data. The read performs only prepared-header/item SELECTs and never invokes ranking. The anchor is excluded at preparation time and storage enforces candidate uniqueness. Album/Mix/already-queued exclusions are applied as a stable filter by the playback consumer (#21), without reordering the remaining stored candidates.
+`provenance` describes the stored list; `current_provenance` describes the current run and input revision. They differ for stale data. One SQLite read snapshot covers state, provenance, and candidates, so a concurrent rescan cannot mix rows from different runs. The read performs only prepared-header/item SELECTs and never invokes ranking. Application write transactions use `BEGIN IMMEDIATE` to prevent deferred read-to-write snapshot upgrades during concurrent preparation. The anchor is excluded at preparation time and storage enforces candidate uniqueness. Album/Mix/already-queued exclusions are applied as a stable filter by the playback consumer (#21), without reordering the remaining stored candidates.
 
 ### Processing status and validity
 
@@ -201,11 +201,11 @@ A missing Track returns `404`. An existing Track returns `200` with one of four 
 GET /api/up-next/status
 ```
 
-The response includes `state`, `scanner_generation`, `ranker_version`, `ranking_date`, `input_revision`, `total_tracks`, `completed_tracks`, `reused_tracks`, `candidate_limit`, `batch_size`, and `failure_message`. States include `pending`, `scanning`, `processing`, `completed`, `stale`, and `failed`. Scan completion and Up Next completion are separate: current per-Track lists can be read while later batches are still processing.
+The response includes `state`, `scanner_generation`, `ranker_version`, `ranking_date`, `input_revision`, `total_tracks`, `scored_tracks`, `score_cursor`, `completed_tracks`, `last_track_id`, `reused_tracks`, `candidate_limit`, `batch_size`, `order_ready`, `worker_token`, and `failure_message`. States include `pending`, `scanning`, `processing`, `completed`, `stale`, and `failed`. Scan completion and Up Next completion are separate: current per-Track lists can be read while later batches are still processing.
 
 The scanner generation is a deterministic hash of the Library projection used by ranking, not a counter incremented at scan start. An unchanged restart/rescan therefore resumes or reuses the same run and preserves `prepared_at`. Changed Library content creates a new generation and explicitly fences old lists. New Full Listens and imported Enrichment increment the input revision in the same transaction as their own writes; idempotent Full Listen retries do not. Weight or UTC-date changes also make old data stale. A successful rescan prepares a new input revision; changing history does not start an unbounded automatic ranking loop.
 
-`local-up-next-v1` shares a full-playable-Library base-score snapshot and applies the existing anchored greedy sonic/diversity ordering only for the stored prefix. Its shared full-pool fallback genre profile is deliberately versioned separately from `local-mix-v1`, whose profile can vary with request exclusions. The default candidate limit is 25 and the default anchor batch size is 8. Tests can bound them with `MY_BUDDY_MATT_TEST_UP_NEXT_CANDIDATE_LIMIT` and `MY_BUDDY_MATT_TEST_UP_NEXT_BATCH_SIZE`; `MY_BUDDY_MATT_TEST_UP_NEXT_DELAY_MS` and `MY_BUDDY_MATT_TEST_UP_NEXT_GATE_DIR` provide deterministic restart coverage.
+`local-up-next-v2` persists a top-eight local genre profile and genre/history base scores in keyset batches. The worker materializes the global `(base_score DESC, Track ID ASC)` order once per run. Anchor batches then use only global positions `0..=candidate_limit` in a set-based join, excluding the anchor and shifting later positions down when necessary; there is no full-Library Rust snapshot, per-anchor greedy rescan, or per-anchor window query. This global base ordering is deliberately versioned separately from `local-mix-v1`, which applies request-specific exclusions and anchored sonic/diversity transitions. Generation hashing is also keyset-batched. Scoring and anchor cursors persist independently, so restart resumes both phases without recomputing completed batches. Each scan/preparation attempt has a random worker token checked before run installation and by every fence, progress, and failure write; older overlapping attempts cannot adopt a newer cursor, double-count work, or fail a newer run. Completed-run read validity does not require token equality, so unchanged scans can reuse completed work. Anchor queries use forced batch-first join order to avoid quadratic SQLite plans. The default candidate limit is 25 and the default batch size is 256. Tests can bound them with `MY_BUDDY_MATT_TEST_UP_NEXT_CANDIDATE_LIMIT` and `MY_BUDDY_MATT_TEST_UP_NEXT_BATCH_SIZE`; `MY_BUDDY_MATT_TEST_UP_NEXT_DELAY_MS` and `MY_BUDDY_MATT_TEST_UP_NEXT_GATE_DIR` provide deterministic restart coverage, with `scoring-` marking scoring gates separately from anchor gates.
 
 ## Stateless local recommendations
 

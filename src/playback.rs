@@ -541,10 +541,9 @@ pub async fn record_full_listen(
     )?;
 
     let _write_guard = FULL_LISTEN_WRITE_LOCK.lock().await;
-    let mut transaction = pool
-        .begin()
-        .await
-        .map_err(|error| internal(error, "failed to begin Full Listen transaction"))?;
+    let mut transaction = crate::db::begin_immediate(pool).await.map_err(|error| {
+        PlaybackError::Internal(error.context("failed to begin Full Listen transaction"))
+    })?;
 
     if let Some(existing) =
         load_full_listen_by_playback(&mut transaction, user_id, track_playback_id).await?

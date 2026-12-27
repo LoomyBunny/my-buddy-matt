@@ -1182,40 +1182,132 @@ pub struct LocalRecommendationResponse {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct LocalRankingSnapshot {
-    pub tracks: Vec<MixTrack>,
-    pub ranking_date: String,
+pub(crate) struct LocalBaseProfile {
+    pub weights: HashMap<String, f64>,
 }
 
-/// Load and score the complete playable Library once so multiple anchors can
-/// share the same base scores and all-time Discovery genre profile.
-pub(crate) async fn local_ranking_snapshot(
+/// Load the all-time Discovery genre profile without materializing the Library.
+pub(crate) async fn load_local_base_profile(
     pool: &SqlitePool,
     user_id: i64,
-    weights: &MixWeights,
-) -> Result<LocalRankingSnapshot, MixError> {
-    // Match local recommendations' UTC-midnight recency and daily stability.
-    let ranking_date = Utc::now().date_naive();
-    let now = ranking_date
-        .and_hms_opt(0, 0, 0)
-        .expect("midnight is a valid time")
-        .and_utc();
+) -> Result<LocalBaseProfile, MixError> {
+    let history_rows = sqlx::query_as::<_, (String, i64)>(
+        "SELECT normalized_value, COUNT(*) AS weight FROM (\
+           SELECT DISTINCT fl.id, g.normalized_value \
+           FROM track_full_listens fl \
+           JOIN track_genres g ON g.track_id = fl.track_id \
+           WHERE fl.user_id = ? \
+             AND g.normalized_value <> 'unknown'\
+         ) GROUP BY normalized_value ORDER BY weight DESC, normalized_value LIMIT 8",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+    .map_err(|error| internal(error, "failed to load local base genre profile"))?;
+
+    let counts = if history_rows.is_empty() {
+        sqlx::query_as::<_, (String, i64)>(
+            "SELECT g.normalized_value, COUNT(*) AS weight \
+             FROM track_genres g \
+             JOIN tracks t ON t.id = g.track_id \
+             JOIN media_files preferred \
+               ON preferred.id = t.preferred_media_file_id AND preferred.track_id = t.id \
+             WHERE g.normalized_value <> 'unknown' \
+             GROUP BY g.normalized_value \
+             ORDER BY weight DESC, g.normalized_value LIMIT 8",
+        )
+        .fetch_all(pool)
+        .await
+        .map_err(|error| internal(error, "failed to load local base genre fallback"))?
+    } else {
+        history_rows
+    };
+
+    let max_weight = counts
+        .iter()
+        .map(|(_, weight)| *weight)
+        .max()
+        .unwrap_or(1)
+        .max(1) as f64;
+    let mut weights = counts
+        .into_iter()
+        .map(|(genre, weight)| (genre, weight as f64 / max_weight))
+        .collect::<HashMap<_, _>>();
+    if weights.is_empty() {
+        weights.insert("unknown".to_string(), 0.0);
+    }
+    Ok(LocalBaseProfile { weights })
+}
+
+/// Load one keyset batch of playable Tracks and only that batch's play stats
+/// and relations. Base scoring and ranking are deliberately separate.
+pub(crate) async fn load_local_base_batch(
+    pool: &SqlitePool,
+    user_id: i64,
+    after_track_id: i64,
+    limit: usize,
+    now: DateTime<Utc>,
+) -> Result<Vec<MixTrack>, MixError> {
     let cutoff_30 = (now - Duration::days(30)).to_rfc3339_opts(SecondsFormat::Millis, true);
     let cutoff_90 = (now - Duration::days(90)).to_rfc3339_opts(SecondsFormat::Millis, true);
-    let rows = load_candidate_rows(pool, user_id, &cutoff_30, &cutoff_90).await?;
-    let mut tracks = tracks_from_rows(pool, rows).await?;
-    // In particular, the fallback profile uses the full playable pool rather
-    // than an anchor-specific or manually filtered candidate subset.
-    let profile = load_genre_profile(
-        pool,
-        user_id,
-        MixKind::Discovery,
-        &cutoff_30,
-        &cutoff_90,
-        &tracks,
-    )
-    .await?;
-    for track in &mut tracks {
+    let sql = "WITH batch AS (\
+         SELECT t.id \
+         FROM tracks t \
+         JOIN media_files preferred \
+           ON preferred.id = t.preferred_media_file_id AND preferred.track_id = t.id \
+         WHERE t.id > ? \
+         ORDER BY t.id \
+         LIMIT ?\
+       ), \
+       play_stats AS (\
+         SELECT fl.track_id, \
+           COUNT(*) AS all_full_listens, \
+           SUM(CASE WHEN fl.crossed_at >= ? THEN 1 ELSE 0 END) AS full_listens_30, \
+           SUM(CASE WHEN fl.crossed_at >= ? THEN 1 ELSE 0 END) AS full_listens_90, \
+           MAX(fl.crossed_at) AS last_full_listen \
+         FROM track_full_listens fl \
+         JOIN batch b ON b.id = fl.track_id \
+         WHERE fl.user_id = ? \
+         GROUP BY fl.track_id\
+       ) \
+       SELECT t.id, t.title, t.duration_ms, t.album_id, a.title AS album_title, \
+         ar.id AS album_artist_id, ar.name AS album_artist_name, t.genre AS legacy_genre, \
+         e.bpm, e.musical_key, e.energy, e.lufs, e.genre_scores_json, \
+         COALESCE(ps.all_full_listens, 0) AS all_full_listens, \
+         COALESCE(ps.full_listens_30, 0) AS full_listens_30, \
+         COALESCE(ps.full_listens_90, 0) AS full_listens_90, \
+         ps.last_full_listen, NULL AS saved_score \
+       FROM batch b \
+       JOIN tracks t ON t.id = b.id \
+       JOIN albums a ON a.id = t.album_id \
+       JOIN artists ar ON ar.id = a.album_artist_id \
+       LEFT JOIN play_stats ps ON ps.track_id = t.id \
+       LEFT JOIN track_enrichment e ON e.track_id = t.id \
+         AND e.source_media_file_id = t.preferred_media_file_id \
+       ORDER BY t.id";
+    let rows = sqlx::query_as::<_, CandidateRow>(sql)
+        .bind(after_track_id)
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+        .bind(cutoff_30)
+        .bind(cutoff_90)
+        .bind(user_id)
+        .fetch_all(pool)
+        .await
+        .map_err(|error| internal(error, "failed to load local base batch"))?;
+    tracks_from_rows(pool, rows).await
+}
+
+pub(crate) fn score_local_base_batch(
+    tracks: &mut [MixTrack],
+    profile: &LocalBaseProfile,
+    weights: &MixWeights,
+    now: DateTime<Utc>,
+) {
+    let profile = GenreProfile {
+        theme: String::new(),
+        weights: profile.weights.clone(),
+    };
+    for track in tracks {
         track.base_score = ranking_base_score(
             track,
             &profile,
@@ -1225,75 +1317,6 @@ pub(crate) async fn local_ranking_snapshot(
             now,
         );
     }
-    tracks.sort_by(|left, right| {
-        right
-            .base_score
-            .total_cmp(&left.base_score)
-            .then_with(|| left.id.cmp(&right.id))
-    });
-    Ok(LocalRankingSnapshot {
-        tracks,
-        ranking_date: ranking_date.to_string(),
-    })
-}
-
-/// Select an anchored greedy prefix without cloning the snapshot's full Track
-/// list. The anchor itself is never eligible for selection.
-pub(crate) fn rank_local_prefix(
-    snapshot: &LocalRankingSnapshot,
-    anchor_track_id: i64,
-    weights: &MixWeights,
-    limit: usize,
-) -> Option<Vec<MixTrack>> {
-    let anchor_index = snapshot
-        .tracks
-        .iter()
-        .position(|track| track.id == anchor_track_id)?;
-    if limit == 0 {
-        return Some(Vec::new());
-    }
-
-    let mut used = snapshot
-        .tracks
-        .iter()
-        .map(|track| track.id == anchor_track_id)
-        .collect::<Vec<_>>();
-    let mut previous_index = anchor_index;
-    let mut selected = Vec::with_capacity(limit.min(snapshot.tracks.len().saturating_sub(1)));
-    while selected.len() < limit {
-        let previous = &snapshot.tracks[previous_index];
-        let Some(mut best_index) = (0..snapshot.tracks.len()).find(|index| !used[*index]) else {
-            break;
-        };
-        let mut best_score = f64::NEG_INFINITY;
-        for (index, candidate) in snapshot.tracks.iter().enumerate() {
-            if used[index] {
-                continue;
-            }
-            let score = anchored_ordering_score(previous, candidate, candidate.base_score, weights);
-            if score > best_score
-                || (score == best_score && candidate.id < snapshot.tracks[best_index].id)
-            {
-                best_score = score;
-                best_index = index;
-            }
-        }
-        used[best_index] = true;
-        selected.push((best_index, best_score));
-        previous_index = best_index;
-    }
-
-    Some(
-        selected
-            .into_iter()
-            .map(|(index, score)| {
-                let mut track = snapshot.tracks[index].clone();
-                track.score = score;
-                track.score_display = format!("{score:.3}");
-                track
-            })
-            .collect(),
-    )
 }
 
 /// Rank every playable Track outside the manual context and explicit
@@ -1497,10 +1520,9 @@ pub async fn save_candidate_for_playback(
     }
 
     let _write_guard = MIX_SAVE_WRITE_LOCK.lock().await;
-    let mut transaction = pool
-        .begin()
-        .await
-        .map_err(|error| internal(error, "failed to begin Mix save transaction"))?;
+    let mut transaction = crate::db::begin_immediate(pool).await.map_err(|error| {
+        MixError::Internal(error.context("failed to begin Mix save transaction"))
+    })?;
     let existing =
         sqlx::query_as::<_, (i64, i64)>("SELECT id, user_id FROM mixes WHERE generation_key = ?")
             .bind(generation_key)
