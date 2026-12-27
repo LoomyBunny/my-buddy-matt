@@ -383,7 +383,7 @@ try {
   assert.match(state.sessionId, /^session-/);
   assert.match(state.trackPlaybackId, /^playback-/);
   assert.equal(state.queueState, "ready");
-  assert.equal(state.queueTrackIds.split(",").length, 2);
+  assert.equal(state.queueTrackIds.split(",").length, 1);
   assert.equal(state.artists, "Artists: Browser Artist");
   assert.equal(state.album, "Album: Browser Album");
   assert.equal(state.thumbnail, "BA");
@@ -500,26 +500,6 @@ try {
   assert.ok(layout.thumbnailWidth > 0 && layout.thumbnailRight <= layout.toggleLeft + 1, JSON.stringify(layout));
   assert.ok(layout.seekWidth > 0 && layout.seekRight <= layout.right + 1);
 
-  const sessionBeforeNaturalEnd = await execute(
-    `return document.getElementById("player").getAttribute("data-session-id");`,
-  );
-  const playbackBeforeNaturalEnd = await execute(
-    `return document.getElementById("player").getAttribute("data-track-playback-id");`,
-  );
-  await sendKeys(await element("#player-seek"), "\uE010");
-  await waitForScript(
-    `return document.getElementById("player-track").textContent === "First Track" && document.getElementById("player").getAttribute("data-playback-state") === "playing";`,
-    "natural-end advancement within the same Session",
-  );
-  assert.equal(
-    await execute(`return document.getElementById("player").getAttribute("data-session-id");`),
-    sessionBeforeNaturalEnd,
-  );
-  assert.notEqual(
-    await execute(`return document.getElementById("player").getAttribute("data-track-playback-id");`),
-    playbackBeforeNaturalEnd,
-  );
-
   const sessionBeforeExhaustion = await execute(
     `return document.getElementById("player").getAttribute("data-session-id");`,
   );
@@ -529,11 +509,11 @@ try {
   await sendKeys(await element("#player-seek"), "\uE010");
   await waitForScript(
     `return document.getElementById("player").getAttribute("data-playback-state") === "ended" && document.getElementById("player").getAttribute("data-queue-exhausted") === "true";`,
-    "fixed Queue exhaustion",
+    "Track-only Queue exhaustion",
   );
   state = await snapshotPlayer();
-  assert.equal(state.title, "First Track");
-  assert.match(state.status, /Playback Queue exhausted.*First Track/);
+  assert.equal(state.title, "Second Track");
+  assert.match(state.status, /Playback Queue exhausted.*Second Track/);
   assert.equal(state.toggle, "Replay");
   assert.equal(state.toggleDisabled, false, "Replay may start a new Session");
   assert.equal(state.skipDisabled, true);
@@ -546,7 +526,7 @@ try {
   await click("#player-toggle");
   await waitForScript(
     `return document.getElementById("player").getAttribute("data-queue-state") === "ready" && document.getElementById("player").getAttribute("data-playback-state") === "playing";`,
-    "Replay starting a new Session",
+    "Replay starting a new Track-only Session",
   );
   assert.notEqual(
     await execute(`return document.getElementById("player").getAttribute("data-session-id");`),
@@ -557,7 +537,12 @@ try {
     playbackBeforeExhaustion,
   );
   assert.equal(await execute(`return document.getElementById("player").getAttribute("data-selection-kind");`), "track");
+  assert.equal((await snapshotPlayer()).title, "Second Track");
   assert.ok((await snapshotPlayer()).audio.currentTime < 1, "Replay must not resume the exhausted Track Playback");
+  const recommendationRequests = await execute(
+    `return performance.getEntriesByType("resource").filter((entry) => new URL(entry.name).pathname === "/api/recommendations/local").length;`,
+  );
+  assert.equal(recommendationRequests, 0, "Track clicks and Replay must not request recommendations");
 
   await rm(secondFile);
   await click("button[data-play-track]");
@@ -673,7 +658,7 @@ try {
   `);
   assert.ok(!browserApiRequests.some((url) => url.includes("/api/play-events")));
 
-  console.log("Player status browser verification passed (Firefox + real binary + fixture-derived Ogg audio, fixed Queue and Session auto-advance).");
+  console.log("Player status browser verification passed (Firefox + real binary + fixture-derived Ogg audio, immediate Track-only playback and exhaustion).");
 } catch (error) {
   console.error(error.stack || error);
   if (appLog) console.error(`App output:\n${appLog}`);
