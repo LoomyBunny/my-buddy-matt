@@ -4953,6 +4953,208 @@ async fn prepared_up_next_is_deterministic_ordered_and_duplicate_free() {
         status["scanner_generation"],
         prepared["provenance"]["scanner_generation"]
     );
+
+    let pool = app_database(&fixture.data_dir).await;
+    sqlx::query(
+        "UPDATE up_next_runs SET ranker_version = 'local-up-next-v1' \
+         WHERE id = (SELECT current_run_id FROM up_next_state WHERE id = 1)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    let old_ranker: serde_json::Value =
+        serde_json::from_str(&app.get(&format!("/api/tracks/{anchor}/up-next")).body).unwrap();
+    assert_eq!(old_ranker["status"], "stale");
+    assert_eq!(old_ranker["candidates"], serde_json::json!([]));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prepared_up_next_reinstalls_completed_lists_after_intervening_run() {
+    let fixture = TestFixture::new();
+    for index in 0..4 {
+        write_tagged_flac_with_genres(
+            &fixture.music_dir.join(format!("track{index}.flac")),
+            &format!("Track {index}"),
+            &format!("Artist {index}"),
+            &format!("Album {index}"),
+            &["Rock"],
+        );
+    }
+    let a_envs = [
+        ("MY_BUDDY_MATT_TEST_UP_NEXT_BATCH_SIZE", "2"),
+        ("MY_BUDDY_MATT_TEST_UP_NEXT_CANDIDATE_LIMIT", "2"),
+        ("MIX_GENRE_WEIGHT", "0.45"),
+        ("MIX_HISTORY_WEIGHT", "0.35"),
+    ];
+    let first_app = TestApp::start_with_env(&fixture.data_dir, &fixture.music_dir, &a_envs);
+    first_app.wait_until_scan_completed();
+    first_app.wait_until_up_next_completed();
+    let anchor = track_id_for(&first_app, "Artist 0", "Album 0", "Track 0");
+    let first: serde_json::Value =
+        serde_json::from_str(&first_app.get(&format!("/api/tracks/{anchor}/up-next")).body)
+            .unwrap();
+    assert_eq!(first["status"], "ready");
+    drop(first_app);
+
+    let b_envs = [
+        ("MY_BUDDY_MATT_TEST_UP_NEXT_BATCH_SIZE", "2"),
+        ("MY_BUDDY_MATT_TEST_UP_NEXT_CANDIDATE_LIMIT", "2"),
+        ("MIX_GENRE_WEIGHT", "0.90"),
+        ("MIX_HISTORY_WEIGHT", "0.35"),
+    ];
+    let second_app = TestApp::start_with_env(&fixture.data_dir, &fixture.music_dir, &b_envs);
+    second_app.wait_until_scan_completed();
+    second_app.wait_until_up_next_completed();
+    let intervening: serde_json::Value = serde_json::from_str(
+        &second_app
+            .get(&format!("/api/tracks/{anchor}/up-next"))
+            .body,
+    )
+    .unwrap();
+    assert_eq!(intervening["status"], "ready");
+    assert_ne!(
+        intervening["provenance"]["input_fingerprint"],
+        first["provenance"]["input_fingerprint"]
+    );
+    drop(second_app);
+
+    let third_app = TestApp::start_with_env(&fixture.data_dir, &fixture.music_dir, &a_envs);
+    third_app.wait_until_scan_completed();
+    third_app.wait_until_up_next_completed();
+    let restored: serde_json::Value =
+        serde_json::from_str(&third_app.get(&format!("/api/tracks/{anchor}/up-next")).body)
+            .unwrap();
+    assert_eq!(
+        restored["status"], "ready",
+        "reinstalling run A must replay list ownership overwritten by run B"
+    );
+    assert_eq!(restored["candidates"], first["candidates"]);
+    assert_eq!(
+        restored["provenance"]["input_fingerprint"],
+        first["provenance"]["input_fingerprint"]
+    );
+    drop(third_app);
+
+    let fourth_app = TestApp::start_with_env(&fixture.data_dir, &fixture.music_dir, &a_envs);
+    fourth_app.wait_until_scan_completed();
+    fourth_app.wait_until_up_next_completed();
+    let reused_status: serde_json::Value =
+        serde_json::from_str(&fourth_app.get("/api/up-next/status").body).unwrap();
+    assert_eq!(reused_status["state"], "completed");
+    assert_eq!(reused_status["reused_tracks"], 4);
+    let reused: serde_json::Value = serde_json::from_str(
+        &fourth_app
+            .get(&format!("/api/tracks/{anchor}/up-next"))
+            .body,
+    )
+    .unwrap();
+    assert_eq!(
+        reused, restored,
+        "the repaired run is reusable byte-for-byte"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prepared_up_next_replays_partial_anchor_ownership_after_intervening_run() {
+    let fixture = TestFixture::new();
+    for index in 0..5 {
+        write_tagged_flac_with_genres(
+            &fixture.music_dir.join(format!("track{index}.flac")),
+            &format!("Track {index}"),
+            &format!("Artist {index}"),
+            &format!("Album {index}"),
+            &["Rock"],
+        );
+    }
+    let first_gate = fixture.data_dir.join("up-next-owner-a-first");
+    let first_gate_env = first_gate.to_string_lossy().into_owned();
+    let first_envs = [
+        ("MY_BUDDY_MATT_TEST_UP_NEXT_BATCH_SIZE", "2"),
+        ("MY_BUDDY_MATT_TEST_UP_NEXT_CANDIDATE_LIMIT", "2"),
+        ("MIX_GENRE_WEIGHT", "0.45"),
+        ("MIX_HISTORY_WEIGHT", "0.35"),
+        (
+            "MY_BUDDY_MATT_TEST_UP_NEXT_GATE_DIR",
+            first_gate_env.as_str(),
+        ),
+    ];
+    let first_app = TestApp::start_with_env(&fixture.data_dir, &fixture.music_dir, &first_envs);
+    first_app.wait_until_scan_completed();
+    for index in 0..3 {
+        release_test_gate_prefix(&first_gate, "scoring-", index);
+    }
+    for index in 0..3 {
+        release_test_gate_prefix(&first_gate, "order-", index);
+    }
+    wait_for_test_gate(&first_gate, 0);
+    let anchor = track_id_for(&first_app, "Artist 0", "Album 0", "Track 0");
+    let first: serde_json::Value =
+        serde_json::from_str(&first_app.get(&format!("/api/tracks/{anchor}/up-next")).body)
+            .unwrap();
+    assert_eq!(first["status"], "ready");
+    drop(first_app);
+
+    let second_gate = fixture.data_dir.join("up-next-owner-b");
+    let second_gate_env = second_gate.to_string_lossy().into_owned();
+    let second_envs = [
+        ("MY_BUDDY_MATT_TEST_UP_NEXT_BATCH_SIZE", "2"),
+        ("MY_BUDDY_MATT_TEST_UP_NEXT_CANDIDATE_LIMIT", "2"),
+        ("MIX_GENRE_WEIGHT", "0.90"),
+        ("MIX_HISTORY_WEIGHT", "0.35"),
+        (
+            "MY_BUDDY_MATT_TEST_UP_NEXT_GATE_DIR",
+            second_gate_env.as_str(),
+        ),
+    ];
+    let second_app = TestApp::start_with_env(&fixture.data_dir, &fixture.music_dir, &second_envs);
+    second_app.wait_until_scan_completed();
+    for index in 0..3 {
+        release_test_gate_prefix(&second_gate, "scoring-", index);
+    }
+    for index in 0..3 {
+        release_test_gate_prefix(&second_gate, "order-", index);
+    }
+    release_scan_gate(&second_gate, 0);
+    wait_for_test_gate(&second_gate, 1);
+    drop(second_app);
+
+    let third_gate = fixture.data_dir.join("up-next-owner-a-resumed");
+    let third_gate_env = third_gate.to_string_lossy().into_owned();
+    let third_envs = [
+        ("MY_BUDDY_MATT_TEST_UP_NEXT_BATCH_SIZE", "2"),
+        ("MY_BUDDY_MATT_TEST_UP_NEXT_CANDIDATE_LIMIT", "2"),
+        ("MIX_GENRE_WEIGHT", "0.45"),
+        ("MIX_HISTORY_WEIGHT", "0.35"),
+        (
+            "MY_BUDDY_MATT_TEST_UP_NEXT_GATE_DIR",
+            third_gate_env.as_str(),
+        ),
+    ];
+    let third_app = TestApp::start_with_env(&fixture.data_dir, &fixture.music_dir, &third_envs);
+    third_app.wait_until_scan_completed();
+    wait_for_test_gate(&third_gate, 0);
+    let replayed_status: serde_json::Value =
+        serde_json::from_str(&third_app.get("/api/up-next/status").body).unwrap();
+    assert_eq!(replayed_status["scored_tracks"], 5);
+    assert_eq!(replayed_status["ordered_tracks"], 5);
+    assert_eq!(
+        replayed_status["completed_tracks"], 2,
+        "anchor ownership restarts at zero while scoring/order checkpoints remain intact"
+    );
+    for index in 0..3 {
+        release_scan_gate(&third_gate, index);
+    }
+    third_app.wait_until_up_next_completed();
+    let restored: serde_json::Value =
+        serde_json::from_str(&third_app.get(&format!("/api/tracks/{anchor}/up-next")).body)
+            .unwrap();
+    assert_eq!(restored["status"], "ready");
+    assert_eq!(restored["candidates"], first["candidates"]);
+    assert_eq!(
+        restored["provenance"]["input_fingerprint"],
+        first["provenance"]["input_fingerprint"]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4981,6 +5183,9 @@ async fn prepared_up_next_restart_resumes_batches_and_reuses_completed_lists() {
     first_app.wait_until_scan_completed();
     for index in 0..3 {
         release_test_gate_prefix(&first_gate, "scoring-", index);
+    }
+    for index in 0..3 {
+        release_test_gate_prefix(&first_gate, "order-", index);
     }
     wait_for_test_gate(&first_gate, 0);
 
@@ -5044,6 +5249,8 @@ async fn prepared_up_next_restart_resumes_batches_and_reuses_completed_lists() {
     let third_envs = [
         ("MY_BUDDY_MATT_TEST_UP_NEXT_BATCH_SIZE", "2"),
         ("MY_BUDDY_MATT_TEST_UP_NEXT_CANDIDATE_LIMIT", "2"),
+        ("MIX_SONIC_WEIGHT", "0.90"),
+        ("MIX_DIVERSITY_WEIGHT", "0.80"),
     ];
     let third_app = TestApp::start_with_env(&fixture.data_dir, &fixture.music_dir, &third_envs);
     third_app.wait_until_scan_completed();
@@ -5128,6 +5335,9 @@ async fn prepared_up_next_restart_resumes_persistent_scoring_progress() {
     assert_eq!(scored_status["scored_tracks"], 5);
     release_test_gate_prefix(&second_gate, "scoring-", 1);
     for index in 0..3 {
+        release_test_gate_prefix(&second_gate, "order-", index);
+    }
+    for index in 0..3 {
         release_scan_gate(&second_gate, index);
     }
     second_app.wait_until_up_next_completed();
@@ -5136,6 +5346,8 @@ async fn prepared_up_next_restart_resumes_persistent_scoring_progress() {
     let third_envs = [
         ("MY_BUDDY_MATT_TEST_UP_NEXT_BATCH_SIZE", "2"),
         ("MY_BUDDY_MATT_TEST_UP_NEXT_CANDIDATE_LIMIT", "2"),
+        ("MIX_SONIC_WEIGHT", "0.90"),
+        ("MIX_DIVERSITY_WEIGHT", "0.80"),
     ];
     let third_app = TestApp::start_with_env(&fixture.data_dir, &fixture.music_dir, &third_envs);
     third_app.wait_until_scan_completed();
@@ -5145,6 +5357,114 @@ async fn prepared_up_next_restart_resumes_persistent_scoring_progress() {
     assert_eq!(reused_status["scored_tracks"], 5);
     assert_eq!(reused_status["completed_tracks"], 5);
     assert_eq!(reused_status["reused_tracks"], 5);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prepared_up_next_restart_resumes_persistent_base_order_progress() {
+    let fixture = TestFixture::new();
+    for index in 0..5 {
+        write_tagged_flac_with_genres(
+            &fixture.music_dir.join(format!("track{index}.flac")),
+            &format!("Track {index}"),
+            &format!("Artist {index}"),
+            &format!("Album {index}"),
+            &["Rock"],
+        );
+    }
+    let first_gate = fixture.data_dir.join("up-next-order-first");
+    let first_gate_env = first_gate.to_string_lossy().into_owned();
+    let first_envs = [
+        ("MY_BUDDY_MATT_TEST_UP_NEXT_BATCH_SIZE", "2"),
+        ("MY_BUDDY_MATT_TEST_UP_NEXT_CANDIDATE_LIMIT", "2"),
+        (
+            "MY_BUDDY_MATT_TEST_UP_NEXT_GATE_DIR",
+            first_gate_env.as_str(),
+        ),
+    ];
+    let first_app = TestApp::start_with_env(&fixture.data_dir, &fixture.music_dir, &first_envs);
+    first_app.wait_until_scan_completed();
+    for index in 0..3 {
+        release_test_gate_prefix(&first_gate, "scoring-", index);
+    }
+    wait_for_test_gate_prefix(&first_gate, "order-", 0);
+
+    let first_status: serde_json::Value =
+        serde_json::from_str(&first_app.get("/api/up-next/status").body).unwrap();
+    assert_eq!(first_status["state"], "processing");
+    assert_eq!(first_status["scored_tracks"], 5);
+    assert_eq!(first_status["ordered_tracks"], 2);
+    assert_eq!(first_status["completed_tracks"], 0);
+    assert_eq!(first_status["order_ready"], false);
+    let first_cursor = first_status["order_cursor_track_id"].as_i64().unwrap();
+    assert!(first_cursor > 0);
+
+    let pool = app_database(&fixture.data_dir).await;
+    let first_rows = sqlx::query_as::<_, (i64, i64)>(
+        "SELECT position, track_id FROM up_next_base_order ORDER BY position",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(first_rows.len(), 2);
+    assert_eq!(first_rows[0].0, 0);
+    assert_eq!(first_rows[1].0, 1);
+    pool.close().await;
+    drop(first_app);
+
+    let second_gate = fixture.data_dir.join("up-next-order-second");
+    let second_gate_env = second_gate.to_string_lossy().into_owned();
+    let second_envs = [
+        ("MY_BUDDY_MATT_TEST_UP_NEXT_BATCH_SIZE", "2"),
+        ("MY_BUDDY_MATT_TEST_UP_NEXT_CANDIDATE_LIMIT", "2"),
+        (
+            "MY_BUDDY_MATT_TEST_UP_NEXT_GATE_DIR",
+            second_gate_env.as_str(),
+        ),
+    ];
+    let second_app = TestApp::start_with_env(&fixture.data_dir, &fixture.music_dir, &second_envs);
+    second_app.wait_until_scan_completed();
+    wait_for_test_gate_prefix(&second_gate, "order-", 0);
+
+    let resumed_status: serde_json::Value =
+        serde_json::from_str(&second_app.get("/api/up-next/status").body).unwrap();
+    assert_eq!(resumed_status["ordered_tracks"], 4);
+    assert_eq!(resumed_status["completed_tracks"], 0);
+    assert!(
+        resumed_status["order_cursor_track_id"].as_i64().unwrap() > first_cursor,
+        "the durable base-order keyset advances instead of restarting at zero"
+    );
+
+    let pool = app_database(&fixture.data_dir).await;
+    let resumed_rows = sqlx::query_as::<_, (i64, i64)>(
+        "SELECT position, track_id FROM up_next_base_order ORDER BY position",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(resumed_rows.len(), 4);
+    assert_eq!(&resumed_rows[..2], first_rows.as_slice());
+    assert_eq!(
+        resumed_rows
+            .iter()
+            .map(|row| row.1)
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        4,
+        "restart must not duplicate completed base-order rows"
+    );
+    pool.close().await;
+
+    release_test_gate_prefix(&second_gate, "order-", 0);
+    release_test_gate_prefix(&second_gate, "order-", 1);
+    for index in 0..3 {
+        release_scan_gate(&second_gate, index);
+    }
+    second_app.wait_until_up_next_completed();
+    let completed_status: serde_json::Value =
+        serde_json::from_str(&second_app.get("/api/up-next/status").body).unwrap();
+    assert_eq!(completed_status["ordered_tracks"], 5);
+    assert_eq!(completed_status["order_ready"], true);
+    assert_eq!(completed_status["completed_tracks"], 5);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5169,6 +5489,7 @@ async fn prepared_up_next_older_prepare_cannot_overwrite_newer_attempt() {
         )
         .unwrap();
         fs::write(gate_dir.join(format!("release-{index}")), b"release").unwrap();
+        fs::write(gate_dir.join(format!("order-release-{index}")), b"release").unwrap();
     }
     let gate_env = gate_dir.to_string_lossy().into_owned();
     let app = TestApp::start_with_env(
@@ -5240,6 +5561,9 @@ async fn prepared_up_next_overlapping_rescan_fences_older_worker() {
     app.wait_until_scan_completed();
     for index in 0..(TRACK_COUNT / 2) {
         release_test_gate_prefix(&gate_dir, "scoring-", index as usize);
+    }
+    for index in 0..(TRACK_COUNT / 2) {
+        release_test_gate_prefix(&gate_dir, "order-", index as usize);
     }
     wait_for_test_gate(&gate_dir, 0);
     app.wait_until_up_next_track_count(2);
@@ -5453,6 +5777,9 @@ async fn prepared_up_next_invalidates_old_generations_and_marks_unavailable_trac
     app.wait_until_scan_completed();
     for index in 0..3 {
         release_test_gate_prefix(&gate_dir, "scoring-", index);
+    }
+    for index in 0..3 {
+        release_test_gate_prefix(&gate_dir, "order-", index);
     }
     for index in 0..3 {
         release_scan_gate(&gate_dir, index);

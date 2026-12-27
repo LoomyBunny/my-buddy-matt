@@ -26,12 +26,22 @@ impl Display for Superseded {
 impl std::error::Error for Superseded {}
 
 pub async fn mark_scan_started(pool: &SqlitePool, worker_token: &str) -> Result<()> {
+    let mut tx = crate::db::begin_immediate(pool).await?;
+    mark_scan_started_tx(&mut tx, worker_token).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+pub(crate) async fn mark_scan_started_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    worker_token: &str,
+) -> Result<()> {
     sqlx::query(
         "UPDATE up_next_state SET scan_state = 'scanning', scan_token = ?, \
          failure_message = NULL WHERE id = 1",
     )
     .bind(worker_token)
-    .execute(pool)
+    .execute(&mut **tx)
     .await
     .context("failed to mark Up Next data as scanning")?;
     Ok(())
@@ -113,11 +123,26 @@ async fn prepare_run(
         .await?;
 
     let (run_id, already_completed) = if let Some(run) = existing {
-        if run.status == "completed" {
+        let owned_lists =
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM up_next_lists WHERE run_id = ?")
+                .bind(run.id)
+                .fetch_one(&mut *tx)
+                .await?;
+        // Only one current list exists per Track. If another run has overwritten
+        // any of them, an old cursor no longer describes the work that remains.
+        // Preserve scoring/order checkpoints, but replay anchor ownership so an
+        // A -> B -> A input sequence cannot reinstall stale or missing lists.
+        let replay_anchors = if run.status == "completed" {
+            owned_lists != run.total_tracks
+        } else {
+            state.current_run_id != Some(run.id)
+        };
+        if run.status == "completed" && !replay_anchors {
             sqlx::query("UPDATE up_next_runs SET reused_tracks = total_tracks WHERE id = ?")
                 .bind(run.id)
                 .execute(&mut *tx)
                 .await?;
+            (run.id, true)
         } else {
             sqlx::query(
                 "UPDATE up_next_runs SET status = 'processing', batch_size = ?, \
@@ -129,8 +154,17 @@ async fn prepare_run(
             .bind(run.id)
             .execute(&mut *tx)
             .await?;
+            if replay_anchors {
+                sqlx::query(
+                    "UPDATE up_next_runs SET completed_tracks = 0, reused_tracks = 0, \
+                     last_track_id = 0 WHERE id = ?",
+                )
+                .bind(run.id)
+                .execute(&mut *tx)
+                .await?;
+            }
+            (run.id, false)
         }
-        (run.id, run.status == "completed")
     } else {
         let total_tracks = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM tracks")
             .fetch_one(&mut *tx)
@@ -316,51 +350,133 @@ async fn score_batches(
     Ok(())
 }
 
-async fn ensure_base_order(pool: &SqlitePool, run_id: i64, worker_token: &str) -> Result<()> {
-    let run = load_run(pool, run_id)
-        .await?
-        .ok_or_else(|| anyhow!("Up Next run {run_id} disappeared"))?;
-    if run.order_ready == 1 {
-        return Ok(());
+async fn load_base_order_batch(
+    pool: &SqlitePool,
+    run: &RunRow,
+    batch_size: usize,
+) -> Result<Vec<(i64, f64)>> {
+    if let Some(cursor_score) = run.order_cursor_score {
+        sqlx::query_as::<_, (i64, f64)>(
+            "SELECT track_id, base_score FROM up_next_base_scores \
+             WHERE run_id = ? AND (base_score < ? OR (base_score = ? AND track_id > ?)) \
+             ORDER BY base_score DESC, track_id ASC LIMIT ?",
+        )
+        .bind(run.id)
+        .bind(cursor_score)
+        .bind(cursor_score)
+        .bind(run.order_cursor_track_id)
+        .bind(batch_size as i64)
+        .fetch_all(pool)
+        .await
+        .context("failed to load resumed Up Next base-order batch")
+    } else {
+        sqlx::query_as::<_, (i64, f64)>(
+            "SELECT track_id, base_score FROM up_next_base_scores \
+             WHERE run_id = ? ORDER BY base_score DESC, track_id ASC LIMIT ?",
+        )
+        .bind(run.id)
+        .bind(batch_size as i64)
+        .fetch_all(pool)
+        .await
+        .context("failed to load initial Up Next base-order batch")
     }
-    let mut tx = crate::db::begin_immediate(pool).await?;
-    if !run_is_processable(&mut tx, &run, worker_token).await? {
-        tx.rollback().await?;
-        return Err(anyhow!(Superseded));
+}
+
+async fn ensure_base_order(
+    pool: &SqlitePool,
+    run_id: i64,
+    options: &UpNextOptions,
+    worker_token: &str,
+) -> Result<()> {
+    let mut gate_index = 0usize;
+    loop {
+        let run = load_run(pool, run_id)
+            .await?
+            .ok_or_else(|| anyhow!("Up Next run {run_id} disappeared"))?;
+        if run.order_ready == 1 {
+            return Ok(());
+        }
+        let batch = load_base_order_batch(pool, &run, options.batch_size).await?;
+        if batch.is_empty() {
+            let mut tx = crate::db::begin_immediate(pool).await?;
+            if !run_is_processable(&mut tx, &run, worker_token).await? {
+                tx.rollback().await?;
+                return Err(anyhow!(Superseded));
+            }
+            let (expected, actual) = sqlx::query_as::<_, (i64, i64)>(
+                "SELECT \
+                   (SELECT COUNT(*) FROM up_next_base_scores WHERE run_id = ?), \
+                   (SELECT COUNT(*) FROM up_next_base_order WHERE run_id = ?)",
+            )
+            .bind(run_id)
+            .bind(run_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            if expected != actual {
+                anyhow::bail!("Up Next base ordering stored {actual} of {expected} Tracks");
+            }
+            sqlx::query(
+                "UPDATE up_next_runs SET order_ready = 1, \
+                 updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
+                 WHERE id = ? AND worker_token = ?",
+            )
+            .bind(run_id)
+            .bind(worker_token)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            return Ok(());
+        }
+
+        let last = batch.last().expect("nonempty batch");
+        let mut tx = crate::db::begin_immediate(pool).await?;
+        if !run_is_processable(&mut tx, &run, worker_token).await? {
+            tx.rollback().await?;
+            return Err(anyhow!(Superseded));
+        }
+        let mut insert = QueryBuilder::<Sqlite>::new(
+            "INSERT INTO up_next_base_order (run_id, position, track_id, base_score) ",
+        );
+        insert.push_values(
+            batch.iter().enumerate(),
+            |mut values, (offset, (track_id, score))| {
+                values
+                    .push_bind(run_id)
+                    .push_bind(run.ordered_tracks + offset as i64)
+                    .push_bind(*track_id)
+                    .push_bind(*score);
+            },
+        );
+        insert.build().execute(&mut *tx).await?;
+        let updated = sqlx::query(
+            "UPDATE up_next_runs SET \
+                ordered_tracks = ordered_tracks + ?, order_cursor_score = ?, \
+                order_cursor_track_id = ?, \
+                updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
+             WHERE id = ? AND worker_token = ? AND ordered_tracks = ? \
+               AND order_cursor_track_id = ?",
+        )
+        .bind(batch.len() as i64)
+        .bind(last.1)
+        .bind(last.0)
+        .bind(run_id)
+        .bind(worker_token)
+        .bind(run.ordered_tracks)
+        .bind(run.order_cursor_track_id)
+        .execute(&mut *tx)
+        .await?;
+        if updated.rows_affected() != 1 {
+            tx.rollback().await?;
+            return Err(anyhow!(Superseded));
+        }
+        tx.commit().await?;
+
+        wait_for_test_gate(options, gate_index, "order-", worker_token).await?;
+        gate_index += 1;
+        if !options.batch_delay.is_zero() {
+            tokio::time::sleep(options.batch_delay).await;
+        }
     }
-    sqlx::query(
-        "INSERT OR IGNORE INTO up_next_base_order (run_id, position, track_id, base_score) \
-         SELECT run_id, \
-           ROW_NUMBER() OVER (ORDER BY base_score DESC, track_id ASC) - 1, \
-           track_id, base_score \
-         FROM up_next_base_scores WHERE run_id = ?",
-    )
-    .bind(run_id)
-    .execute(&mut *tx)
-    .await?;
-    let (expected, actual) = sqlx::query_as::<_, (i64, i64)>(
-        "SELECT \
-           (SELECT COUNT(*) FROM up_next_base_scores WHERE run_id = ?), \
-           (SELECT COUNT(*) FROM up_next_base_order WHERE run_id = ?)",
-    )
-    .bind(run_id)
-    .bind(run_id)
-    .fetch_one(&mut *tx)
-    .await?;
-    if expected != actual {
-        anyhow::bail!("Up Next base ordering stored {actual} of {expected} Tracks");
-    }
-    sqlx::query(
-        "UPDATE up_next_runs SET order_ready = 1, \
-         updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
-         WHERE id = ? AND worker_token = ?",
-    )
-    .bind(run_id)
-    .bind(worker_token)
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    Ok(())
 }
 
 async fn wait_for_prepare_test_gate(options: &UpNextOptions, worker_token: &str) -> Result<()> {
@@ -633,7 +749,7 @@ async fn process_run(
         return Err(anyhow!(Superseded));
     }
     score_batches(pool, run_id, weights, options, worker_token).await?;
-    ensure_base_order(pool, run_id, worker_token).await?;
+    ensure_base_order(pool, run_id, options, worker_token).await?;
     process_anchor_batches(pool, run_id, options, worker_token).await
 }
 

@@ -13,14 +13,15 @@ use crate::mixes::{MixWeights, PlayableTrack};
 mod provenance;
 mod worker;
 
+pub(crate) use worker::mark_scan_started_tx;
 pub use worker::{mark_scan_failed, mark_scan_started, process_after_scan};
 
 pub const RANKER_VERSION: &str = "local-up-next-v2";
 pub(super) const RUN_COLUMNS: &str = "id, user_id, scanner_generation, ranker_version, \
      input_fingerprint, input_revision, ranking_date, weights_fingerprint, \
      candidate_limit, batch_size, status, total_tracks, scored_tracks, \
-     completed_tracks, reused_tracks, score_cursor, last_track_id, order_ready, \
-     worker_token, failure_message";
+     completed_tracks, reused_tracks, score_cursor, last_track_id, ordered_tracks, \
+     order_cursor_score, order_cursor_track_id, order_ready, worker_token, failure_message";
 
 #[derive(Clone, Debug)]
 pub struct UpNextOptions {
@@ -63,6 +64,8 @@ pub struct UpNextStatus {
     pub score_cursor: i64,
     pub completed_tracks: i64,
     pub last_track_id: i64,
+    pub ordered_tracks: i64,
+    pub order_cursor_track_id: i64,
     pub reused_tracks: i64,
     pub candidate_limit: i64,
     pub batch_size: i64,
@@ -108,6 +111,9 @@ pub(super) struct RunRow {
     pub reused_tracks: i64,
     pub score_cursor: i64,
     pub last_track_id: i64,
+    pub ordered_tracks: i64,
+    pub order_cursor_score: Option<f64>,
+    pub order_cursor_track_id: i64,
     pub order_ready: i64,
     pub worker_token: Option<String>,
     pub failure_message: Option<String>,
@@ -178,7 +184,9 @@ pub(super) fn fingerprint(value: &impl Serialize) -> Result<String> {
 }
 
 pub(super) fn weights_fingerprint(weights: &MixWeights) -> Result<String> {
-    fingerprint(weights)
+    // Prepared v2 lists use only the local base score. Sonic and diversity
+    // weights belong to request-specific Mix transitions, not this ordering.
+    fingerprint(&(weights.genre, weights.history))
 }
 
 fn provenance(run: &RunRow, prepared_at: Option<String>) -> UpNextProvenance {
@@ -203,6 +211,7 @@ fn run_is_current(
         && state.scan_state == "idle"
         && state.input_revision == run.input_revision
         && run.user_id == user_id
+        && run.ranker_version == RANKER_VERSION
         && run.weights_fingerprint == weights_hash
         && run.ranking_date == ranking_date
 }
@@ -271,6 +280,8 @@ pub async fn status(pool: &SqlitePool, user_id: i64, weights: &MixWeights) -> Re
         score_cursor: run.map_or(0, |run| run.score_cursor),
         completed_tracks: run.map_or(0, |run| run.completed_tracks),
         last_track_id: run.map_or(0, |run| run.last_track_id),
+        ordered_tracks: run.map_or(0, |run| run.ordered_tracks),
+        order_cursor_track_id: run.map_or(0, |run| run.order_cursor_track_id),
         reused_tracks: run.map_or(0, |run| run.reused_tracks),
         candidate_limit: run.map_or(0, |run| run.candidate_limit),
         batch_size: run.map_or(0, |run| run.batch_size),
@@ -458,4 +469,34 @@ pub(crate) async fn invalidate_ranking_inputs_tx(tx: &mut Transaction<'_, Sqlite
         .await
         .context("failed to invalidate prepared Up Next ranking inputs")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn weight_fingerprint_covers_only_prepared_base_score_inputs() {
+        let weights = MixWeights::default();
+        let mut mix_transitions = weights.clone();
+        mix_transitions.sonic += 0.1;
+        mix_transitions.diversity += 0.1;
+        assert_eq!(
+            weights_fingerprint(&weights).unwrap(),
+            weights_fingerprint(&mix_transitions).unwrap()
+        );
+
+        let mut genre = weights.clone();
+        genre.genre += 0.1;
+        assert_ne!(
+            weights_fingerprint(&weights).unwrap(),
+            weights_fingerprint(&genre).unwrap()
+        );
+        let mut history = weights;
+        history.history += 0.1;
+        assert_ne!(
+            weights_fingerprint(&mix_transitions).unwrap(),
+            weights_fingerprint(&history).unwrap()
+        );
+    }
 }

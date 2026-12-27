@@ -154,9 +154,16 @@ pub async fn begin_scan(pool: &SqlitePool) -> Result<()> {
     let mut tx = crate::db::begin_immediate(pool)
         .await
         .context("failed to start scan status transaction")?;
+    begin_scan_tx(&mut tx).await?;
+    tx.commit()
+        .await
+        .context("failed to commit scan status transaction")?;
+    Ok(())
+}
 
+pub(crate) async fn begin_scan_tx(tx: &mut Transaction<'_, Sqlite>) -> Result<()> {
     sqlx::query("DELETE FROM scan_errors")
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await
         .context("failed to clear scan errors")?;
 
@@ -178,14 +185,9 @@ pub async fn begin_scan(pool: &SqlitePool) -> Result<()> {
            removed = 0, \
            failure_message = NULL",
     )
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await
     .context("failed to mark scan as scanning")?;
-
-    tx.commit()
-        .await
-        .context("failed to commit scan status transaction")?;
-
     Ok(())
 }
 

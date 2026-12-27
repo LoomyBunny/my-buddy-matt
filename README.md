@@ -55,7 +55,7 @@ docker compose up -d
 | `MIX_HISTORY_WEIGHT` | `0.35`   | Local listening history weight                  |
 | `MIX_SONIC_WEIGHT`   | `0.15`   | Sonic transition weight                         |
 | `MIX_DIVERSITY_WEIGHT` | `0.05` | Adjacent Artist/Album penalty weight          |
-| `MY_BUDDY_MATT_TEST_UP_NEXT_BATCH_SIZE` | `256` | Anchor Tracks per persistent Up Next write batch |
+| `MY_BUDDY_MATT_TEST_UP_NEXT_BATCH_SIZE` | `256` | Tracks per persistent Up Next scoring, ordering, and anchor batch |
 | `MY_BUDDY_MATT_TEST_UP_NEXT_CANDIDATE_LIMIT` | `25` | Maximum prepared candidates stored per Track |
 | `MY_BUDDY_MATT_TEST_UP_NEXT_DELAY_MS` | `0` | Test delay between Up Next batches |
 | `MY_BUDDY_MATT_TEST_UP_NEXT_GATE_DIR` | unset | Test gate directory for restart/resume synchronization |

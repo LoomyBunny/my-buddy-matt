@@ -4,18 +4,21 @@ use std::sync::Arc;
 use anyhow::Result;
 use sqlx::SqlitePool;
 
+use crate::db;
 use crate::library::{self, ScanCoordinator, ScanOptions};
 use crate::mixes::MixWeights;
 use crate::up_next::{self, UpNextOptions};
 
-/// Start both sides of the scan lifecycle. The Library remains browsable while
-/// old prepared lists are explicitly fenced as stale.
+/// Start both sides of the scan lifecycle in one transaction. The Library remains
+/// browsable while old prepared lists are atomically fenced as stale.
 pub async fn begin_scan(pool: &SqlitePool) -> Result<String> {
     let worker_token = sqlx::query_scalar::<_, String>("SELECT lower(hex(randomblob(16)))")
         .fetch_one(pool)
         .await?;
-    library::begin_scan(pool).await?;
-    up_next::mark_scan_started(pool, &worker_token).await?;
+    let mut tx = db::begin_immediate(pool).await?;
+    library::begin_scan_tx(&mut tx).await?;
+    up_next::mark_scan_started_tx(&mut tx, &worker_token).await?;
+    tx.commit().await?;
     Ok(worker_token)
 }
 
