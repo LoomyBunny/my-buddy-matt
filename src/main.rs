@@ -27,6 +27,7 @@ async fn main() -> Result<()> {
     let scan_options = library::ScanOptions {
         batch_size: config.scan_batch_size,
         batch_delay: config.scan_batch_delay,
+        test_gate_dir: config.test_scan_gate_dir,
     };
     let scan_coordinator = Arc::new(library::ScanCoordinator::new(true));
     let state = Arc::new(routes::AppState {

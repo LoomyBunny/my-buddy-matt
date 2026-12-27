@@ -129,6 +129,20 @@ impl TestApp {
     }
 }
 
+fn release_scan_gate(gate_dir: &Path, index: usize) {
+    let waiting = gate_dir.join(format!("waiting-{index}"));
+    let release = gate_dir.join(format!("release-{index}"));
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !waiting.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "scan did not reach test gate {index}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    fs::write(release, b"release").expect("release scan test gate");
+}
+
 impl Drop for TestApp {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
@@ -868,12 +882,14 @@ fn serves_http_and_live_scan_progress_while_scanning() {
         );
     }
 
+    let gate_dir = fixture.data_dir.join("scan-gate");
+    let gate_dir_env = gate_dir.to_string_lossy().into_owned();
     let envs = [
         ("MY_BUDDY_MATT_TEST_SCAN_BATCH_SIZE", "2"),
         ("MY_BUDDY_MATT_TEST_SCAN_DELAY_MS", "400"),
+        ("MY_BUDDY_MATT_TEST_SCAN_GATE_DIR", gate_dir_env.as_str()),
     ];
-    // start_with_env waits for /healthz; the scan-state assertions below
-    // verify that HTTP is available while the background scan is running.
+    // Explicit batch gates keep the scanning states stable while HTTP is tested.
     let app = TestApp::start_with_env(&fixture.data_dir, &fixture.music_dir, &envs);
     assert_eq!(app.get("/healthz").status, 200);
 
@@ -896,6 +912,7 @@ fn serves_http_and_live_scan_progress_while_scanning() {
     assert!(first_fragment.body.contains("Media Files discovered"));
     assert!(first_fragment.body.contains("Tracks indexed"));
 
+    release_scan_gate(&gate_dir, 0);
     let deadline = Instant::now() + Duration::from_secs(5);
     let partial_fragment = loop {
         let fragment = app.get(&fragment_href);
@@ -945,6 +962,7 @@ fn serves_http_and_live_scan_progress_while_scanning() {
         "concurrent requests should stay responsive during scanning"
     );
 
+    release_scan_gate(&gate_dir, 1);
     let updated_fragment = loop {
         let fragment = app.get(&fragment_href);
         if fragment.body.contains(">Artist 03</a>") {
@@ -966,6 +984,9 @@ fn serves_http_and_live_scan_progress_while_scanning() {
         "fragment should return updated progress counts"
     );
 
+    for index in 2..=4 {
+        release_scan_gate(&gate_dir, index);
+    }
     app.wait_until_scan_completed();
 
     let completed_fragment = app.get(&fragment_href);

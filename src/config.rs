@@ -16,6 +16,7 @@ pub struct Config {
     pub port: u16,
     pub scan_batch_size: usize,
     pub scan_batch_delay: Duration,
+    pub test_scan_gate_dir: Option<PathBuf>,
 }
 
 impl Config {
@@ -42,6 +43,8 @@ impl Config {
                 .with_context(|| format!("invalid scan delay {value:?}"))?,
             None => 0,
         };
+        let test_scan_gate_dir =
+            optional_env("MY_BUDDY_MATT_TEST_SCAN_GATE_DIR")?.map(PathBuf::from);
 
         Ok(Self {
             music_dir,
@@ -49,6 +52,7 @@ impl Config {
             port,
             scan_batch_size,
             scan_batch_delay: Duration::from_millis(scan_delay_ms),
+            test_scan_gate_dir,
         })
     }
 }
