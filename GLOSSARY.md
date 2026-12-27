@@ -60,6 +60,10 @@ _Avoid_: Song, audio file, Media File
 The normalized combination of a **Track**'s title, **Album**, and ordered **Artist** credits. **Media Files** with the same **Track Identity** represent the same **Track**, regardless of path, encoding, or duration.
 _Avoid_: Path identity, fingerprint identity, duration identity
 
+**MusicBrainz ID (MBID)**:
+An identifier assigned by MusicBrainz to an external music entity. MBIDs are advisory evidence for local **Artists**, **Albums**, and **Tracks** until explicitly verified; they do not replace **Track Identity**.
+_Avoid_: MBID-based automatic merging
+
 **Playback Session**:
 A period of playback begun by a **User**'s explicit selection of a **Track**, **Album**, or **Mix** and ended by another explicit selection, a full browser reload, or exhaustion of the **Playback Queue**. Auto-played Tracks belong to the same Session; HTMX navigation does not end it.
 _Avoid_: Play Event, listening session
@@ -71,6 +75,10 @@ _Avoid_: Dynamic queue, endless queue
 **Track Playback**:
 One playback of a **Track** within a **Playback Session**, from its selection or auto-play until another Track begins or the Session ends. At most one **Full Listen** can be earned per Track Playback.
 _Avoid_: Play Event, song play
+
+**Track Skip**:
+A **Track Playback** that ends before earning a **Full Listen**. Track Skips are not recorded; an explicit User skip advances to the next Track in the same **Playback Session**.
+_Avoid_: Skipped Play Event
 
 **Full Listen**:
 An indication that a **Track Playback** has accumulated actual playback of at least 50% of the **Track**'s media duration. Repeated passages count; pauses, buffering, and seeks do not, and playback speed is measured as media content heard rather than wall-clock time.
