@@ -15,8 +15,10 @@ docker pull ghcr.io/loomybunny/my-buddy-matt:latest
 ### Run with Docker
 
 Mount your music folder read-only at `/music` and a writable data directory at
-`/data`. The app makes no outbound network calls and never writes to the music
-folder.
+`/data`. The app never writes to the music folder and makes no outbound network
+calls unless you explicitly request the one-Album MusicBrainz pilot (search,
+verification, refresh, or supplementary raw caching). Ordinary scans, browsing,
+and Mixes remain offline.
 
 ```sh
 docker run --rm \
@@ -45,6 +47,9 @@ docker compose up -d
 | `MUSIC_DIR`          | `/music` | Read-only folder containing the Library's files |
 | `DATA_DIR`           | `/data`  | Writable folder for the SQLite database         |
 | `PORT`               | `8080`   | HTTP listen port (publish the same port on the host) |
+| `MUSICBRAINZ_BASE_URL` | `https://musicbrainz.org/ws/2` | WS/2 root used only by explicit pilot actions |
+| `MUSICBRAINZ_CURL`   | `curl`   | curl executable used for production HTTPS transport |
+| `EXPECTED_AUTHORITIES` | loopback addresses with the configured `PORT` | Comma-separated `host[:port]` allowlist required on MusicBrainz POST Origin and Host; set your public Instance authority explicitly |
 | `MIX_SIZE`           | `25`     | Target Tracks per Mix candidate (filled with any available tracks if eligible tracks are fewer) |
 | `MIX_GENRE_WEIGHT`   | `0.45`   | Genre affinity weight in Mix ranking            |
 | `MIX_HISTORY_WEIGHT` | `0.35`   | Local listening history weight                  |
@@ -63,6 +68,10 @@ Optional sonic Enrichment (BPM, key, energy, loudness, genre scores) can be impo
 
 Playback Sessions, idempotent Full Listens, Mix Candidate saving, cursor-paginated Recent queries, listening aggregates, and the stateless local recommendation endpoint are specified in [docs/playback-api.md](docs/playback-api.md). The active Playback Queue remains client-held; recommendations use local Library, Full Listen, Metadata, and Enrichment data without outbound calls.
 
+### Read-only MusicBrainz/Picard pilot
+
+The optional pilot imports ID3/Vorbis identifiers as advisory evidence, reports an offline one-Album baseline, and requires explicit User actions for candidate search, exact verification, refresh, purge, or supplementary raw caching. It preserves Track Identity, Full Listens, Playback Sessions, Mix Plays, Mix ranking, and Media Files. See [docs/musicbrainz-api.md](docs/musicbrainz-api.md) for routes, throttling, versioned cache isolation, license provenance, and Credits.
+
 ## Development
 
 Requires Rust (the container build uses `rust:1.88-bookworm`).
@@ -72,7 +81,10 @@ cargo test
 ```
 
 Integration tests in `tests/app_shell.rs` boot the real binary against temporary
-music and data directories and exercise it through HTTP.
+music and data directories and exercise it through HTTP. `tests/musicbrainz_pilot.rs`
+boots the real router with injected mock MusicBrainz transports and a fake clock;
+its format, throttling, retry, versioned-cache, licensing, and offline tests make
+no real outbound provider calls.
 
 ### Player browser smoke test
 

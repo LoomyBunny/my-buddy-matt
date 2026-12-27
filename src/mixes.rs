@@ -39,6 +39,7 @@ impl MixKind {
         }
     }
 
+    #[allow(clippy::should_implement_trait)] // Preserve the existing Option-returning public API.
     pub fn from_str(value: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|kind| kind.as_str() == value)
     }
@@ -299,6 +300,12 @@ impl MixCache {
             kind.as_str(),
             std::process::id()
         )
+    }
+}
+
+impl Default for MixCache {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

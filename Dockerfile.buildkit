@@ -45,7 +45,10 @@ RUN --mount=type=cache,id=my-buddy-matt-cargo-registry,target=/usr/local/cargo/r
 
 FROM debian:bookworm-slim AS runtime
 
-RUN mkdir -p /data /music
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends curl ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /data /music
 
 COPY --from=application /out/my-buddy-matt /usr/local/bin/my-buddy-matt
 

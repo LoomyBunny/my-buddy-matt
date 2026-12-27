@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs;
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
@@ -8,8 +9,11 @@ use std::time::{Duration, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use lofty::prelude::*;
 use lofty::tag::{ItemKey, Tag};
+use sha2::{Digest, Sha256};
 use sqlx::{Sqlite, SqlitePool, Transaction};
 use unicode_casefold::UnicodeCaseFold;
+
+use crate::metadata_tags::TagObservation;
 use unicode_normalization::UnicodeNormalization;
 
 pub const UNKNOWN_ARTIST: &str = "Unknown Artist";
@@ -63,6 +67,10 @@ struct ExtractedMetadata {
     identity_key: Option<String>,
     identity_diagnostic: Option<String>,
     fidelity_rank: i64,
+    content_sha256: String,
+    identifier_observations: Vec<TagObservation>,
+    identifier_import_complete: bool,
+    identifier_diagnostics: Vec<String>,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -73,6 +81,40 @@ pub struct ScanSummary {
     pub unchanged: usize,
     pub skipped: usize,
     pub removed: usize,
+}
+
+#[derive(Debug)]
+struct FileSnapshot {
+    bytes: Vec<u8>,
+    file_size: i64,
+    modified_ns: i64,
+}
+
+fn read_file_snapshot(path: &Path) -> Result<FileSnapshot> {
+    read_file_snapshot_with_hook(path, || {})
+}
+
+fn read_file_snapshot_with_hook(path: &Path, after_read: impl FnOnce()) -> Result<FileSnapshot> {
+    // Metadata is captured on both sides of the read from the same open file
+    // description. Same-length in-place writes are rejected rather than mixing
+    // old bytes with new mtime or accepting torn content.
+    let mut file = fs::File::open(path)?;
+    let before = file.metadata()?;
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut file, &mut bytes)?;
+    after_read();
+    let after = file.metadata()?;
+    if modified_ns(&before) != modified_ns(&after)
+        || before.len() != after.len()
+        || after.len() != bytes.len() as u64
+    {
+        anyhow::bail!("Media File changed while it was being read; snapshot rejected");
+    }
+    Ok(FileSnapshot {
+        file_size: after.len() as i64,
+        modified_ns: modified_ns(&after),
+        bytes,
+    })
 }
 
 struct PendingMediaFile {
@@ -94,7 +136,7 @@ struct PendingBatch {
 enum DirectoryItem {
     Directory(PathBuf),
     AudioFile(PathBuf),
-    Error(PathBuf, String),
+    Error(PathBuf, std::io::Error),
 }
 
 impl DirectoryItem {
@@ -205,9 +247,12 @@ async fn scan_library(
         let items = match items_result {
             Ok(items) => items,
             Err(error) => {
-                batch
-                    .errors
-                    .push((relative_path(music_dir, &dir), error.to_string()));
+                let message = error.to_string();
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    preserve_path_on_io_error(pool, music_dir, &dir, &mut seen_paths, &message)
+                        .await?;
+                }
+                batch.errors.push((relative_path(music_dir, &dir), message));
                 processed_since_flush += 1;
                 if processed_since_flush >= options.batch_size {
                     flush_batch(pool, &mut summary, &mut batch).await?;
@@ -222,7 +267,12 @@ async fn scan_library(
         for item in items {
             match item {
                 DirectoryItem::Directory(path) => subdirectories.push(path),
-                DirectoryItem::Error(path, message) => {
+                DirectoryItem::Error(path, error) => {
+                    let message = error.to_string();
+                    // An entry-level NotFound does not confirm that siblings or
+                    // unvisited entries were removed. Preserve the affected path.
+                    preserve_path_on_io_error(pool, music_dir, &path, &mut seen_paths, &message)
+                        .await?;
                     batch
                         .errors
                         .push((relative_path(music_dir, &path), message));
@@ -270,6 +320,50 @@ async fn pause_for_tests(delay: Duration) {
     }
 }
 
+async fn mark_identifier_incomplete(
+    pool: &SqlitePool,
+    media_file_id: Option<i64>,
+    message: &str,
+) -> Result<()> {
+    if let Some(media_file_id) = media_file_id {
+        sqlx::query(
+            "UPDATE media_files SET identifier_version = 2, identity_diagnostic = ? WHERE id = ?",
+        )
+        .bind(message)
+        .bind(media_file_id)
+        .execute(pool)
+        .await?;
+    }
+    Ok(())
+}
+
+async fn preserve_path_on_io_error(
+    pool: &SqlitePool,
+    music_dir: &Path,
+    path: &Path,
+    seen_paths: &mut HashSet<String>,
+    message: &str,
+) -> Result<()> {
+    let relative = relative_path(music_dir, path);
+    let directory_prefix = (relative != ".").then(|| format!("{relative}/"));
+    let stored = sqlx::query_as::<_, (i64, String)>("SELECT id, path FROM media_files")
+        .fetch_all(pool)
+        .await
+        .context("failed to list Media Files after an I/O error")?;
+    for (media_file_id, stored_path) in stored {
+        let affected = relative == "."
+            || stored_path == relative
+            || directory_prefix
+                .as_ref()
+                .is_some_and(|prefix| stored_path.starts_with(prefix));
+        if affected {
+            seen_paths.insert(stored_path);
+            mark_identifier_incomplete(pool, Some(media_file_id), message).await?;
+        }
+    }
+    Ok(())
+}
+
 async fn process_audio_file(
     pool: &SqlitePool,
     music_dir: &Path,
@@ -279,24 +373,9 @@ async fn process_audio_file(
     batch: &mut PendingBatch,
 ) -> Result<()> {
     let relative = relative_path(music_dir, path);
-    let path_for_metadata = path.to_path_buf();
-    let metadata = match tokio::task::spawn_blocking(move || fs::metadata(&path_for_metadata))
-        .await
-        .context("file metadata task failed")?
-    {
-        Ok(metadata) => metadata,
-        Err(error) => {
-            summary.skipped += 1;
-            batch.errors.push((relative, error.to_string()));
-            return Ok(());
-        }
-    };
-
-    let file_size = metadata.len() as i64;
-    let modified_ns = modified_ns(&metadata);
-    let existing = sqlx::query_as::<_, (i64, i64, i64, i64, Option<String>, i64)>(
+    let existing = sqlx::query_as::<_, (i64, i64, i64, i64, Option<String>, i64, i64)>(
         "SELECT mf.id, mf.track_id, mf.file_size, mf.modified_ns, t.normalized_identity_key, \
-         mf.genres_version \
+         mf.genres_version, mf.identifier_version \
          FROM media_files mf JOIN tracks t ON t.id = mf.track_id \
          WHERE mf.path = ?",
     )
@@ -305,31 +384,95 @@ async fn process_audio_file(
     .await
     .with_context(|| format!("failed to look up Media File {relative}"))?;
 
-    if let Some((_, _, existing_size, existing_modified, _, genres_version)) = &existing
+    let path_for_metadata = path.to_path_buf();
+    let metadata = match tokio::task::spawn_blocking(move || fs::metadata(&path_for_metadata))
+        .await
+        .context("file metadata task failed")?
+    {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            let message = error.to_string();
+            if error.kind() != std::io::ErrorKind::NotFound {
+                // Only a confirmed NotFound may make an existing row unseen and
+                // therefore removable. Preserve and quarantine on every other I/O error.
+                seen_paths.insert(relative.clone());
+                mark_identifier_incomplete(pool, existing.as_ref().map(|row| row.0), &message)
+                    .await?;
+            }
+            summary.skipped += 1;
+            batch.errors.push((relative, message));
+            return Ok(());
+        }
+    };
+
+    let file_size = metadata.len() as i64;
+    let modified_ns = modified_ns(&metadata);
+
+    if let Some((_, _, existing_size, existing_modified, _, genres_version, identifier_version)) =
+        &existing
         && *existing_size == file_size
         && *existing_modified == modified_ns
         && *genres_version > 0
+        && *identifier_version == 1
     {
         summary.unchanged += 1;
         seen_paths.insert(relative);
         return Ok(());
     }
 
-    let path_for_extraction = path.to_path_buf();
-    let extracted =
-        match tokio::task::spawn_blocking(move || extract_metadata(&path_for_extraction))
-            .await
-            .context("metadata extraction task failed")?
-        {
-            Ok(extracted) => extracted,
-            Err(error) => {
-                summary.skipped += 1;
-                batch.errors.push((relative, format!("{error:#}")));
-                return Ok(());
-            }
-        };
-
+    // Mark the path seen before any fallible snapshot/parser work. A malformed
+    // secondary frame must never delete an existing Library row or valid evidence.
     seen_paths.insert(relative.clone());
+    let path_for_snapshot = path.to_path_buf();
+    let snapshot = match tokio::task::spawn_blocking(move || read_file_snapshot(&path_for_snapshot))
+        .await
+        .context("file snapshot task failed")?
+    {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            let message = format!("{error:#}");
+            mark_identifier_incomplete(pool, existing.as_ref().map(|row| row.0), &message).await?;
+            summary.skipped += 1;
+            batch.errors.push((relative, message));
+            return Ok(());
+        }
+    };
+    let file_size = snapshot.file_size;
+    let modified_ns = snapshot.modified_ns;
+    let path_for_extraction = path.to_path_buf();
+    let extracted = match tokio::task::spawn_blocking(move || {
+        let file_type =
+            lofty::file::FileType::from_path(&path_for_extraction).with_context(|| {
+                format!(
+                    "unsupported Media File type {}",
+                    path_for_extraction.display()
+                )
+            })?;
+        extract_metadata(&path_for_extraction, &snapshot.bytes, file_type)
+    })
+    .await
+    .context("metadata extraction task failed")?
+    {
+        Ok(extracted) => extracted,
+        Err(error) => {
+            let message = format!("{error:#}");
+            mark_identifier_incomplete(pool, existing.as_ref().map(|row| row.0), &message).await?;
+            summary.skipped += 1;
+            batch.errors.push((relative, message));
+            return Ok(());
+        }
+    };
+    for diagnostic in &extracted.identifier_diagnostics {
+        batch.errors.push((relative.clone(), diagnostic.clone()));
+    }
+    if !extracted.identifier_import_complete && extracted.identifier_diagnostics.is_empty() {
+        batch.errors.push((
+            relative.clone(),
+            "identifier import incomplete; previous observations are preserved where present"
+                .into(),
+        ));
+    }
+
     batch.media_files.push(PendingMediaFile {
         relative_path: relative,
         file_size,
@@ -381,22 +524,39 @@ async fn persist_media_file(
     if let (Some(media_file_id), Some(track_id)) =
         (pending.existing_media_file_id, pending.existing_track_id)
     {
+        if !pending.extracted.identifier_import_complete {
+            // Preserve the entire previous snapshot, including identity, hash,
+            // Tags, and observations. Only the incomplete state/diagnostic changes.
+            sqlx::query(
+                "UPDATE media_files SET identifier_version = 2, identity_diagnostic = ? WHERE id = ?",
+            )
+            .bind("identifier import incomplete; previous snapshot retained")
+            .bind(media_file_id)
+            .execute(&mut **tx)
+            .await
+            .with_context(|| format!("failed to mark incomplete Media File {}", pending.relative_path))?;
+            summary.updated += 1;
+            return Ok(());
+        }
         if pending.existing_identity_key == pending.extracted.identity_key {
             sqlx::query(
                 "UPDATE media_files SET \
                    file_size = ?, modified_ns = ?, identity_diagnostic = ?, fidelity_rank = ?, \
-                   genres_version = 1, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
+                   genres_version = 1, identifier_version = 1, content_sha256 = ?, \
+                   updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
                  WHERE id = ?",
             )
             .bind(pending.file_size)
             .bind(pending.modified_ns)
             .bind(&pending.extracted.identity_diagnostic)
             .bind(pending.extracted.fidelity_rank)
+            .bind(&pending.extracted.content_sha256)
             .bind(media_file_id)
             .execute(&mut **tx)
             .await
             .with_context(|| format!("failed to update Media File {}", pending.relative_path))?;
             replace_media_file_genres(tx, media_file_id, &pending.extracted.genres).await?;
+            replace_identifier_observations(tx, media_file_id, &pending).await?;
             summary.updated += 1;
             refresh_preferred(tx, track_id).await?;
             refresh_track_genre(tx, track_id).await?;
@@ -440,8 +600,9 @@ async fn insert_media_file(
 ) -> Result<()> {
     let media_file_id = sqlx::query(
         "INSERT INTO media_files \
-         (track_id, path, identity_diagnostic, file_size, modified_ns, fidelity_rank, genres_version) \
-         VALUES (?, ?, ?, ?, ?, ?, 1)",
+         (track_id, path, identity_diagnostic, file_size, modified_ns, fidelity_rank, \
+          genres_version, identifier_version, content_sha256) \
+         VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)",
     )
     .bind(track_id)
     .bind(&pending.relative_path)
@@ -449,11 +610,62 @@ async fn insert_media_file(
     .bind(pending.file_size)
     .bind(pending.modified_ns)
     .bind(pending.extracted.fidelity_rank)
+    .bind(if pending.extracted.identifier_import_complete {
+        1
+    } else {
+        2
+    })
+    .bind(&pending.extracted.content_sha256)
     .execute(&mut **tx)
     .await
     .with_context(|| format!("failed to insert Media File {}", pending.relative_path))?
     .last_insert_rowid();
     replace_media_file_genres(tx, media_file_id, &pending.extracted.genres).await?;
+    replace_identifier_observations(tx, media_file_id, pending).await?;
+    Ok(())
+}
+
+async fn replace_identifier_observations(
+    tx: &mut Transaction<'_, Sqlite>,
+    media_file_id: i64,
+    pending: &PendingMediaFile,
+) -> Result<()> {
+    if !pending.extracted.identifier_import_complete && pending.existing_media_file_id.is_some() {
+        return Ok(());
+    }
+    sqlx::query("DELETE FROM media_file_identifier_observations WHERE media_file_id = ?")
+        .bind(media_file_id)
+        .execute(&mut **tx)
+        .await
+        .context("failed to clear previous identifier observations")?;
+    for observation in &pending.extracted.identifier_observations {
+        sqlx::query(
+            "INSERT INTO media_file_identifier_observations \
+             (media_file_id, value_order, tag_format, namespace, key, value, value_hex, \
+              identifier_kind, is_valid, validation_error, file_size, modified_ns, \
+              content_sha256, scanned_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \
+                     strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
+        )
+        .bind(media_file_id)
+        .bind(observation.value_order as i64)
+        .bind(&observation.tag_format)
+        .bind(&observation.namespace)
+        .bind(&observation.key)
+        .bind(&observation.value)
+        .bind(&observation.value_hex)
+        .bind(observation.identifier_kind.as_str())
+        .bind(observation.is_valid)
+        .bind(&observation.validation_error)
+        .bind(pending.file_size)
+        .bind(pending.modified_ns)
+        .bind(&pending.extracted.content_sha256)
+        .execute(&mut **tx)
+        .await
+        .with_context(|| {
+            format!("failed to store identifier observation for Media File {media_file_id}")
+        })?;
+    }
     Ok(())
 }
 
@@ -809,10 +1021,24 @@ async fn get_or_create_album(
 }
 
 fn read_directory(dir: &Path) -> std::io::Result<Vec<DirectoryItem>> {
+    Ok(collect_directory_entries(dir, fs::read_dir(dir)?))
+}
+
+fn collect_directory_entries(
+    dir: &Path,
+    entries: impl IntoIterator<Item = std::io::Result<fs::DirEntry>>,
+) -> Vec<DirectoryItem> {
     let mut items = Vec::new();
-    for entry in fs::read_dir(dir)? {
-        let Ok(entry) = entry else {
-            continue;
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                // Keep entries already collected and quarantine the directory;
+                // the failing entry's path is unknown, so this is not proof that
+                // any sibling was removed.
+                items.push(DirectoryItem::Error(dir.to_path_buf(), error));
+                continue;
+            }
         };
         let path = entry.path();
         match entry.file_type() {
@@ -821,11 +1047,11 @@ fn read_directory(dir: &Path) -> std::io::Result<Vec<DirectoryItem>> {
                 items.push(DirectoryItem::AudioFile(path));
             }
             Ok(_) => {}
-            Err(error) => items.push(DirectoryItem::Error(path, error.to_string())),
+            Err(error) => items.push(DirectoryItem::Error(path, error)),
         }
     }
     items.sort_by(|left, right| left.path().cmp(right.path()));
-    Ok(items)
+    items
 }
 
 fn relative_path(root: &Path, path: &Path) -> String {
@@ -937,9 +1163,20 @@ fn fidelity_rank(path: &Path, properties: &lofty::properties::FileProperties) ->
     (if lossless { 1_000_000_000 } else { 0 }) + quality
 }
 
-fn extract_metadata(path: &Path) -> Result<ExtractedMetadata> {
-    let tagged_file = lofty::read_from_path(path)
+fn extract_metadata(
+    path: &Path,
+    bytes: &[u8],
+    file_type: lofty::file::FileType,
+) -> Result<ExtractedMetadata> {
+    let tagged_file = lofty::probe::Probe::with_file_type(Cursor::new(bytes), file_type)
+        .read()
         .with_context(|| format!("could not read audio tags from {}", path.display()))?;
+    let content_sha256 = format!("{:x}", Sha256::digest(bytes));
+    let crate::metadata_tags::TagImport {
+        observations: identifier_observations,
+        complete: identifier_import_complete,
+        diagnostics: identifier_diagnostics,
+    } = crate::metadata_tags::extract_identifier_observations(bytes, file_type, &tagged_file)?;
     let properties = tagged_file.properties();
     let duration_ms = properties.duration().as_millis() as i64;
     let fidelity_rank = fidelity_rank(path, properties);
@@ -971,6 +1208,10 @@ fn extract_metadata(path: &Path) -> Result<ExtractedMetadata> {
             identity_key,
             identity_diagnostic,
             fidelity_rank,
+            content_sha256,
+            identifier_observations,
+            identifier_import_complete,
+            identifier_diagnostics,
         });
     };
 
@@ -1026,6 +1267,10 @@ fn extract_metadata(path: &Path) -> Result<ExtractedMetadata> {
         identity_key,
         identity_diagnostic,
         fidelity_rank,
+        content_sha256,
+        identifier_observations,
+        identifier_import_complete,
+        identifier_diagnostics,
     })
 }
 
@@ -1046,7 +1291,7 @@ fn collect_tag_values(tag: &Tag, keys: &[ItemKey]) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{make_identity_key, normalize_component};
+    use super::*;
 
     #[test]
     fn identity_normalization_is_conservative_and_ordered() {
@@ -1077,5 +1322,126 @@ mod tests {
         let diagnostic = diagnostic.unwrap();
         assert!(diagnostic.contains("title"));
         assert!(diagnostic.contains("artist"));
+    }
+
+    fn write_snapshot_identity(path: &Path, title: &str, recording: &str) {
+        use lofty::config::WriteOptions;
+        use lofty::file::{AudioFile, TaggedFileExt};
+        use lofty::tag::{ItemKey, Tag, TagType};
+
+        let mut tagged = lofty::read_from_path(path).unwrap();
+        tagged.clear();
+        let mut tag = Tag::new(TagType::VorbisComments);
+        tag.insert_text(ItemKey::TrackTitle, title.to_string());
+        tag.insert_text(ItemKey::TrackArtist, "Artist".to_string());
+        tag.insert_text(ItemKey::AlbumTitle, "Album".to_string());
+        tag.insert_text(ItemKey::MusicBrainzRecordingId, recording.to_string());
+        tagged.insert_tag(tag);
+        tagged.save_to_path(path, WriteOptions::default()).unwrap();
+    }
+
+    #[test]
+    fn directory_entry_not_found_retains_accumulated_and_later_siblings() {
+        let temp = tempfile::tempdir().unwrap();
+        let first = temp.path().join("a.flac");
+        let second = temp.path().join("b.flac");
+        fs::write(&first, b"first").unwrap();
+        fs::write(&second, b"second").unwrap();
+        let mut entries = fs::read_dir(temp.path())
+            .unwrap()
+            .collect::<std::io::Result<Vec<_>>>()
+            .unwrap();
+        entries.sort_by_key(|entry| entry.path());
+        assert_eq!(entries.len(), 2);
+        let second_entry = entries.pop().unwrap();
+        let first_entry = entries.pop().unwrap();
+
+        let items = collect_directory_entries(
+            temp.path(),
+            vec![
+                Ok(first_entry),
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "injected mid-iteration removal",
+                )),
+                Ok(second_entry),
+            ],
+        );
+        let audio: Vec<PathBuf> = items
+            .iter()
+            .filter_map(|item| match item {
+                DirectoryItem::AudioFile(path) => Some(path.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(audio, vec![first, second]);
+        let errors: Vec<_> = items
+            .iter()
+            .filter_map(|item| match item {
+                DirectoryItem::Error(path, error) => Some((path, error)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].0.as_path(), temp.path());
+        assert_eq!(errors[0].1.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn snapshot_rejects_same_length_write_during_read() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("song.flac");
+        fs::write(&path, b"abc").unwrap();
+        let changed_path = path.clone();
+        let result = read_file_snapshot_with_hook(&path, move || {
+            std::thread::sleep(Duration::from_millis(20));
+            fs::write(&changed_path, b"xyz").unwrap();
+        });
+        assert!(
+            result.is_err(),
+            "same-length interleaving write was accepted"
+        );
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("snapshot rejected")
+        );
+    }
+
+    #[test]
+    fn hash_tags_and_size_come_from_one_snapshot_after_path_rewrite() {
+        const ORIGINAL_ID: &str = "22222222-2222-4222-8222-222222222222";
+        const CHANGED_ID: &str = "99999999-9999-4999-8999-999999999999";
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("song.flac");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/track.flac");
+        fs::copy(fixture, &path).unwrap();
+        write_snapshot_identity(&path, "Original", ORIGINAL_ID);
+        let snapshot = read_file_snapshot(&path).unwrap();
+        write_snapshot_identity(&path, "Changed", CHANGED_ID);
+
+        let extracted =
+            extract_metadata(&path, &snapshot.bytes, lofty::file::FileType::Flac).unwrap();
+        assert_eq!(extracted.title, "Original");
+        assert_eq!(
+            extracted.content_sha256,
+            format!("{:x}", Sha256::digest(&snapshot.bytes))
+        );
+        assert_eq!(snapshot.file_size, snapshot.bytes.len() as i64);
+        assert!(
+            extracted
+                .identifier_observations
+                .iter()
+                .any(|observation| observation.value == ORIGINAL_ID)
+        );
+        assert!(
+            !extracted
+                .identifier_observations
+                .iter()
+                .any(|observation| observation.value == CHANGED_ID)
+        );
+        let current_hash = format!("{:x}", Sha256::digest(fs::read(&path).unwrap()));
+        assert_ne!(current_hash, extracted.content_sha256);
     }
 }

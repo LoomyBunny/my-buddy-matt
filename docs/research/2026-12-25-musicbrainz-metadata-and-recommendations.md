@@ -1,8 +1,10 @@
 # MusicBrainz, Picard, images, and recommendation data strategy
 
 **Research date:** 2026-12-25
-**Status:** Research only; no production code, domain documents, or GitHub issues changed.
+**Status:** Historical research; no production code, domain documents, or GitHub issues changed by this report.
 **Scope:** official MusicBrainz, Picard, AcoustID, Cover Art Archive, Wikimedia/Wikidata, and (where useful) ListenBrainz documentation or source; the confirmed playback domain at `c279d66` and unchanged Library/scanner mechanics.
+
+> **Current-decision note (2026-12-26):** Issue #17, confirmed commit `e846fdf`, the current `GLOSSARY.md`, and ADR-0007/ADR-0008 control implementation. They supersede this report's earlier core-only supplementary proposal and its suggestions to change Mix ranking/explanations or run A/B evaluation (including §6, §7, and §10 items 3 and 5). The current pilot may retain supplementary raw data under CC BY-NC-SA 3.0, but tags/genres/ratings/annotations remain unused and undisplayed; Mix ranking, explanations, and A/B evaluation are unchanged and deferred. ADR-0008's raw retention, 24-hour negative expiry, Retry-After, Credits, and provenance rules are authoritative.
 
 ## Executive summary
 

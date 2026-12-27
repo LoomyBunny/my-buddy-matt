@@ -1,0 +1,142 @@
+{% extends "base.html" %}
+{% block content %}
+<nav class="breadcrumbs" aria-label="Breadcrumb">
+  <a href="/albums">Albums</a> / <a href="/albums/{{ album_id }}">{{ album.title }}</a> / <span>MusicBrainz pilot</span>
+</nav>
+<section class="musicbrainz-pilot" data-album-id="{{ album_id }}">
+  <h2>MusicBrainz / Picard pilot: {{ album.title }}</h2>
+  <p>One explicitly selected Album per run. Embedded identifiers are <strong>declared advisory evidence</strong>, not Track Identity. Media Files are never modified. GET pages and the baseline API perform no network requests.</p>
+  {% if let Some(message) = notice.as_ref() %}<p role="status" class="notice">{{ message }}</p>{% endif %}
+
+  <h3>Offline baseline</h3>
+  <dl>
+    <dt>Tracks / Media Files</dt><dd>{{ baseline.track_count }} / {{ baseline.media_file_count }}</dd>
+    <dt>Identifier import completed / pending / incomplete</dt><dd>{{ baseline.identifier_imported_file_count }} / {{ baseline.identifier_pending_file_count }} / {{ baseline.identifier_incomplete_file_count }}</dd>
+    <dt>Tracks with Full Listens</dt><dd>{{ baseline.tracks_with_full_listens }}</dd>
+    <dt>Full Listens / Playback Sessions / Mix Plays</dt><dd>{{ baseline.full_listen_count }} / {{ baseline.playback_session_count }} / {{ baseline.mix_play_count }}</dd>
+    <dt>Media Files with MBID / ISRC / barcode / AcoustID</dt><dd>{{ baseline.mbid_file_coverage }} / {{ baseline.isrc_file_coverage }} / {{ baseline.barcode_file_coverage }} / {{ baseline.acoustid_file_coverage }}</dd>
+    <dt>Ambiguous local Track Identities</dt><dd>{{ baseline.ambiguous_track_count }}</dd>
+    <dt>Malformed identifiers</dt><dd>{{ baseline.malformed_identifier_count }}</dd>
+  </dl>
+  <p>Advisory state: {{ baseline.advisory_state }}. Generated offline at {{ baseline.generated_at }}. Playback Sessions are actual stored Sessions (ADR-0007 stores only Sessions with a Full Listen).</p>
+  {% if !baseline.conflicts.is_empty() %}
+  <section class="conflicts"><h4>Conflicts requiring User review</h4>
+    <ul>{% for conflict in baseline.conflicts %}<li>{{ conflict }}</li>{% endfor %}</ul>
+  </section>
+  {% endif %}
+  {% if !baseline.diagnostics.is_empty() %}
+  <section class="import-diagnostics"><h4>Import diagnostics</h4>
+    <ul>{% for diagnostic in baseline.diagnostics %}<li>{{ diagnostic }}</li>{% endfor %}</ul>
+  </section>
+  {% endif %}
+
+  <h3>Read-only Tag observations</h3>
+  {% for file in baseline.files %}
+  <details class="media-file-provenance">
+    <summary>{{ file.path }} — Track {{ file.track_id }}, {{ file.track_full_listen_count }} Full Listens</summary>
+    <dl>
+      <dt>Normalized identity key</dt><dd>{{ file.normalized_identity_key.as_deref().unwrap_or("missing") }}</dd>
+      <dt>File size / modified ns</dt><dd>{{ file.file_size }} / {{ file.modified_ns }}</dd>
+      <dt>SHA-256</dt><dd>{{ file.content_sha256.as_deref().unwrap_or("unavailable") }}</dd>
+      <dt>Identifier scan time</dt><dd>{{ file.scanned_at.as_deref().unwrap_or("pending identifier import") }}</dd>
+    </dl>
+    {% if file.identifier_version == 0 %}<p>Identifier import is pending; no Tag coverage is inferred from the old Library row.</p>{% endif %}
+    {% if file.identifier_version >= 2 %}<p>Identifier import is incomplete; previous observations are preserved and a later local rescan is required.</p>{% endif %}
+    {% if file.identifier_version == 1 && file.observations.is_empty() %}<p>Identifier import completed; no supported identifier Tags declared.</p>{% endif %}
+    {% if !file.observations.is_empty() %}
+    <table><thead><tr><th>Order</th><th>Format / namespace / raw key</th><th>Raw value</th><th>Kind / state</th><th>Validation</th></tr></thead>
+      <tbody>{% for observation in file.observations %}<tr>
+        <td>{{ observation.value_order }}</td><td>{{ observation.tag_format }} / {{ observation.namespace }} / {{ observation.key }}</td>
+        <td><code>{{ observation.value }}</code></td><td>{{ observation.identifier_kind }} / {{ observation.state }} / v{{ observation.identifier_version }}</td>
+        <td>{% if observation.is_valid %}valid declaration{% else %}{{ observation.validation_error.as_deref().unwrap_or("invalid") }}{% endif %}</td>
+      </tr>{% endfor %}</tbody>
+    </table>
+    {% endif %}
+  </details>
+  {% endfor %}
+
+  <h3>Explicit verification</h3>
+  <form method="post" action="/albums/{{ album_id }}/musicbrainz/verify">
+    <label>Declared or exact Release MBID (optional) <input type="text" name="release_mbid" pattern="[0-9A-Fa-f-]{36}"></label>
+    <button type="submit">Verify this Album</button>
+  </form>
+  <p>Without an MBID, exactly one consistent declared Release MBID is required. Zero or conflicting declarations remain conflicts.</p>
+  <form method="post" action="/albums/{{ album_id }}/musicbrainz/refresh">
+    <button type="submit">Explicitly refresh current verification's core responses</button>
+  </form>
+  <form method="post" action="/albums/{{ album_id }}/musicbrainz/purge">
+    <button type="submit">Explicitly purge this Album's cached responses and verification</button>
+  </form>
+
+  {% if let Some(verification) = baseline.verification.as_ref() %}
+  <section class="verification" data-state="{{ verification.state }}">
+    <h4>Verification state: {{ verification.state }}</h4>
+    <p>Release MBID: <code>{{ verification.release_mbid }}</code></p>
+    <ul>{% for item in verification.evidence %}<li>{{ item }}</li>{% endfor %}</ul>
+    <dl>
+      <dt>Source</dt><dd>{% if verification.source_url.is_empty() %}No fetch was needed{% else %}<a href="{{ verification.source_url }}" rel="external noreferrer">{{ verification.source_url }}</a>{% endif %}</dd>
+      <dt>Fetched</dt><dd>{{ verification.fetched_at }}</dd>
+      <dt>License</dt><dd><a href="{{ verification.license_url }}" rel="external noreferrer license">{{ verification.license_class }}</a></dd>
+      <dt>Redirected</dt><dd>{{ verification.redirected }}</dd>
+      <dt>Derived modification</dt><dd>{{ verification.modification }}</dd>
+    </dl>
+    {% if !verification.core_fields.is_empty() %}<dl class="confirmed-core-metadata">
+      {% for field in verification.core_fields %}<dt>Confirmed core {{ field.label }}</dt><dd>{{ field.value }}</dd>{% endfor %}
+    </dl>{% endif %}
+    <table><thead><tr><th>Local Track</th><th>Release Track MBID</th><th>Recording MBID</th><th>State</th><th>Evidence</th></tr></thead>
+      <tbody>{% for track in verification.tracks %}<tr data-track-id="{{ track.track_id }}" data-state="{{ track.state }}">
+        <td>{{ track.track_id }}</td><td>{{ track.release_track_mbid.as_deref().unwrap_or("—") }}</td>
+        <td>{{ track.recording_mbid.as_deref().unwrap_or("—") }}</td><td>{{ track.state }}</td>
+        <td><ul>{% for item in track.evidence %}<li>{{ item }}</li>{% endfor %}</ul>
+          {% if !track.core_fields.is_empty() %}<dl>{% for field in track.core_fields %}<dt>Confirmed core {{ field.label }}</dt><dd>{{ field.value }}</dd>{% endfor %}</dl>{% endif %}
+        </td>
+      </tr>{% endfor %}</tbody>
+    </table>
+  </section>
+  {% else %}<p>No online verification has been confirmed. Local declarations remain advisory.</p>
+  {% endif %}
+
+  <h3>Explicit candidate alternative</h3>
+  <form method="post" action="/albums/{{ album_id }}/musicbrainz/search">
+    <label>Release name search <input type="search" name="query" required maxlength="500"></label>
+    <label><input type="checkbox" name="refresh" value="true"> Explicitly refresh this query's cached raw response</label>
+    <button type="submit">Find candidates</button>
+  </form>
+  <p>Search only creates candidates. No first result or best-scored result is auto-selected.</p>
+  {% for candidate in candidates %}
+  <article class="release-candidate" data-mbid="{{ candidate.release_mbid }}" data-state="{{ candidate.state }}">
+    <h4>{{ candidate.position }}. {{ candidate.title }} — {{ candidate.artist_names }}</h4>
+    <p><code>{{ candidate.release_mbid }}</code> — {{ candidate.state }}</p>
+    <p>Source: <a href="{{ candidate.source_url }}" rel="external noreferrer">{{ candidate.source_url }}</a>; fetched {{ candidate.fetched_at }}</p>
+    <form method="post" action="/albums/{{ album_id }}/musicbrainz/confirm">
+      <input type="hidden" name="release_mbid" value="{{ candidate.release_mbid }}">
+      <button type="submit">Confirm this exact Release and validate relationships</button>
+    </form>
+    <form method="post" action="/albums/{{ album_id }}/musicbrainz/candidates/{{ candidate.release_mbid }}/reject">
+      <button type="submit">Reject this candidate</button>
+    </form>
+  </article>
+  {% endfor %}
+
+  <h3>Optional supplementary raw cache</h3>
+  <p>This noncommercial pilot accepts CC BY-NC-SA 3.0 raw responses with attribution and ShareAlike for distributed adaptations. Commercial use requires separate permission. Retrieved supplementary fields are never product inputs and are not rendered here.</p>
+  <form method="post" action="/albums/{{ album_id }}/musicbrainz/supplementary">
+    <label>Entity <select name="entity_type"><option value="release">Release</option><option value="artist">Artist</option><option value="recording">Recording</option></select></label>
+    <label>Exact MBID <input type="text" name="mbid" required pattern="[0-9A-Fa-f-]{36}"></label>
+    <label><input type="checkbox" name="refresh" value="true"> Explicitly refresh this variant</label>
+    <button type="submit">Cache raw supplementary response (unused)</button>
+  </form>
+
+  <h3>Per-Album source and modification attribution</h3>
+  {% for attribution in attributions %}
+  <article class="attribution" data-variant="{{ attribution.request_variant }}" data-version="{{ attribution.version }}" data-license="{{ attribution.license_class }}">
+    <h4>{{ attribution.entity_type }} {{ attribution.mbid }} — {{ attribution.request_variant }} version {{ attribution.version }} ({{ attribution.response_kind }})</h4>
+    <p>Source: <a href="{{ attribution.source_url }}" rel="external noreferrer">{{ attribution.source_url }}</a></p>
+    <p>Final source: <a href="{{ attribution.final_url }}" rel="external noreferrer">{{ attribution.final_url }}</a>; fetched {{ attribution.fetched_at }}; redirected: {{ attribution.redirected }}</p>
+    <p>License: {% if attribution.license_url.is_empty() %}{{ attribution.license_class }}{% else %}<a href="{{ attribution.license_url }}" rel="external noreferrer license">{{ attribution.license_class }}</a>{% endif %}</p>
+    <p>Modification/provenance: {{ attribution.modification }}</p>
+  </article>
+  {% endfor %}
+  <p><a href="/credits">Persistent data Credits and license details</a></p>
+</section>
+{% endblock %}

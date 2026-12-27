@@ -14,6 +14,7 @@ pub struct Config {
     pub music_dir: PathBuf,
     pub data_dir: PathBuf,
     pub port: u16,
+    pub expected_authorities: Vec<String>,
     pub scan_batch_size: usize,
     pub scan_batch_delay: Duration,
 }
@@ -26,6 +27,26 @@ impl Config {
         let port = port_value
             .parse::<u16>()
             .with_context(|| format!("PORT must be a valid port number, got {port_value:?}"))?;
+
+        let expected_authorities = match optional_env("EXPECTED_AUTHORITIES")? {
+            Some(value) => {
+                let authorities = value
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|authority| !authority.is_empty())
+                    .map(validate_expected_authority)
+                    .collect::<Result<Vec<_>>>()?;
+                if authorities.is_empty() {
+                    anyhow::bail!("EXPECTED_AUTHORITIES must contain at least one authority");
+                }
+                authorities
+            }
+            None => vec![
+                format!("127.0.0.1:{port}"),
+                format!("localhost:{port}"),
+                format!("[::1]:{port}"),
+            ],
+        };
 
         let scan_batch_size = match optional_env("MY_BUDDY_MATT_TEST_SCAN_BATCH_SIZE")? {
             Some(value) => value
@@ -47,10 +68,24 @@ impl Config {
             music_dir,
             data_dir,
             port,
+            expected_authorities,
             scan_batch_size,
             scan_batch_delay: Duration::from_millis(scan_delay_ms),
         })
     }
+}
+
+fn validate_expected_authority(value: &str) -> Result<String> {
+    if value.contains("://")
+        || value.contains('/')
+        || value.contains('@')
+        || value.chars().any(char::is_whitespace)
+    {
+        anyhow::bail!(
+            "invalid expected authority {value:?}; use host[:port] without a scheme or path"
+        );
+    }
+    Ok(value.to_ascii_lowercase())
 }
 
 fn optional_env(name: &str) -> Result<Option<String>> {
