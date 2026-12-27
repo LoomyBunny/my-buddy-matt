@@ -583,6 +583,7 @@ async fn start_app(fixture: &PilotFixture, service: MusicBrainzService) -> Runni
         scan_options: library::ScanOptions {
             batch_size: 25,
             batch_delay: Duration::ZERO,
+            test_gate_dir: None,
         },
         scan_coordinator: Arc::new(library::ScanCoordinator::new(false)),
         mix_cache: Arc::new(MixCache::new()),
@@ -1706,6 +1707,7 @@ async fn scanner_imports_id3_and_vorbis_read_only_with_raw_order_and_provenance(
         library::ScanOptions {
             batch_size: 25,
             batch_delay: Duration::ZERO,
+            test_gate_dir: None,
         },
     )
     .await;
@@ -2730,6 +2732,7 @@ async fn unclassifiable_tag_is_logged_and_ignored_for_verification() {
         library::ScanOptions {
             batch_size: 25,
             batch_delay: Duration::ZERO,
+            test_gate_dir: None,
         },
     )
     .await;
@@ -2821,6 +2824,7 @@ async fn io_errors_preserve_existing_library_and_quarantine_identifiers() {
         library::ScanOptions {
             batch_size: 25,
             batch_delay: Duration::ZERO,
+            test_gate_dir: None,
         },
     )
     .await;
@@ -2845,6 +2849,7 @@ async fn io_errors_preserve_existing_library_and_quarantine_identifiers() {
         library::ScanOptions {
             batch_size: 25,
             batch_delay: Duration::ZERO,
+            test_gate_dir: None,
         },
     )
     .await;
@@ -2885,6 +2890,7 @@ async fn io_errors_preserve_existing_library_and_quarantine_identifiers() {
         library::ScanOptions {
             batch_size: 25,
             batch_delay: Duration::ZERO,
+            test_gate_dir: None,
         },
     )
     .await;
@@ -2940,6 +2946,7 @@ async fn malformed_id3_fixture_preserves_valid_evidence_and_existing_rows() {
         library::ScanOptions {
             batch_size: 25,
             batch_delay: Duration::ZERO,
+            test_gate_dir: None,
         },
     )
     .await;
@@ -3031,6 +3038,7 @@ async fn malformed_id3_fixture_preserves_valid_evidence_and_existing_rows() {
         library::ScanOptions {
             batch_size: 25,
             batch_delay: Duration::ZERO,
+            test_gate_dir: None,
         },
     )
     .await;
@@ -3121,6 +3129,7 @@ async fn malformed_vorbis_fixture_preserves_raw_diagnostics_and_quarantines_impo
         library::ScanOptions {
             batch_size: 25,
             batch_delay: Duration::ZERO,
+            test_gate_dir: None,
         },
     )
     .await;
@@ -3229,6 +3238,7 @@ async fn complete_vorbis_valid_conflicting_releases_are_visible() {
         library::ScanOptions {
             batch_size: 25,
             batch_delay: Duration::ZERO,
+            test_gate_dir: None,
         },
     )
     .await;
