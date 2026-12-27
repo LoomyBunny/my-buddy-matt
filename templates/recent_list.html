@@ -1,19 +1,36 @@
 {% if recent.is_empty() %}
-<p class="empty-note">No Recent Plays yet. Play a Track or a Mix candidate to begin local listening history.</p>
+<p class="empty-note" data-recent-empty>No Recent Sessions yet. Earn a Full Listen by playing a Track, Album, or Mix to begin local listening history.</p>
 {% else %}
 <ol class="recent-list">
-  {% for play in recent %}
-  <li data-play-id="{{ play.id }}" data-mix-id="{% match play.mix_id %}{% when Some with (id) %}{{ id }}{% when None %}{% endmatch %}">
-    <span class="recent-event">{{ play.event_type }}</span>
-    {% if play.has_track %}
-    <a href="{{ play.track_url }}" hx-get="{{ play.track_url }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">{{ play.track_title }}</a>
-    {% else %}
-    <span>{{ play.track_title }} (legacy Track)</span>
-    {% endif %}
-    {% if play.has_mix %}
-    · <a href="{{ play.mix_url }}" hx-get="{{ play.mix_url }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">{{ play.mix_label }}</a>
-    {% endif %}
-    <time datetime="{{ play.recorded_at }}">{{ play.recorded_at }}</time>
+  {% for session in recent %}
+  <li class="recent-session" data-session-id="{{ session.id }}" aria-labelledby="recent-session-{{ session.id }}">
+    <header class="recent-session-header">
+      <h3 id="recent-session-{{ session.id }}">
+        <a href="{{ session.selection.url }}" hx-get="{{ session.selection.url }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">{{ session.selection.title }}</a>
+        {% if session.selection.kind.is_track() %}
+        <span class="recent-session-header-detail"> - {{ session.starting_track.artist_names }} + {{ session.autoplay_full_listen_count }}</span>
+        {% else %}
+        <span class="recent-session-header-detail"> &middot; {{ session.selection.kind.context_label() }} &middot; Starting Track: <a href="{{ session.starting_track.url }}" hx-get="{{ session.starting_track.url }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">{{ session.starting_track.title }}</a> &middot; +{{ session.autoplay_full_listen_count }} autoplay Full Listens</span>
+        {% endif %}
+      </h3>
+      <div class="recent-session-times">
+        <span>Session start <time datetime="{{ session.started_at }}">{{ session.started_at }}</time></span>
+        <span>Latest Full Listen <time datetime="{{ session.latest_full_listen_at }}">{{ session.latest_full_listen_at }}</time></span>
+      </div>
+    </header>
+    <details class="recent-session-listens">
+      <summary>Full Listen Tracks ({{ session.full_listen_count }})</summary>
+      <ol class="recent-full-listen-list">
+        {% for listen in session.full_listens %}
+        <li class="recent-full-listen">
+          <a href="{{ listen.track.url }}" hx-get="{{ listen.track.url }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">{{ listen.track.title }}</a>
+          <span class="recent-full-listen-artist"> - {{ listen.track.artist_names }}</span>
+          <span class="recent-full-listen-context">{% if listen.is_autoplay %}Autoplay{% else %}Manual start{% endif %}</span>
+          <time datetime="{{ listen.crossed_at }}">{{ listen.crossed_at }}</time>
+        </li>
+        {% endfor %}
+      </ol>
+    </details>
   </li>
   {% endfor %}
 </ol>

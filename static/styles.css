@@ -499,7 +499,8 @@ a {
 
 a:focus-visible,
 button:focus-visible,
-input:focus-visible {
+input:focus-visible,
+summary:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 3px;
 }
@@ -780,28 +781,101 @@ main h2 {
   grid-template-columns: repeat(auto-fill, minmax(8rem, 1fr));
 }
 
-.dashboard-recent-list {
+.recent-list {
+  display: grid;
+  gap: 1rem;
   margin: 0;
-  padding-left: 1.5rem;
+  padding: 0;
+  list-style: none;
 }
 
-.dashboard-recent-list li,
-.recent-list li {
-  margin-bottom: 0.5rem;
+.recent-session {
+  min-width: 0;
+  padding: 1rem;
+  overflow-wrap: anywhere;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 0.75rem;
 }
 
-.recent-event {
-  display: inline-block;
-  min-width: 4.5rem;
+.recent-session-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.5rem 1rem;
+}
+
+.recent-session-header h3 {
+  min-width: 0;
+  margin: 0;
+}
+
+.recent-session-header-detail,
+.recent-session-times,
+.recent-full-listen-artist,
+.recent-full-listen-context {
   color: var(--muted);
-  font-size: 0.8rem;
-  text-transform: capitalize;
+}
+
+.recent-session-header-detail {
+  font-size: 0.9rem;
+  font-weight: 400;
+}
+
+.recent-session-times {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem 0.75rem;
+  font-size: 0.75rem;
 }
 
 .recent-list time {
-  display: block;
   color: var(--muted);
   font-size: 0.75rem;
+}
+
+.recent-session-times time {
+  display: block;
+}
+
+.recent-session-listens {
+  margin-top: 0.75rem;
+}
+
+.recent-session-listens summary {
+  width: fit-content;
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.recent-full-listen-list {
+  display: grid;
+  gap: 0.5rem;
+  margin: 0.75rem 0 0;
+  padding-left: 1.5rem;
+}
+
+.recent-full-listen {
+  min-width: 0;
+  padding-left: 0.25rem;
+}
+
+.recent-full-listen-context {
+  margin-left: 0.5rem;
+  font-size: 0.75rem;
+}
+
+.recent-full-listen time {
+  display: block;
+}
+
+.recent-pagination {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 0.75rem;
+  margin-top: 1.25rem;
 }
 
 .entity-header {
@@ -930,6 +1004,21 @@ main h2 {
 
   .artist-card-grid {
     grid-template-columns: repeat(auto-fill, minmax(8rem, 1fr));
+  }
+
+  .recent-session-header,
+  .recent-session-times,
+  .recent-pagination {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+
+  .recent-session {
+    padding: 0.75rem;
+  }
+
+  .recent-full-listen-list {
+    padding-left: 1.25rem;
   }
 
   .entity-image {

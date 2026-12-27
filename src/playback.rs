@@ -31,6 +31,18 @@ impl SelectionKind {
         }
     }
 
+    pub fn is_track(self) -> bool {
+        self == Self::Track
+    }
+
+    pub fn context_label(self) -> &'static str {
+        match self {
+            Self::Track => "Track",
+            Self::Album => "Album",
+            Self::Mix => "Mix",
+        }
+    }
+
     fn from_str(value: &str) -> Option<Self> {
         match value {
             "track" => Some(Self::Track),

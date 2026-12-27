@@ -3,29 +3,10 @@
 <div class="dashboard">
   <section class="dashboard-section dashboard-recent" aria-labelledby="recent-title">
     <div class="section-header">
-      <h2 id="recent-title">Recent Plays</h2>
+      <h2 id="recent-title">Recent Sessions</h2>
       <a href="/recent" hx-get="/recent" hx-target="#content" hx-swap="outerHTML" hx-push-url="true" class="view-all">View all</a>
     </div>
-    {% if recent.is_empty() %}
-    <p class="empty-note">No Recent Plays yet. Play a Track or a Mix to begin local listening history.</p>
-    {% else %}
-    <ol class="recent-list dashboard-recent-list">
-      {% for play in recent %}
-      <li data-play-id="{{ play.id }}">
-        <span class="recent-event">{{ play.event_type }}</span>
-        {% if play.has_track %}
-        <a href="{{ play.track_url }}" hx-get="{{ play.track_url }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">{{ play.track_title }}</a>
-        {% else %}
-        <span>{{ play.track_title }} (legacy Track)</span>
-        {% endif %}
-        {% if play.has_mix %}
-        &middot; <a href="{{ play.mix_url }}" hx-get="{{ play.mix_url }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">{{ play.mix_label }}</a>
-        {% endif %}
-        <time datetime="{{ play.recorded_at }}">{{ play.recorded_at }}</time>
-      </li>
-      {% endfor %}
-    </ol>
-    {% endif %}
+    {% include "recent_list.html" %}
   </section>
 
   <section class="dashboard-section dashboard-mixes" aria-labelledby="mixes-title">

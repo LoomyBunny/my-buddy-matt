@@ -68,9 +68,9 @@
   </section>
   {% endfor %}
 </div>
-<section class="recent-plays">
-  <h3>Recent Plays</h3>
-  <p><a href="/recent" hx-get="/recent" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">View all Recent Plays</a></p>
-{% include "recent_list.html" %}
+<section class="recent-sessions" aria-labelledby="mixes-recent-title">
+  <h3 id="mixes-recent-title">Recent Sessions</h3>
+  <p><a href="/recent" hx-get="/recent" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">View all Recent Sessions</a></p>
+  {% include "recent_list.html" %}
 </section>
 {% endblock %}
