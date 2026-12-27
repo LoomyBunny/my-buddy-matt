@@ -872,12 +872,9 @@ fn serves_http_and_live_scan_progress_while_scanning() {
         ("MY_BUDDY_MATT_TEST_SCAN_BATCH_SIZE", "2"),
         ("MY_BUDDY_MATT_TEST_SCAN_DELAY_MS", "400"),
     ];
-    let startup = Instant::now();
+    // start_with_env waits for /healthz; the scan-state assertions below
+    // verify that HTTP is available while the background scan is running.
     let app = TestApp::start_with_env(&fixture.data_dir, &fixture.music_dir, &envs);
-    assert!(
-        startup.elapsed() < Duration::from_secs(2),
-        "HTTP server should start before the background scan finishes"
-    );
     assert_eq!(app.get("/healthz").status, 200);
 
     let first_page = app.get("/library");
