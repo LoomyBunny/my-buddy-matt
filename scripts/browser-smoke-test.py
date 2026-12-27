@@ -586,10 +586,12 @@ def exercise_volume_browser(browser, base_url, counter):
         lambda: counter.path_count("/api/mix-candidates/save") >= 1,
         "Mix Candidate save request",
     )
-    wait_until(
-        lambda: counter.path_count("/api/recommendations/local") >= 1,
-        "Session-start local recommendation request",
+    queue_ids = browser.execute(
+        "return document.getElementById('player').getAttribute('data-queue-track-ids')"
+        ".split(',').filter(Boolean);"
     )
+    assert len(queue_ids) == 1, queue_ids
+    assert counter.path_count("/api/recommendations/local") == 0
     assert counter.path_count("/api/play-events") == 0
     first_time = browser.volume_state()["currentTime"]
     wait_until(
@@ -835,7 +837,7 @@ def main():
             exercise_blocked_autoplay(browser, base_url, proxy.counter)
             assert music_snapshot(music_dir) == snapshot_before, "Media Files changed"
             print(
-                "browser smoke test passed: Candidate saving and local Queue playback, volume/mute, "
+                "browser smoke test passed: Candidate saving and Track-only playback, volume/mute, "
                 "keyboard, native events, responsive layout, HTMX Session preservation, "
                 "reload Session destruction with volume persistence, invalid/blocked storage, "
                 "NotAllowedError Candidate safety, no raw Play Events or extra audio requests, "

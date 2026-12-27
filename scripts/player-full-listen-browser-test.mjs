@@ -516,7 +516,7 @@ try {
   assert.equal(jsonBody(fullListenAttempts[0]).session.starting_track_playback_id, originalPlayback);
   const queueAfterFullListen = (await playerState()).queueIds;
   assert.deepEqual(queueAfterFullListen, initialQueue, "Full Listen must not re-rank the Queue");
-  assert.equal(matchingRequests("/api/recommendations/local").length, 1);
+  assert.equal(matchingRequests("/api/recommendations/local").length, 0);
 
   await click("#player-toggle");
   await delay(300);
@@ -545,28 +545,63 @@ try {
   assert.ok(state.listenedMs - bufferListened < 600, "the buffering interval must not be backfilled");
   assert.equal(fullListenRequests().length, 2);
 
-  // Explicit skips advance within the Session and are not recorded. The first
-  // skip follows a Full Listen; the second is an unrecorded Track Skip.
+  // Explicit Skip exhausts a Track-only Session without recording a Skip.
   await click("#player-skip");
-  state = await waitForPlaying("first explicit skip");
-  assert.equal(state.sessionId, originalSession);
-  assert.notEqual(state.playbackId, originalPlayback);
-  assert.equal(state.queueIndex, 1);
-  assert.ok(state.src.endsWith(`/tracks/${initialQueue[1]}/audio`), state.src);
-  await click("#player-skip");
-  state = await waitForPlaying("unrecorded Track Skip");
-  assert.equal(state.sessionId, originalSession);
-  assert.equal(state.queueIndex, 2);
+  await waitForScript(`
+    return document.getElementById("player").getAttribute("data-playback-state") === "ended" &&
+      document.getElementById("player").getAttribute("data-queue-exhausted") === "true";
+  `, "Track-only explicit-skip exhaustion");
+  state = await playerState();
+  assert.equal(state.sessionId, "");
+  assert.deepEqual(state.queueIds, []);
+  assert.equal(state.queueExhausted, true);
+  assert.equal(state.skipDisabled, true);
   assert.equal((await api("/api/full-listens?limit=100")).full_listens.length, 1);
-  assert.equal(matchingRequests("/api/recommendations/local").length, 1);
+  assert.equal(matchingRequests("/api/recommendations/local").length, 0);
 
-  // A new manual pick ends the old Session and builds a new fixed Queue.
+  await click("#player-toggle");
+  state = await waitForPlaying("Replay after explicit-skip exhaustion");
+  assert.notEqual(state.sessionId, originalSession);
+  assert.notEqual(state.playbackId, originalPlayback);
+  assert.equal(state.selectionKind, "track");
+  assert.deepEqual(state.queueIds, initialQueue);
+  assert.ok(state.currentTime < 1, "Replay must not resume the skipped Track Playback");
+  assert.equal(matchingRequests("/api/recommendations/local").length, 0);
+  const replaySession = state.sessionId;
+  const replayPlayback = state.playbackId;
+
+  // Natural end is the same hard boundary and Replay still creates fresh IDs.
+  await execute(`
+    const audio = document.getElementById("player-audio");
+    audio.currentTime = Math.max(0, audio.duration - 0.15);
+    return true;
+  `);
+  await waitForScript(`
+    return document.getElementById("player").getAttribute("data-playback-state") === "ended" &&
+      document.getElementById("player").getAttribute("data-queue-exhausted") === "true";
+  `, "Track-only natural-end exhaustion");
+  state = await playerState();
+  assert.equal(state.sessionId, "");
+  assert.equal(state.queueExhausted, true);
+  assert.equal((await api("/api/full-listens?limit=100")).full_listens.length, 1);
+  assert.equal(matchingRequests("/api/recommendations/local").length, 0);
+
+  await click("#player-toggle");
+  state = await waitForPlaying("Replay after natural-end exhaustion");
+  assert.notEqual(state.sessionId, replaySession);
+  assert.notEqual(state.playbackId, replayPlayback);
+  assert.deepEqual(state.queueIds, initialQueue);
+  assert.equal(matchingRequests("/api/recommendations/local").length, 0);
+  const secondReplaySession = state.sessionId;
+
+  // A new manual pick starts another fresh Track-only Session.
   await click(`[data-play-track][data-track-id="${a2}"]`);
   state = await waitForPlaying("manual-pick boundary");
-  assert.notEqual(state.sessionId, originalSession);
+  assert.notEqual(state.sessionId, secondReplaySession);
   assert.equal(state.selectionKind, "track");
   assert.equal(state.selectionId, a2);
-  assert.equal(matchingRequests("/api/recommendations/local").length, 2);
+  assert.deepEqual(state.queueIds, [a2]);
+  assert.equal(matchingRequests("/api/recommendations/local").length, 0);
   assert.equal((await api("/api/full-listens?limit=100")).full_listens.length, 1);
 
   // HTMX preserves the exact player, audio, Session, and Queue. A full reload
@@ -610,7 +645,7 @@ try {
   assert.equal(state.selectionId, albumId);
   assert.equal(state.title, "Album A One");
   assert.deepEqual(state.queueIds.slice(0, 2), [a1, a2]);
-  const albumRecommendation = matchingRequests("/api/recommendations/local")[2];
+  const albumRecommendation = matchingRequests("/api/recommendations/local")[0];
   const albumRecommendationBody = jsonBody(albumRecommendation);
   const albumRecommendationResponse = jsonBody(albumRecommendation, "responseBody");
   assert.equal(albumRecommendationBody.selection.kind, "album");
@@ -647,7 +682,7 @@ try {
   assert.equal(state.sessionId, albumSession);
   assert.equal(state.queueIndex, 2);
   assert.deepEqual(state.queueIds, albumQueue);
-  assert.equal(matchingRequests("/api/recommendations/local").length, 3);
+  assert.equal(matchingRequests("/api/recommendations/local").length, 1);
   assert.equal((await api("/api/full-listens?limit=100")).full_listens.length, 1);
 
   await click("#player-skip");
@@ -666,8 +701,7 @@ try {
   assert.equal(state.toggleDisabled, false, "Replay may start a new Session");
   assert.match(state.status, /Playback Queue exhausted/);
   assert.equal(new Set(albumQueue).size, 4);
-  assert.deepEqual([...albumQueue].sort((a, b) => a - b), [...initialQueue].sort((a, b) => a - b));
-  assert.equal(matchingRequests("/api/recommendations/local").length, 3, "exhaustion must not fetch replacements");
+  assert.equal(matchingRequests("/api/recommendations/local").length, 1, "exhaustion must not fetch replacements");
   assert.equal((await api("/api/full-listens?limit=100")).full_listens.length, 1);
 
   // Candidate Track buttons are Track-only but independently save the Mix.
@@ -679,8 +713,8 @@ try {
   `);
   assert.equal(candidateIds.length, 4);
 
-  // Missing media must fail before any Candidate save, even though Queue
-  // preparation and the local recommendation request have already completed.
+  // Missing media must fail before any Candidate save. Track-only fallback
+  // must not construct a recommendation Queue before attempting the audio.
   const failedCandidateId = await execute(`
     return Number(document.querySelector('[data-mix-kind="popular_30"] [data-play-track]')
       .getAttribute("data-track-id"));
@@ -702,10 +736,12 @@ try {
   const missingFile = path.join(tempDir, "missing-candidate.ogg");
   await rename(failedFile, missingFile);
   const saveCountBeforeFailure = matchingRequests("/api/mix-candidates/save").length;
+  const recommendationCountBeforeFailure = matchingRequests("/api/recommendations/local").length;
   await click(`[data-mix-kind="popular_30"] [data-play-track][data-track-id="${failedCandidateId}"]`);
   await waitForScript(`return document.getElementById("player").getAttribute("data-playback-state") === "error";`, "missing Candidate audio failure");
   await delay(300);
   assert.equal(matchingRequests("/api/mix-candidates/save").length, saveCountBeforeFailure, "failed audio must not save a Candidate");
+  assert.equal(matchingRequests("/api/recommendations/local").length, recommendationCountBeforeFailure);
   assert.equal((await api("/api/full-listens?limit=100")).full_listens.length, 1);
   await rename(missingFile, failedFile);
 
@@ -713,6 +749,7 @@ try {
   state = await waitForPlaying("Candidate Track-only Session");
   assert.equal(state.selectionKind, "track");
   assert.equal(state.selectionId, candidateIds[0]);
+  assert.deepEqual(state.queueIds, [candidateIds[0]]);
   await waitForNode(() => matchingRequests("/api/mix-candidates/save").length === 1, "Candidate save");
   const firstSave = matchingRequests("/api/mix-candidates/save")[0];
   assert.equal(firstSave.upstreamStatus, 201);
@@ -720,7 +757,7 @@ try {
   const mixId = firstSaveResponse.mix_id;
   assert.equal(firstSaveResponse.created, true);
   assert.equal((await api("/api/full-listens?limit=100")).full_listens.length, 1, "Candidate saving is independent of Full Listens");
-  assert.equal(jsonBody(matchingRequests("/api/recommendations/local")[4]).selection.kind, "track");
+  assert.equal(matchingRequests("/api/recommendations/local").length, 1);
 
   // Saved Mix Track buttons are also Track-only; dedicated Play Mix restores
   // the immutable saved order rather than inferring context from the button.
@@ -735,12 +772,18 @@ try {
   state = await waitForPlaying("saved Mix Track-only button");
   assert.equal(state.selectionKind, "track");
   assert.equal(state.selectionId, savedIds[0]);
+  assert.deepEqual(state.queueIds, [savedIds[0]]);
+  assert.equal(matchingRequests("/api/recommendations/local").length, 1);
   await click(".mix-detail [data-play-mix]");
   state = await waitForPlaying("dedicated saved Play Mix");
   assert.equal(state.selectionKind, "mix");
   assert.equal(state.selectionId, mixId);
   assert.deepEqual(state.queueIds.slice(0, savedIds.length), savedIds);
   assert.equal(state.queueIndex, 0);
+  const mixRecommendation = matchingRequests("/api/recommendations/local")[1];
+  assert.equal(jsonBody(mixRecommendation).selection.kind, "mix");
+  assert.equal(jsonBody(mixRecommendation).selection.id, mixId);
+  assert.equal(matchingRequests("/api/recommendations/local").length, 2);
 
   // A fresh page's Candidate save is an idempotent retry of the same immutable
   // Mix, not another Mix or a raw started event.
@@ -755,6 +798,7 @@ try {
   const secondSaveResponse = jsonBody(secondSave, "responseBody");
   assert.equal(secondSaveResponse.mix_id, mixId);
   assert.equal(secondSaveResponse.created, false);
+  assert.equal(matchingRequests("/api/recommendations/local").length, 2);
 
   // The Track detail surface is Track-only too. At 0.5x, wall time grows faster
   // than accumulated media content, confirming rate-independent measurement.
@@ -764,6 +808,8 @@ try {
   state = await waitForPlaying("Track detail Track-only Session");
   assert.equal(state.selectionKind, "track");
   assert.equal(state.selectionId, a1);
+  assert.deepEqual(state.queueIds, [a1]);
+  assert.equal(matchingRequests("/api/recommendations/local").length, 2);
   const slowStart = await playerState();
   await execute(`
     window.__slowWallStart = performance.now();
@@ -786,7 +832,7 @@ try {
   const sessions = await api("/api/playback-sessions?limit=100");
   assert.equal(sessions.sessions.length, 1);
   assert.equal(sessions.sessions[0].full_listen_count, 1);
-  assert.equal(matchingRequests("/api/recommendations/local").length, 9, "only manual Session starts may rank a Queue");
+  assert.equal(matchingRequests("/api/recommendations/local").length, 2, "only dedicated Album/Mix Session starts may rank a Queue");
   assert.equal(matchingRequests("/api/play-events").length, 0);
   await api("/api/play-events", 404);
   const outbound = await execute(`
@@ -821,6 +867,8 @@ try {
   assert.notEqual(state.sessionId, explicitSession);
   assert.notEqual(state.playbackId, explicitPlayback);
   assert.equal(state.selectionKind, "track");
+  assert.deepEqual(state.queueIds, [state.selectionId]);
+  assert.equal(matchingRequests("/api/recommendations/local").length, 2);
   assert.ok(state.currentTime < 1, "Replay must not resume the skipped Track Playback");
   await pausePlayback();
 
@@ -923,9 +971,10 @@ try {
   assert.ok(unloadPayload.listened_ms >= 4000, JSON.stringify(unloadPayload));
   assert.ok(unloadPayload.position_ms >= Math.round(unloadBoundary.position * 1000) - 100, JSON.stringify(unloadPayload));
   assert.equal((await api("/api/full-listens?limit=100")).full_listens.length, 3);
+  assert.equal(matchingRequests("/api/recommendations/local").length, 2);
   assert.equal(matchingRequests("/api/play-events").length, 0);
 
-  console.log("Focused Full Listen browser verification passed: accumulation, threshold seek/unload boundaries, retry idempotency, fixed Album/Mix/Track Queues, skips, exhaustion, HTMX/reload, Candidate saving, and exact-zero volume.");
+  console.log("Focused Full Listen browser verification passed: accumulation, threshold seek/unload boundaries, retry idempotency, Track-only fallback, dedicated Album/Mix Queues, skips, exhaustion, HTMX/reload, Candidate saving, and exact-zero volume.");
 } catch (error) {
   console.error(error.stack || error);
   if (appLog) console.error(`App output:\n${appLog}`);
