@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::{Display, Formatter};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -193,6 +193,7 @@ pub struct SavedMix {
     pub created_at: String,
     pub selection_inputs_json: String,
     pub weights_json: String,
+    pub mix_play_count: i64,
     pub tracks: Vec<MixTrack>,
 }
 
@@ -213,13 +214,14 @@ pub struct RecentPlay {
 #[derive(Debug)]
 pub enum MixError {
     Invalid(String),
+    NotFound(String),
     Internal(anyhow::Error),
 }
 
 impl Display for MixError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Invalid(message) => formatter.write_str(message),
+            Self::Invalid(message) | Self::NotFound(message) => formatter.write_str(message),
             Self::Internal(error) => write!(formatter, "{error:#}"),
         }
     }
@@ -314,7 +316,7 @@ impl MixCache {
     }
 }
 
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Clone, Debug, sqlx::FromRow)]
 struct CandidateRow {
     id: i64,
     title: String,
@@ -485,12 +487,12 @@ async fn load_candidate_rows(
 ) -> Result<Vec<CandidateRow>, MixError> {
     let sql = "WITH play_stats AS (\
            SELECT track_id, \
-             SUM(CASE WHEN duration_ms > 0 AND position_ms * 2 >= duration_ms THEN 1 ELSE 0 END) AS all_full_listens, \
-             SUM(CASE WHEN duration_ms > 0 AND position_ms * 2 >= duration_ms AND recorded_at >= ? THEN 1 ELSE 0 END) AS full_listens_30, \
-             SUM(CASE WHEN duration_ms > 0 AND position_ms * 2 >= duration_ms AND recorded_at >= ? THEN 1 ELSE 0 END) AS full_listens_90, \
-             MAX(CASE WHEN duration_ms > 0 AND position_ms * 2 >= duration_ms THEN recorded_at END) AS last_full_listen \
-           FROM play_events \
-           WHERE user_id = ? AND is_legacy = 0 \
+             COUNT(*) AS all_full_listens, \
+             SUM(CASE WHEN crossed_at >= ? THEN 1 ELSE 0 END) AS full_listens_30, \
+             SUM(CASE WHEN crossed_at >= ? THEN 1 ELSE 0 END) AS full_listens_90, \
+             MAX(crossed_at) AS last_full_listen \
+           FROM track_full_listens \
+           WHERE user_id = ? \
            GROUP BY track_id\
          ) \
          SELECT t.id, t.title, t.duration_ms, t.album_id, a.title AS album_title, \
@@ -543,12 +545,12 @@ async fn load_fill_rows(
         // No exclusions means every track is eligible; just take the first N.
         let sql = "WITH play_stats AS (\
            SELECT track_id, \
-             SUM(CASE WHEN duration_ms > 0 AND position_ms * 2 >= duration_ms THEN 1 ELSE 0 END) AS all_full_listens, \
-             SUM(CASE WHEN duration_ms > 0 AND position_ms * 2 >= duration_ms AND recorded_at >= ? THEN 1 ELSE 0 END) AS full_listens_30, \
-             SUM(CASE WHEN duration_ms > 0 AND position_ms * 2 >= duration_ms AND recorded_at >= ? THEN 1 ELSE 0 END) AS full_listens_90, \
-             MAX(CASE WHEN duration_ms > 0 AND position_ms * 2 >= duration_ms THEN recorded_at END) AS last_full_listen \
-           FROM play_events \
-           WHERE user_id = ? AND is_legacy = 0 \
+             COUNT(*) AS all_full_listens, \
+             SUM(CASE WHEN crossed_at >= ? THEN 1 ELSE 0 END) AS full_listens_30, \
+             SUM(CASE WHEN crossed_at >= ? THEN 1 ELSE 0 END) AS full_listens_90, \
+             MAX(crossed_at) AS last_full_listen \
+           FROM track_full_listens \
+           WHERE user_id = ? \
            GROUP BY track_id\
          ) \
          SELECT t.id, t.title, t.duration_ms, t.album_id, a.title AS album_title, \
@@ -581,12 +583,12 @@ async fn load_fill_rows(
     let sql = format!(
         "WITH play_stats AS (\
            SELECT track_id, \
-             SUM(CASE WHEN duration_ms > 0 AND position_ms * 2 >= duration_ms THEN 1 ELSE 0 END) AS all_full_listens, \
-             SUM(CASE WHEN duration_ms > 0 AND position_ms * 2 >= duration_ms AND recorded_at >= ? THEN 1 ELSE 0 END) AS full_listens_30, \
-             SUM(CASE WHEN duration_ms > 0 AND position_ms * 2 >= duration_ms AND recorded_at >= ? THEN 1 ELSE 0 END) AS full_listens_90, \
-             MAX(CASE WHEN duration_ms > 0 AND position_ms * 2 >= duration_ms THEN recorded_at END) AS last_full_listen \
-           FROM play_events \
-           WHERE user_id = ? AND is_legacy = 0 \
+             COUNT(*) AS all_full_listens, \
+             SUM(CASE WHEN crossed_at >= ? THEN 1 ELSE 0 END) AS full_listens_30, \
+             SUM(CASE WHEN crossed_at >= ? THEN 1 ELSE 0 END) AS full_listens_90, \
+             MAX(crossed_at) AS last_full_listen \
+           FROM track_full_listens \
+           WHERE user_id = ? \
            GROUP BY track_id\
          ) \
          SELECT t.id, t.title, t.duration_ms, t.album_id, a.title AS album_title, \
@@ -776,15 +778,14 @@ async fn load_genre_profile(
         MixKind::DeepCuts | MixKind::Discovery => None,
     };
     let mut sql = "SELECT normalized_value, COUNT(*) AS weight FROM (\
-         SELECT DISTINCT pe.id, g.normalized_value \
-         FROM play_events pe \
-         JOIN track_genres g ON g.track_id = pe.track_id \
-         WHERE pe.user_id = ? AND pe.is_legacy = 0 \
-           AND pe.duration_ms > 0 AND pe.position_ms * 2 >= pe.duration_ms \
+         SELECT DISTINCT fl.id, g.normalized_value \
+         FROM track_full_listens fl \
+         JOIN track_genres g ON g.track_id = fl.track_id \
+         WHERE fl.user_id = ? \
            AND g.normalized_value <> 'unknown'"
         .to_string();
     if cutoff.is_some() {
-        sql.push_str(" AND pe.recorded_at >= ?");
+        sql.push_str(" AND fl.crossed_at >= ?");
     }
     sql.push_str(" ) GROUP BY normalized_value ORDER BY weight DESC, normalized_value LIMIT 8");
     let mut query = sqlx::query_as::<_, (String, i64)>(&sql).bind(user_id);
@@ -846,6 +847,12 @@ async fn load_analyzer_versions(pool: &SqlitePool) -> Result<Value, MixError> {
     ))
 }
 
+#[derive(Clone, Copy)]
+enum RankingKind {
+    Mix(MixKind),
+    LocalRecommendation,
+}
+
 fn rank_tracks(
     rows: Vec<MixTrack>,
     profile: &GenreProfile,
@@ -853,6 +860,48 @@ fn rank_tracks(
     weights: &MixWeights,
     genre_enabled: bool,
     now: DateTime<Utc>,
+) -> Vec<MixTrack> {
+    rank_tracks_inner(
+        rows,
+        profile,
+        RankingKind::Mix(kind),
+        weights,
+        genre_enabled,
+        now,
+        Some(mix_size()),
+        None,
+    )
+}
+
+fn rank_local_tracks(
+    rows: Vec<MixTrack>,
+    profile: &GenreProfile,
+    weights: &MixWeights,
+    now: DateTime<Utc>,
+    anchor: &MixTrack,
+) -> Vec<MixTrack> {
+    rank_tracks_inner(
+        rows,
+        profile,
+        RankingKind::LocalRecommendation,
+        weights,
+        true,
+        now,
+        None,
+        Some(anchor),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rank_tracks_inner(
+    rows: Vec<MixTrack>,
+    profile: &GenreProfile,
+    kind: RankingKind,
+    weights: &MixWeights,
+    genre_enabled: bool,
+    now: DateTime<Utc>,
+    limit_before_ordering: Option<usize>,
+    anchor: Option<&MixTrack>,
 ) -> Vec<MixTrack> {
     let mut scored = rows
         .into_iter()
@@ -862,7 +911,10 @@ fn rank_tracks(
             } else {
                 0.5
             };
-            let history = history_score(&track, kind, now);
+            let history = match kind {
+                RankingKind::Mix(kind) => history_score(&track, kind, now),
+                RankingKind::LocalRecommendation => local_history_score(&track, now),
+            };
             let base = if genre_enabled {
                 weights.genre * genre + weights.history * history
             } else {
@@ -878,19 +930,26 @@ fn rank_tracks(
             .total_cmp(&left.base)
             .then_with(|| left.track.id.cmp(&right.track.id))
     });
-    scored.truncate(mix_size());
+    if let Some(limit) = limit_before_ordering {
+        scored.truncate(limit);
+    }
     if scored.is_empty() {
         return Vec::new();
     }
 
     let mut remaining = scored;
-    let first = remaining.remove(0);
-    let mut ordered = vec![first.track];
-    ordered[0].score = ordered[0].base_score;
-    ordered[0].score_display = format!("{:.3}", ordered[0].score);
+    let mut ordered = Vec::with_capacity(remaining.len());
+    if anchor.is_none() {
+        let first = remaining.remove(0);
+        ordered.push(first.track);
+        ordered[0].score = ordered[0].base_score;
+        ordered[0].score_display = format!("{:.3}", ordered[0].score);
+    }
 
     while !remaining.is_empty() {
-        let previous = ordered.last().expect("ordered Mix has a first Track");
+        let previous = ordered.last().unwrap_or_else(|| {
+            anchor.expect("an anchored ranking starts without an ordered Track")
+        });
         let mut best_index = 0;
         let mut best_score = f64::NEG_INFINITY;
         for (index, candidate) in remaining.iter().enumerate() {
@@ -955,6 +1014,19 @@ fn history_score(track: &MixTrack, kind: MixKind, now: DateTime<Utc>) -> f64 {
         MixKind::DeepCuts => 0.7 * (days / 365.0).clamp(0.0, 1.0) + 0.3 * count_score,
         MixKind::Discovery => 0.5,
     }
+}
+
+fn local_history_score(track: &MixTrack, now: DateTime<Utc>) -> f64 {
+    let count_score = (track.all_full_listens as f64 / 5.0).clamp(0.0, 1.0);
+    let days = track
+        .last_full_listen
+        .as_deref()
+        .and_then(parse_timestamp)
+        .map(|timestamp| {
+            now.signed_duration_since(timestamp).num_seconds().max(0) as f64 / 86_400.0
+        })
+        .unwrap_or(0.0);
+    0.7 * count_score + 0.3 * (1.0 / (1.0 + days))
 }
 
 fn parse_timestamp(value: &str) -> Option<DateTime<Utc>> {
@@ -1037,77 +1109,319 @@ fn diversity_penalty(previous: &MixTrack, candidate: &MixTrack) -> f64 {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RecommendationSelection {
+    Track(i64),
+    Album(i64),
+    Mix(i64),
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct PlayableTrack {
+    pub id: i64,
+    pub title: String,
+    pub artist_names: String,
+    pub album_id: i64,
+    pub album_title: String,
+    pub duration_ms: i64,
+    pub url: String,
+    pub audio_url: String,
+    pub album_placeholder_svg: String,
+    pub score: f64,
+    pub score_display: String,
+}
+
+impl PlayableTrack {
+    fn from_mix_track(track: MixTrack) -> Self {
+        let album_placeholder_svg = track.album_placeholder_svg();
+        Self {
+            id: track.id,
+            title: track.title,
+            artist_names: track.artist_names,
+            album_id: track.album_id,
+            album_title: track.album_title,
+            duration_ms: track.duration_ms,
+            url: format!("/tracks/{}", track.id),
+            audio_url: format!("/tracks/{}/audio", track.id),
+            album_placeholder_svg,
+            score: track.score,
+            score_display: track.score_display,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct LocalRankingProfile {
+    pub name: &'static str,
+    pub theme: String,
+    pub history_window: &'static str,
+    pub ranking_date: String,
+    pub anchor_track_id: i64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct LocalRecommendationResponse {
+    pub tracks: Vec<PlayableTrack>,
+    pub returned_count: usize,
+    pub total_matching: usize,
+    pub exhausted: bool,
+    pub ranking_profile: LocalRankingProfile,
+}
+
+/// Rank every playable Track outside the manual context and explicit
+/// exclusions, then apply the optional limit to that fixed ordering. A missing
+/// or null limit returns the complete post-context ordering in one response.
+/// This function only reads local SQLite state and never persists a Queue.
+pub async fn local_recommendations(
+    pool: &SqlitePool,
+    user_id: i64,
+    weights: &MixWeights,
+    selection: RecommendationSelection,
+    current_track_id: i64,
+    excluded_track_ids: &[i64],
+    limit: Option<i64>,
+) -> Result<LocalRecommendationResponse, MixError> {
+    let selection_id = match selection {
+        RecommendationSelection::Track(id)
+        | RecommendationSelection::Album(id)
+        | RecommendationSelection::Mix(id) => id,
+    };
+    if current_track_id <= 0 || selection_id <= 0 {
+        return Err(invalid(
+            "selection and current_track_id must be positive integers",
+        ));
+    }
+    if excluded_track_ids.iter().any(|id| *id <= 0) {
+        return Err(invalid(
+            "exclude_track_ids must contain only positive integers",
+        ));
+    }
+    if limit.is_some_and(|value| value <= 0) {
+        return Err(invalid("limit must be a positive integer or null"));
+    }
+
+    // Recency is evaluated at UTC day granularity so identical requests on the
+    // same day return byte-for-byte deterministic DTOs and scores.
+    let ranking_date = Utc::now().date_naive();
+    let now = ranking_date
+        .and_hms_opt(0, 0, 0)
+        .expect("midnight is a valid time")
+        .and_utc();
+    let cutoff_30 = (now - Duration::days(30)).to_rfc3339_opts(SecondsFormat::Millis, true);
+    let cutoff_90 = (now - Duration::days(90)).to_rfc3339_opts(SecondsFormat::Millis, true);
+    let all_rows = load_candidate_rows(pool, user_id, &cutoff_30, &cutoff_90).await?;
+    let current_row = all_rows
+        .iter()
+        .find(|row| row.id == current_track_id)
+        .cloned()
+        .ok_or_else(|| {
+            MixError::NotFound("current Track not found or has no preferred Media File".to_string())
+        })?;
+
+    let mut excluded = excluded_track_ids.iter().copied().collect::<HashSet<_>>();
+    excluded.insert(current_track_id);
+    match selection {
+        RecommendationSelection::Track(track_id) => {
+            if track_id != current_track_id {
+                return Err(invalid(
+                    "a Track recommendation's selected Track must be its current Track",
+                ));
+            }
+            excluded.insert(track_id);
+        }
+        RecommendationSelection::Album(album_id) => {
+            let exists =
+                sqlx::query_scalar::<_, i64>("SELECT EXISTS(SELECT 1 FROM albums WHERE id = ?)")
+                    .bind(album_id)
+                    .fetch_one(pool)
+                    .await
+                    .map_err(|error| internal(error, "failed to load recommendation Album"))?;
+            if exists != 1 {
+                return Err(MixError::NotFound("selected Album not found".to_string()));
+            }
+            if current_row.album_id != album_id {
+                return Err(invalid(
+                    "the current Track does not belong to the selected Album",
+                ));
+            }
+            let context_ids =
+                sqlx::query_scalar::<_, i64>("SELECT id FROM tracks WHERE album_id = ?")
+                    .bind(album_id)
+                    .fetch_all(pool)
+                    .await
+                    .map_err(|error| {
+                        internal(error, "failed to load Album recommendation exclusions")
+                    })?;
+            excluded.extend(context_ids);
+        }
+        RecommendationSelection::Mix(mix_id) => {
+            let exists = sqlx::query_scalar::<_, i64>(
+                "SELECT EXISTS(SELECT 1 FROM mixes WHERE id = ? AND user_id = ?)",
+            )
+            .bind(mix_id)
+            .bind(user_id)
+            .fetch_one(pool)
+            .await
+            .map_err(|error| internal(error, "failed to load recommendation Mix"))?;
+            if exists != 1 {
+                return Err(MixError::NotFound("selected Mix not found".to_string()));
+            }
+            let member = sqlx::query_scalar::<_, i64>(
+                "SELECT EXISTS(SELECT 1 FROM mix_tracks WHERE mix_id = ? AND track_id = ?)",
+            )
+            .bind(mix_id)
+            .bind(current_track_id)
+            .fetch_one(pool)
+            .await
+            .map_err(|error| internal(error, "failed to validate recommendation Mix Track"))?;
+            if member != 1 {
+                return Err(invalid(
+                    "the current Track does not belong to the selected Mix",
+                ));
+            }
+            let context_ids =
+                sqlx::query_scalar::<_, i64>("SELECT track_id FROM mix_tracks WHERE mix_id = ?")
+                    .bind(mix_id)
+                    .fetch_all(pool)
+                    .await
+                    .map_err(|error| {
+                        internal(error, "failed to load Mix recommendation exclusions")
+                    })?;
+            excluded.extend(context_ids);
+        }
+    }
+
+    let candidate_rows = all_rows
+        .into_iter()
+        .filter(|row| !excluded.contains(&row.id))
+        .collect::<Vec<_>>();
+    let candidate_tracks = tracks_from_rows(pool, candidate_rows).await?;
+    let current_track = tracks_from_rows(pool, vec![current_row])
+        .await?
+        .into_iter()
+        .next()
+        .ok_or_else(|| MixError::NotFound("current Track not found".to_string()))?;
+    // Discovery selects the all-time Full Listen genre profile. Recommendation
+    // history additionally uses all-time count and recency, not Discovery's
+    // eligibility rule; every non-excluded playable Track remains rankable.
+    let profile = load_genre_profile(
+        pool,
+        user_id,
+        MixKind::Discovery,
+        &cutoff_30,
+        &cutoff_90,
+        &candidate_tracks,
+    )
+    .await?;
+    let ranked = rank_local_tracks(candidate_tracks, &profile, weights, now, &current_track);
+    let total_matching = ranked.len();
+    let take = limit
+        .map(|value| usize::try_from(value).unwrap_or(usize::MAX))
+        .unwrap_or(total_matching);
+    let exhausted = take >= total_matching;
+    let tracks = ranked
+        .into_iter()
+        .take(take)
+        .map(PlayableTrack::from_mix_track)
+        .collect::<Vec<_>>();
+    let returned_count = tracks.len();
+    Ok(LocalRecommendationResponse {
+        tracks,
+        returned_count,
+        total_matching,
+        exhausted,
+        ranking_profile: LocalRankingProfile {
+            name: "local-mix-v1",
+            theme: profile.theme,
+            history_window: "all_time",
+            ranking_date: ranking_date.to_string(),
+            anchor_track_id: current_track_id,
+        },
+    })
+}
+
 fn format_duration(duration_ms: i64) -> String {
     let total_seconds = duration_ms.max(0) / 1000;
     format!("{}:{:02}", total_seconds / 60, total_seconds % 60)
 }
 
-pub async fn resolve_mix_for_event(
+static MIX_SAVE_WRITE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+pub struct SaveMixCandidateOutcome {
+    pub mix_id: i64,
+    pub created: bool,
+}
+
+/// Save an ephemeral Candidate when its first Track is played. This operation
+/// is independent of Full Listen submission and never creates a Playback
+/// Session or any raw playback callback row.
+pub async fn save_candidate_for_playback(
+    pool: &SqlitePool,
     cache: &MixCache,
-    transaction: &mut Transaction<'_, Sqlite>,
     user_id: i64,
+    generation_key: &str,
     track_id: i64,
-    generation_key: Option<&str>,
-    mix_id: Option<i64>,
-    event_type: &str,
-) -> Result<Option<i64>, MixError> {
-    if let Some(mix_id) = mix_id {
-        let valid = sqlx::query_scalar::<_, i64>(
-            "SELECT m.id FROM mixes m \
-             WHERE m.id = ? AND m.user_id = ? AND EXISTS (\
-               SELECT 1 FROM mix_tracks mt WHERE mt.mix_id = m.id AND mt.track_id = ?\
-             )",
+) -> Result<SaveMixCandidateOutcome, MixError> {
+    if generation_key.is_empty() || generation_key.len() > 256 || track_id <= 0 {
+        return Err(invalid(
+            "generation_key must be non-empty and track_id must be positive",
+        ));
+    }
+
+    let _write_guard = MIX_SAVE_WRITE_LOCK.lock().await;
+    let mut transaction = pool
+        .begin()
+        .await
+        .map_err(|error| internal(error, "failed to begin Mix save transaction"))?;
+    let existing =
+        sqlx::query_as::<_, (i64, i64)>("SELECT id, user_id FROM mixes WHERE generation_key = ?")
+            .bind(generation_key)
+            .fetch_optional(&mut *transaction)
+            .await
+            .map_err(|error| internal(error, "failed to look up saved Mix"))?;
+
+    if let Some((mix_id, owner_id)) = existing {
+        if owner_id != user_id {
+            return Err(invalid("Mix generation key belongs to another User"));
+        }
+        let member = sqlx::query_scalar::<_, i64>(
+            "SELECT EXISTS(SELECT 1 FROM mix_tracks WHERE mix_id = ? AND track_id = ?)",
         )
         .bind(mix_id)
-        .bind(user_id)
         .bind(track_id)
-        .fetch_optional(&mut **transaction)
-        .await
-        .map_err(|error| internal(error, "failed to validate Mix for Play Event"))?;
-        return match valid {
-            Some(id) => Ok(Some(id)),
-            None => Err(invalid("Mix does not contain this Track for this User")),
-        };
-    }
-
-    let Some(generation_key) = generation_key else {
-        return Ok(None);
-    };
-    if let Some(saved_id) = sqlx::query_scalar::<_, i64>(
-        "SELECT id FROM mixes WHERE generation_key = ? AND user_id = ?",
-    )
-    .bind(generation_key)
-    .bind(user_id)
-    .fetch_optional(&mut **transaction)
-    .await
-    .map_err(|error| internal(error, "failed to look up saved Mix"))?
-    {
-        let valid = sqlx::query_scalar::<_, i64>(
-            "SELECT mix_id FROM mix_tracks WHERE mix_id = ? AND track_id = ?",
-        )
-        .bind(saved_id)
-        .bind(track_id)
-        .fetch_optional(&mut **transaction)
+        .fetch_one(&mut *transaction)
         .await
         .map_err(|error| internal(error, "failed to validate saved Mix Track"))?;
-        return match valid {
-            Some(_) => Ok(Some(saved_id)),
-            None => Err(invalid("saved Mix does not contain this Track")),
-        };
+        if member != 1 {
+            return Err(invalid("saved Mix does not contain this Track"));
+        }
+        transaction
+            .commit()
+            .await
+            .map_err(|error| internal(error, "failed to finish idempotent Mix save"))?;
+        cache.mark_saved(generation_key, mix_id);
+        return Ok(SaveMixCandidateOutcome {
+            mix_id,
+            created: false,
+        });
     }
 
-    if event_type != "started" {
-        return Ok(None);
-    }
     let candidate = cache
         .get(generation_key)
         .ok_or_else(|| invalid("Mix candidate is no longer available; refresh Mixes"))?;
     if !candidate.tracks.iter().any(|track| track.id == track_id) {
         return Err(invalid("Mix candidate does not contain this Track"));
     }
-    save_candidate_tx(transaction, &candidate, user_id)
+    let mix_id = save_candidate_tx(&mut transaction, &candidate, user_id).await?;
+    transaction
+        .commit()
         .await
-        .map(Some)
+        .map_err(|error| internal(error, "failed to commit saved Mix"))?;
+    cache.mark_saved(generation_key, mix_id);
+    Ok(SaveMixCandidateOutcome {
+        mix_id,
+        created: true,
+    })
 }
 
 async fn save_candidate_tx(
@@ -1277,6 +1591,18 @@ pub async fn load_saved_mix(
         })
         .collect();
 
+    let mix_play_count = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM track_full_listens fl \
+         JOIN playback_sessions ps ON ps.user_id = fl.user_id AND ps.id = fl.session_id \
+         JOIN mix_tracks mt ON mt.mix_id = ps.selected_mix_id AND mt.track_id = fl.track_id \
+         WHERE fl.user_id = ? AND ps.selection_kind = 'mix' AND ps.selected_mix_id = ?",
+    )
+    .bind(user_id)
+    .bind(mix_id)
+    .fetch_one(pool)
+    .await
+    .map_err(|error| internal(error, "failed to derive saved Mix Plays"))?;
+
     Ok(Some(SavedMix {
         id: row.id,
         generation_key: row.generation_key,
@@ -1285,10 +1611,14 @@ pub async fn load_saved_mix(
         created_at: row.created_at,
         selection_inputs_json: row.selection_inputs_json,
         weights_json: row.weights_json,
+        mix_play_count,
         tracks,
     }))
 }
 
+/// Temporary flat Full Listen adapter for the pre-#16 server-rendered Recent
+/// templates. New frontend work must consume playback::recent_sessions so the
+/// original manual context and autoplay grouping are retained.
 pub async fn recent_plays(
     pool: &SqlitePool,
     user_id: i64,
@@ -1298,8 +1628,7 @@ pub async fn recent_plays(
         _,
         (
             i64,
-            Option<i64>,
-            String,
+            i64,
             String,
             String,
             Option<i64>,
@@ -1307,22 +1636,23 @@ pub async fn recent_plays(
             Option<String>,
         ),
     >(
-        "SELECT pe.id, \
-           CASE WHEN pe.is_legacy = 1 THEN NULL ELSE pe.track_id END AS track_id, \
-           pe.track_title, pe.recorded_at, pe.event_type, pe.mix_id, m.mix_type, m.theme \
-         FROM play_events pe LEFT JOIN mixes m ON m.id = pe.mix_id \
-         WHERE pe.user_id = ? \
-         ORDER BY pe.recorded_at DESC, pe.id DESC LIMIT ?",
+        "SELECT fl.id, fl.track_id, fl.track_title, fl.crossed_at, \
+           ps.selected_mix_id, m.mix_type, m.theme \
+         FROM track_full_listens fl \
+         JOIN playback_sessions ps ON ps.user_id = fl.user_id AND ps.id = fl.session_id \
+         LEFT JOIN mixes m ON m.id = ps.selected_mix_id \
+         WHERE fl.user_id = ? \
+         ORDER BY fl.crossed_at DESC, fl.id DESC LIMIT ?",
     )
     .bind(user_id)
     .bind(limit)
     .fetch_all(pool)
     .await
-    .map_err(|error| internal(error, "failed to load Recent Plays"))?;
+    .map_err(|error| internal(error, "failed to load Recent Full Listens"))?;
     Ok(rows
         .into_iter()
         .map(
-            |(id, track_id, track_title, recorded_at, event_type, mix_id, mix_type, theme)| {
+            |(id, track_id, track_title, crossed_at, mix_id, mix_type, theme)| {
                 let mix_label = match (mix_type, theme) {
                     (Some(kind), Some(theme)) => MixKind::from_str(&kind)
                         .map(|kind| format!("{} · {}", kind.label(), theme))
@@ -1332,16 +1662,14 @@ pub async fn recent_plays(
                 RecentPlay {
                     id,
                     track_title,
-                    track_url: track_id
-                        .map(|track_id| format!("/tracks/{track_id}"))
-                        .unwrap_or_default(),
-                    has_track: track_id.is_some(),
+                    track_url: format!("/tracks/{track_id}"),
+                    has_track: true,
                     mix_id,
                     mix_label,
                     mix_url: mix_id.map(|id| format!("/mixes/{id}")).unwrap_or_default(),
                     has_mix: mix_id.is_some(),
-                    recorded_at,
-                    event_type,
+                    recorded_at: crossed_at,
+                    event_type: "full_listen".to_string(),
                 }
             },
         )
@@ -1351,7 +1679,8 @@ pub async fn recent_plays(
 #[cfg(test)]
 mod tests {
     use super::{
-        MixKind, MixTrack, MixWeights, diversity_penalty, key_compatibility, transition_score,
+        GenreProfile, MixKind, MixTrack, MixWeights, diversity_penalty, key_compatibility,
+        local_history_score, rank_local_tracks, transition_score,
     };
     use std::collections::HashMap;
 
@@ -1408,6 +1737,57 @@ mod tests {
         let left = track(1, 1, vec![1]);
         let right = track(2, 1, vec![1]);
         assert_eq!(diversity_penalty(&left, &right), 1.0);
+    }
+
+    #[test]
+    fn local_history_uses_all_time_listens_and_recency() {
+        let now = chrono::Utc::now();
+        let mut heard = track(1, 1, vec![1]);
+        heard.all_full_listens = 5;
+        heard.full_listens_90 = 0;
+        heard.last_full_listen = Some(
+            (now - chrono::Duration::days(10)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        );
+        let score = local_history_score(&heard, now);
+        let expected = 0.7 + 0.3 / 11.0;
+        assert!((score - expected).abs() < 0.000_001);
+    }
+
+    #[test]
+    fn local_ranking_is_anchored_to_the_current_track_and_not_mix_size_limited() {
+        let profile = GenreProfile {
+            theme: "mixed".to_string(),
+            weights: HashMap::new(),
+        };
+        let weights = MixWeights {
+            genre: 0.0,
+            history: 0.0,
+            sonic: 1.0,
+            diversity: 0.0,
+        };
+        let mut anchor = track(99, 99, vec![99]);
+        anchor.bpm = Some(120.0);
+        let mut near = track(2, 2, vec![2]);
+        near.bpm = Some(120.0);
+        let mut far = track(1, 1, vec![1]);
+        far.bpm = Some(160.0);
+        let ranked = rank_local_tracks(
+            vec![far, near],
+            &profile,
+            &weights,
+            chrono::Utc::now(),
+            &anchor,
+        );
+        assert_eq!(
+            ranked[0].id, 2,
+            "the current Track anchors transition scoring"
+        );
+
+        let rows = (0..30)
+            .map(|id| track(id, id, vec![id]))
+            .collect::<Vec<_>>();
+        let complete = rank_local_tracks(rows, &profile, &weights, chrono::Utc::now(), &anchor);
+        assert_eq!(complete.len(), 30);
     }
 
     #[test]

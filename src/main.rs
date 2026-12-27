@@ -4,6 +4,7 @@ mod enrichment;
 mod library;
 mod mixes;
 mod placeholder;
+mod playback;
 mod routes;
 
 use std::sync::Arc;

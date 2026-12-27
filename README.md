@@ -59,6 +59,10 @@ The app generates four daily Mix candidates from local listening history and emb
 
 Optional sonic Enrichment (BPM, key, energy, loudness, genre scores) can be imported from an external Essentia sidecar via `POST /api/enrichment/import`. The sidecar runs outside the container; only pinned model hashes are accepted. See `docs/adr/0006-mix-candidates-optional-essentia-sidecar.md` for the design.
 
+### Playback and recommendation contracts
+
+Playback Sessions, idempotent Full Listens, Mix Candidate saving, cursor-paginated Recent queries, listening aggregates, and the stateless local recommendation endpoint are specified in [docs/playback-api.md](docs/playback-api.md). The active Playback Queue remains client-held; recommendations use local Library, Full Listen, Metadata, and Enrichment data without outbound calls.
+
 ## Development
 
 Requires Rust (the container build uses `rust:1.88-bookworm`).
