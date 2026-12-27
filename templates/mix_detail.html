@@ -9,6 +9,11 @@
 </nav>
 <section class="mix-detail">
   <h2>Saved Mix #{{ mix.id }} · {{ mix.kind_label }}</h2>
+  {% if !mix.tracks.is_empty() %}
+  <p class="track-actions">
+    <button type="button" class="track-play context-play" data-play-mix data-mix-id="{{ mix.id }}" aria-label="Play Mix {{ mix.id }}">Play Mix</button>
+  </p>
+  {% endif %}
   <p class="mix-theme">Theme: <strong>{{ mix.theme }}</strong></p>
   <p>Created {{ mix.created_at }}. This is an immutable snapshot of the candidate that was playing when the Mix was first used.</p>
   <p class="mix-play-count" data-mix-play-count="{{ mix.mix_play_count }}">{{ mix.mix_play_count }} Mix Plays</p>

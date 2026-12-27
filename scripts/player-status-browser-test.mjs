@@ -193,6 +193,12 @@ async function snapshotPlayer() {
       time: document.getElementById("player-time").textContent,
       toggle: document.getElementById("player-toggle").textContent,
       toggleDisabled: document.getElementById("player-toggle").disabled,
+      skipDisabled: document.getElementById("player-skip").disabled,
+      sessionId: player.getAttribute("data-session-id"),
+      trackPlaybackId: player.getAttribute("data-track-playback-id"),
+      queueState: player.getAttribute("data-queue-state"),
+      queueTrackIds: player.getAttribute("data-queue-track-ids"),
+      queueExhausted: player.getAttribute("data-queue-exhausted"),
       seekValue: Number(seek.value),
       seekMax: Number(seek.max),
       seekDisabled: seek.disabled,
@@ -321,7 +327,10 @@ try {
   assert.equal(state.thumbnailSvg, false);
   assert.match(state.status, /Idle/);
   assert.equal(state.toggleDisabled, true);
+  assert.equal(state.skipDisabled, true);
   assert.equal(state.seekDisabled, true);
+  assert.equal(state.sessionId, "");
+  assert.equal(state.queueState, "idle");
   const semantics = await execute(`
     const status = document.getElementById("player-status");
     const seek = document.getElementById("player-seek");
@@ -370,6 +379,11 @@ try {
 
   state = await snapshotPlayer();
   assert.equal(state.title, "First Track");
+  assert.equal(state.skipDisabled, false);
+  assert.match(state.sessionId, /^session-/);
+  assert.match(state.trackPlaybackId, /^playback-/);
+  assert.equal(state.queueState, "ready");
+  assert.equal(state.queueTrackIds.split(",").length, 2);
   assert.equal(state.artists, "Artists: Browser Artist");
   assert.equal(state.album, "Album: Browser Album");
   assert.equal(state.thumbnail, "BA");
@@ -486,15 +500,64 @@ try {
   assert.ok(layout.thumbnailWidth > 0 && layout.thumbnailRight <= layout.toggleLeft + 1, JSON.stringify(layout));
   assert.ok(layout.seekWidth > 0 && layout.seekRight <= layout.right + 1);
 
+  const sessionBeforeNaturalEnd = await execute(
+    `return document.getElementById("player").getAttribute("data-session-id");`,
+  );
+  const playbackBeforeNaturalEnd = await execute(
+    `return document.getElementById("player").getAttribute("data-track-playback-id");`,
+  );
   await sendKeys(await element("#player-seek"), "\uE010");
   await waitForScript(
-    `return document.getElementById("player-audio").ended && document.getElementById("player").getAttribute("data-playback-state") === "ended";`,
-    "ended state",
+    `return document.getElementById("player-track").textContent === "First Track" && document.getElementById("player").getAttribute("data-playback-state") === "playing";`,
+    "natural-end advancement within the same Session",
+  );
+  assert.equal(
+    await execute(`return document.getElementById("player").getAttribute("data-session-id");`),
+    sessionBeforeNaturalEnd,
+  );
+  assert.notEqual(
+    await execute(`return document.getElementById("player").getAttribute("data-track-playback-id");`),
+    playbackBeforeNaturalEnd,
+  );
+
+  const sessionBeforeExhaustion = await execute(
+    `return document.getElementById("player").getAttribute("data-session-id");`,
+  );
+  const playbackBeforeExhaustion = await execute(
+    `return document.getElementById("player").getAttribute("data-track-playback-id");`,
+  );
+  await sendKeys(await element("#player-seek"), "\uE010");
+  await waitForScript(
+    `return document.getElementById("player").getAttribute("data-playback-state") === "ended" && document.getElementById("player").getAttribute("data-queue-exhausted") === "true";`,
+    "fixed Queue exhaustion",
   );
   state = await snapshotPlayer();
-  assert.match(state.status, /Ended Second Track/);
+  assert.equal(state.title, "First Track");
+  assert.match(state.status, /Playback Queue exhausted.*First Track/);
   assert.equal(state.toggle, "Replay");
+  assert.equal(state.toggleDisabled, false, "Replay may start a new Session");
+  assert.equal(state.skipDisabled, true);
+  assert.equal(state.seekDisabled, true, "exhausted media must not be seekable");
+  assert.equal(state.audio.paused, true, "natural exhaustion must leave audio paused");
+  assert.equal(state.sessionId, "");
+  assert.equal(state.queueTrackIds, "");
   assert.ok(Math.abs(state.audio.currentTime - state.audio.duration) < 0.2);
+
+  await click("#player-toggle");
+  await waitForScript(
+    `return document.getElementById("player").getAttribute("data-queue-state") === "ready" && document.getElementById("player").getAttribute("data-playback-state") === "playing";`,
+    "Replay starting a new Session",
+  );
+  assert.notEqual(
+    await execute(`return document.getElementById("player").getAttribute("data-session-id");`),
+    sessionBeforeExhaustion,
+  );
+  assert.notEqual(
+    await execute(`return document.getElementById("player").getAttribute("data-track-playback-id");`),
+    playbackBeforeExhaustion,
+  );
+  assert.equal(await execute(`return document.getElementById("player").getAttribute("data-selection-kind");`), "track");
+  assert.ok((await snapshotPlayer()).audio.currentTime < 1, "Replay must not resume the exhausted Track Playback");
 
   await rm(secondFile);
   await click("button[data-play-track]");
@@ -599,15 +662,18 @@ try {
   `);
   assert.deepEqual(outbound, [], "player must not request outbound resources");
 
-  const events = await (await fetch(`${baseUrl}/api/play-events`)).json();
-  for (const eventType of ["started", "skipped", "completed"]) {
-    assert.ok(
-      events.some((event) => event.event_type === eventType),
-      `Expected a real-browser ${eventType} Play Event`,
-    );
-  }
+  const rawEventResponse = await fetch(`${baseUrl}/api/play-events`);
+  assert.equal(rawEventResponse.status, 404, "raw Play Events must remain removed");
+  const fullListens = await (await fetch(`${baseUrl}/api/full-listens`)).json();
+  assert.ok(Array.isArray(fullListens.full_listens));
+  const browserApiRequests = await execute(`
+    return performance.getEntriesByType("resource")
+      .map((entry) => entry.name)
+      .filter((url) => url.includes("/api/"));
+  `);
+  assert.ok(!browserApiRequests.some((url) => url.includes("/api/play-events")));
 
-  console.log("Player status browser verification passed (Firefox + real binary + fixture-derived Ogg audio).");
+  console.log("Player status browser verification passed (Firefox + real binary + fixture-derived Ogg audio, fixed Queue and Session auto-advance).");
 } catch (error) {
   console.error(error.stack || error);
   if (appLog) console.error(`App output:\n${appLog}`);

@@ -87,15 +87,21 @@ class RequestCounter:
     def __init__(self):
         self.lock = threading.Lock()
         self.audio_requests = 0
+        self.paths = []
 
     def record(self, path):
-        if path.startswith("/tracks/") and path.endswith("/audio"):
-            with self.lock:
+        with self.lock:
+            self.paths.append(path)
+            if path.startswith("/tracks/") and path.endswith("/audio"):
                 self.audio_requests += 1
 
     def audio_count(self):
         with self.lock:
             return self.audio_requests
+
+    def path_count(self, prefix):
+        with self.lock:
+            return sum(path.startswith(prefix) for path in self.paths)
 
 
 class ProxyHandler(BaseHTTPRequestHandler):
@@ -105,6 +111,9 @@ class ProxyHandler(BaseHTTPRequestHandler):
         self.forward()
 
     def do_POST(self):
+        self.forward()
+
+    def do_PUT(self):
         self.forward()
 
     def forward(self):
@@ -451,6 +460,15 @@ def exercise_volume_browser(browser, base_url, counter):
         " && document.getElementById('sidebar').hasAttribute('inert');"
     )
     browser.set_window_size(1280)
+    wait_until(
+        lambda: browser.execute(
+            "const sidebar = document.getElementById('sidebar');"
+            "return !sidebar.hasAttribute('inert')"
+            " && !sidebar.hasAttribute('aria-hidden')"
+            " && sidebar.getBoundingClientRect().width > 0;"
+        ),
+        "desktop sidebar becoming interactable",
+    )
 
     browser.click(".sidebar-nav a[href='/library']")
     wait_until(
@@ -531,7 +549,10 @@ def exercise_volume_browser(browser, base_url, counter):
     browser.set_volume(37)
     browser.click("#player-mute")
     assert_volume(browser, 37, True)
-    browser.execute("document.getElementById('player-audio').loop = true")
+    browser.execute(
+        "const audio = document.getElementById('player-audio');"
+        "audio.defaultPlaybackRate = 0.25; audio.playbackRate = 0.25;"
+    )
     browser.click("[data-play-track]")
     wait_until(
         lambda: "/audio" in browser.volume_state()["src"]
@@ -555,12 +576,21 @@ def exercise_volume_browser(browser, base_url, counter):
     assert identity["hasSvg"] and identity["thumbnail"], identity
     assert identity["placeholder"].startswith("<svg"), identity
 
-    def saved_mix_event():
-        with OPENER.open(f"{base_url}api/play-events", timeout=2) as response:
-            events = json.load(response)
-        return any(event.get("mix_id") is not None for event in events)
+    def saved_mix_candidate():
+        with OPENER.open(f"{base_url}mixes", timeout=2) as response:
+            page = response.read().decode()
+        return "Saved Mix #" in page
 
-    wait_until(saved_mix_event, "Play Event associated with a saved Mix")
+    wait_until(saved_mix_candidate, "independent Mix Candidate saving")
+    wait_until(
+        lambda: counter.path_count("/api/mix-candidates/save") >= 1,
+        "Mix Candidate save request",
+    )
+    wait_until(
+        lambda: counter.path_count("/api/recommendations/local") >= 1,
+        "Session-start local recommendation request",
+    )
+    assert counter.path_count("/api/play-events") == 0
     first_time = browser.volume_state()["currentTime"]
     wait_until(
         lambda: browser.volume_state()["currentTime"] != first_time,
@@ -579,7 +609,7 @@ def exercise_volume_browser(browser, base_url, counter):
 
     browser.execute(
         "const audio = document.getElementById('player-audio');"
-        "audio.loop = false; if (!audio.paused) { audio.pause(); }"
+        "if (!audio.paused) { audio.pause(); }"
     )
     wait_until(lambda: browser.volume_state()["paused"], "paused playback")
     time.sleep(0.2)
@@ -624,6 +654,33 @@ def exercise_volume_browser(browser, base_url, counter):
     browser.click("#player-mute")
     assert_volume(browser, 65, False)
 
+    # Volume preferences survive a reload, but the active Session and its
+    # client-held Queue do not.
+    browser.set_volume(42)
+    browser.click("[data-play-track]")
+    wait_until(
+        lambda: browser.execute(
+            "return document.getElementById('player').getAttribute('data-queue-state')"
+            " === 'ready' && Boolean(document.getElementById('player').getAttribute('data-session-id'))"
+        ),
+        "active Session before reload",
+    )
+    old_session = browser.execute(
+        "return document.getElementById('player').getAttribute('data-session-id')"
+    )
+    browser.refresh()
+    assert_volume(browser, 42, False)
+    assert old_session.startswith("session-")
+    assert browser.execute(
+        "const player = document.getElementById('player');"
+        "const audio = document.getElementById('player-audio');"
+        "return player.getAttribute('data-session-id') === ''"
+        " && player.getAttribute('data-queue-state') === 'idle'"
+        " && player.getAttribute('data-queue-track-ids') === ''"
+        " && audio.src === ''"
+        " && document.getElementById('player-track').textContent === 'No Track selected';"
+    )
+
     external_resources = browser.execute(
         "return performance.getEntriesByType('resource').map(entry => entry.name)"
         ".filter(name => /^https?:/.test(name) && !name.startsWith(location.origin))"
@@ -644,6 +701,57 @@ def exercise_blocked_storage(browser, base_url):
     assert_volume(browser, 55, True)
     browser.click("#player-mute")
     assert_volume(browser, 55, False)
+
+
+def exercise_blocked_autoplay(browser, base_url, counter):
+    browser.navigate(f"{base_url}mixes")
+    wait_until(
+        lambda: browser.execute("return Boolean(document.querySelector('[data-play-track]'))"),
+        "Candidate Tracks for blocked autoplay",
+    )
+    saves_before = counter.path_count("/api/mix-candidates/save")
+    browser.execute(
+        "const audio = document.getElementById('player-audio');"
+        "window.__nativePlay = audio.play;"
+        "audio.play = function () {"
+        "  return Promise.reject(new DOMException('Blocked for browser test', 'NotAllowedError'));"
+        "};"
+    )
+    browser.click("[data-play-track]")
+    wait_until(
+        lambda: browser.execute(
+            "const player = document.getElementById('player');"
+            "const audio = document.getElementById('player-audio');"
+            "return player.getAttribute('data-queue-state') === 'ready'"
+            " && player.getAttribute('data-playback-state') === 'paused'"
+            " && audio.paused;"
+        ),
+        "autoplay-blocked Candidate playback",
+    )
+    time.sleep(0.3)
+    assert counter.path_count("/api/mix-candidates/save") == saves_before, (
+        "blocked playback must not save a Candidate"
+    )
+
+    # Restore native playback: an explicit user Play is a confirmed playing
+    # boundary and may save.
+    browser.execute(
+        "const audio = document.getElementById('player-audio');"
+        "audio.play = window.__nativePlay;"
+    )
+    browser.click("#player-toggle")
+    wait_until(
+        lambda: browser.execute(
+            "const audio = document.getElementById('player-audio');"
+            "return !audio.paused && audio.currentTime > 0;"
+        ),
+        "explicit playback after autoplay block",
+    )
+    wait_until(
+        lambda: counter.path_count("/api/mix-candidates/save") > saves_before,
+        "Candidate save after confirmed playing",
+    )
+    browser.click("#player-toggle")
 
 
 def main():
@@ -719,13 +827,19 @@ def main():
             browser = Browser(driver_port)
             exercise_volume_browser(browser, base_url, proxy.counter)
             browser.close()
+            browser.close()
             browser = Browser(driver_port, storage_enabled=False)
             exercise_blocked_storage(browser, base_url)
+            browser.close()
+            browser = Browser(driver_port)
+            exercise_blocked_autoplay(browser, base_url, proxy.counter)
             assert music_snapshot(music_dir) == snapshot_before, "Media Files changed"
             print(
-                "browser smoke test passed: active Mix playback and Play Events, volume/mute, "
-                "keyboard, native events, responsive layout, HTMX/reload persistence, "
-                "invalid/blocked storage, no extra audio requests, read-only Media Files"
+                "browser smoke test passed: Candidate saving and local Queue playback, volume/mute, "
+                "keyboard, native events, responsive layout, HTMX Session preservation, "
+                "reload Session destruction with volume persistence, invalid/blocked storage, "
+                "NotAllowedError Candidate safety, no raw Play Events or extra audio requests, "
+                "read-only Media Files"
             )
         except Exception:
             print(f"application log: {temporary_path / 'app.log'}", file=__import__("sys").stderr)
