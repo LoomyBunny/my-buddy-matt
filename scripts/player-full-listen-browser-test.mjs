@@ -443,8 +443,8 @@ try {
   const [a1, a2] = albumTrackIds;
   const albumId = Number(await execute(`return document.querySelector("[data-play-album]").getAttribute("data-album-id");`));
 
-  // Individual Album Track buttons remain Track selections. The complete
-  // post-context ordering is fetched before any audio and appended unchanged.
+  // Individual Track buttons immediately play a one-item Session. No
+  // recommendation request or pre-playback Queue construction is permitted.
   await click(`[data-play-track][data-track-id="${a1}"]`);
   let state = await waitForPlaying("initial Track-only Session");
   assert.equal(state.selectionKind, "track");
@@ -452,24 +452,11 @@ try {
   assert.equal(state.title, "Album A One");
   assert.equal(state.skipDisabled, false);
   assert.equal(state.seekDisabled, false);
-  assert.equal(matchingRequests("/api/recommendations/local").length, 1);
-  const firstRecommendation = matchingRequests("/api/recommendations/local")[0];
-  const firstRecommendationBody = jsonBody(firstRecommendation);
-  const firstRecommendationResponse = jsonBody(firstRecommendation, "responseBody");
-  assert.equal(firstRecommendationBody.selection.kind, "track");
-  assert.equal(firstRecommendationBody.selection.id, a1);
-  assert.equal(firstRecommendationBody.current_track_id, a1);
-  assert.deepEqual(firstRecommendationBody.exclude_track_ids, [a1]);
-  assert.equal(firstRecommendationBody.limit, null);
-  assert.equal(firstRecommendationResponse.exhausted, true);
-  assert.equal(firstRecommendationResponse.returned_count, 3);
-  assert.equal(firstRecommendationResponse.total_matching, 3);
-  const recommendedIds = firstRecommendationResponse.tracks.map((track) => track.id);
-  const initialQueue = [a1, ...recommendedIds];
+  const initialQueue = [a1];
   assert.deepEqual(state.queueIds, initialQueue);
-  assert.equal(new Set(state.queueIds).size, 4);
+  assert.equal(matchingRequests("/api/recommendations/local").length, 0);
   const firstAudio = requests.find((request) => /^\/tracks\/\d+\/audio/.test(request.path));
-  assert.ok(firstRecommendation.index < firstAudio.index, "recommendations must precede playback");
+  assert.ok(firstAudio, "the selected Track audio must be requested immediately");
   const originalSession = state.sessionId;
   const originalPlayback = state.playbackId;
   assert.match(originalSession, /^session-/);

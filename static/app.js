@@ -1147,15 +1147,16 @@
     }
 
     var generation = ++sessionGeneration;
+    var trackOnly = selection.kind === "track";
     var session = {
       id: createPlaybackId("session"),
       selection: { kind: selection.kind, id: Number(selection.id) },
       startingTrackId: context[0].id,
       startingTrackPlaybackId: createPlaybackId("playback"),
       startedAt: new Date().toISOString(),
-      queue: [],
+      queue: trackOnly ? context.slice() : [],
       index: 0,
-      queueState: "building",
+      queueState: trackOnly ? "ready" : "building",
       active: true,
       generation: generation,
     };
@@ -1169,9 +1170,22 @@
     clearError();
     updateThumbnail(currentTrack.albumPlaceholder);
     syncTrackIdentity();
-    setPlaybackState("loading", "Building Playback Queue for " + currentTrack.title + "…");
+    setPlaybackState(
+      "loading",
+      trackOnly
+        ? "Starting " + currentTrack.title
+        : "Building Playback Queue for " + currentTrack.title + "…"
+    );
     syncControls();
     updateProgress(0);
+
+    if (trackOnly) {
+      // A single Track is already the complete Session. Start it in the
+      // original User-action call stack; never wait for recommendations.
+      syncSessionData();
+      loadQueueTrack(0, session.startingTrackPlaybackId, options);
+      return;
+    }
 
     Promise.resolve().then(function () {
       if (!isCurrentSession(session, generation)) {

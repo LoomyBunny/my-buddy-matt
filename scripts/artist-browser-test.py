@@ -385,11 +385,15 @@ def exercise_browser(browser, app, artist_files, data_dir):
     }, semantics
 
     # Start on the persistent Artists navigation link, then use real Tab key
-    # events to reach the search field through the Albums link.
+    # events to reach the search field through the Albums and Credits links.
     browser.execute("document.querySelector('.sidebar-nav a[href=\"/artists\"]').focus();")
     browser.key(TAB)
     assert browser.execute(
         "return document.activeElement === document.querySelector('.sidebar-nav a[href=\"/albums\"]');"
+    )
+    browser.key(TAB)
+    assert browser.execute(
+        "return document.activeElement === document.querySelector('.sidebar-nav a[href=\"/credits\"]');"
     )
     browser.key(TAB)
     wait_until(
