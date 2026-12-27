@@ -129,13 +129,21 @@ async fn prepare_run(
                 .fetch_one(&mut *tx)
                 .await?;
         // Only one current list exists per Track. If another run has overwritten
-        // any of them, an old cursor no longer describes the work that remains.
-        // Preserve scoring/order checkpoints, but replay anchor ownership so an
-        // A -> B -> A input sequence cannot reinstall stale or missing lists.
+        // any processed prefix rows, an old cursor no longer describes the work
+        // that remains. An intervening run with no anchor writes does not invalidate
+        // the prefix, so compare actual ownership rather than resetting on run switch.
         let replay_anchors = if run.status == "completed" {
             owned_lists != run.total_tracks
         } else {
-            state.current_run_id != Some(run.id)
+            let owned_prefix = sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM up_next_lists \
+                 WHERE run_id = ? AND track_id <= ?",
+            )
+            .bind(run.id)
+            .bind(run.last_track_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            owned_prefix != run.completed_tracks
         };
         if run.status == "completed" && !replay_anchors {
             sqlx::query("UPDATE up_next_runs SET reused_tracks = total_tracks WHERE id = ?")
