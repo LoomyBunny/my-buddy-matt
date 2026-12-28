@@ -18,6 +18,7 @@ use tokio_util::io::ReaderStream;
 
 use crate::db::HOST_ROLE;
 use crate::enrichment;
+use crate::feedback;
 use crate::library::{ScanCoordinator, ScanOptions};
 use crate::mixes::{self, MixCache, MixKind, MixWeights};
 use crate::musicbrainz::{self, MusicBrainzService};
@@ -148,6 +149,8 @@ pub fn router(state: Arc<AppState>) -> Router {
             get(album_listening_stats),
         )
         .route("/api/mixes/:id/play-stats", get(mix_play_stats))
+        .route("/feedback", post(feedback::submit_form))
+        .route("/api/feedback", post(feedback::submit_json))
         .route("/api/enrichment/import", post(import_enrichment))
         .route("/mixes", get(mixes_page))
         .route("/mixes/refresh", post(refresh_mixes))

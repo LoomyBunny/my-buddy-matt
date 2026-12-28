@@ -5,9 +5,8 @@
 //! recommendation eligibility. In particular, optional Enrichment, explicit
 //! verification, and listening history remain neutral when absent.
 //!
-//! Integration: export this module from `src/lib.rs` and register
-//! `get(crate::metadata_coverage::page)` at `/metadata` with an
-//! `axum::Extension<SqlitePool>` layer containing `state.pool.clone()`.
+//! The router exposes this report at `/metadata` with the AppState's SQLite
+//! pool supplied through an `axum::Extension` layer.
 
 use anyhow::{Context, Result, anyhow};
 use askama::Template;

@@ -64,7 +64,7 @@ docker compose up -d
 
 ### Daily Mixes and Enrichment
 
-The app generates four daily Mix candidates from local listening history and embedded genres: Popular 30, Popular 90, Deep Cuts, and Discovery. Candidates are ephemeral — nothing is saved until you play a Track, which saves an immutable Mix snapshot.
+The app generates four daily Mix candidates from local listening history and embedded genres: Popular 30, Popular 90, Deep Cuts, and Discovery. Candidates are ephemeral — nothing is saved until you play a Track, which saves an immutable Mix snapshot. Track and Mix pages include persistent Like, Dislike, Not interested, and Exclude Artist controls; feedback changes future Mix and Up Next candidates without altering saved Mixes or listening history, and HTMX submission preserves the active Playback Session.
 
 Optional sonic Enrichment (BPM, key, energy, loudness, genre scores) can be imported from an external Essentia sidecar via `POST /api/enrichment/import`. The sidecar runs outside the container; only pinned model hashes are accepted. See `docs/adr/0006-mix-candidates-optional-essentia-sidecar.md` for the design and `docs/essentia-batch.md` for the explicit, resumable local Album/Track batch pilot. The offline `/metadata` page reports real Library coverage and missing or conflicting metadata without making network requests.
 

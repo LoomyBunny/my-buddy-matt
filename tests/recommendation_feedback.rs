@@ -1169,6 +1169,8 @@ async fn http_form_json_routes_and_server_rendered_controls_work_end_to_end() {
     assert_eq!(track_page.status, 200);
     for control in [
         "action=\"/feedback\"",
+        "hx-post=\"/feedback\"",
+        "hx-target=\"#content\"",
         "value=\"like\"",
         "value=\"dislike\"",
         "value=\"not_interested\"",
@@ -1180,6 +1182,7 @@ async fn http_form_json_routes_and_server_rendered_controls_work_end_to_end() {
     let mixes_page = http_request(app.address, "GET", "/mixes", None, "").await;
     assert_eq!(mixes_page.status, 200);
     assert!(mixes_page.body.contains("action=\"/feedback\""));
+    assert!(mixes_page.body.contains("hx-post=\"/feedback\""));
     assert!(mixes_page.body.contains("value=\"exclude_artist\""));
 
     let form = format!(

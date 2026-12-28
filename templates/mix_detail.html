@@ -36,7 +36,7 @@
       <details class="recommendation-feedback">
         <summary>Recommendation feedback</summary>
         <p>Feedback changes future recommendations, not this immutable saved Mix.</p>
-        <form method="post" action="/feedback">
+        <form method="post" action="/feedback" hx-post="/feedback" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">
           <input type="hidden" name="track_id" value="{{ track.id }}">
           <input type="hidden" name="anchor_track_id" value="{{ track.id }}">
           <input type="hidden" name="context" value="saved-mix:{{ mix.id }}">
@@ -46,7 +46,7 @@
           <button type="submit" name="signal" value="not_interested">Not interested</button>
           <button type="submit" name="signal" value="retract">Clear Track feedback</button>
         </form>
-        <form method="post" action="/feedback">
+        <form method="post" action="/feedback" hx-post="/feedback" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">
           <input type="hidden" name="source_track_id" value="{{ track.id }}">
           <input type="hidden" name="anchor_track_id" value="{{ track.id }}">
           {% match track.primary_artist_id() %}

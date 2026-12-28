@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import subprocess
 import tempfile
 import threading
@@ -285,7 +286,7 @@ def assert_volume(browser, volume, muted):
     assert state["valueText"] == expected_value_text, state
 
 
-def exercise_volume_browser(browser, base_url, counter):
+def exercise_volume_browser(browser, base_url, counter, data_dir):
     browser.navigate(base_url)
     state = browser.volume_state()
     assert_volume(browser, 100, False)
@@ -593,6 +594,77 @@ def exercise_volume_browser(browser, base_url, counter):
     assert len(queue_ids) == 1, queue_ids
     assert counter.path_count("/api/recommendations/local") == 0
     assert counter.path_count("/api/play-events") == 0
+
+    # Recommendation feedback uses HTMX, so it must not reload the document or
+    # destroy the active Session/Queue while the same audio keeps playing.
+    browser.execute(
+        "document.querySelector('.mix-track-list .recommendation-feedback').open = true;"
+        "window.__feedbackContent = document.getElementById('content');"
+        "window.__feedbackPlayer = document.getElementById('player');"
+        "window.__feedbackSession = document.getElementById('player').getAttribute('data-session-id');"
+        "window.__feedbackSrc = document.getElementById('player-audio').src;"
+        "window.__feedbackTrackId = document.querySelector("
+        "'.mix-track-list .recommendation-feedback input[name=track_id]').value;"
+    )
+    feedback_requests = counter.path_count("/feedback")
+    browser.execute(
+        "document.querySelector("
+        "'.mix-track-list .recommendation-feedback button[value=like]')"
+        ".scrollIntoView({block: 'center'});"
+    )
+    browser.click(".mix-track-list .recommendation-feedback button[value='like']")
+    wait_until(
+        lambda: counter.path_count("/feedback") > feedback_requests
+        and browser.execute(
+            "return window.__feedbackContent !== document.getElementById('content')"
+        ),
+        "HTMX recommendation feedback swap",
+    )
+    assert browser.execute(
+        "const player = document.getElementById('player');"
+        "return window.__feedbackPlayer === player"
+        " && window.__feedbackSession === player.getAttribute('data-session-id')"
+        " && window.__feedbackSrc === document.getElementById('player-audio').src"
+        " && !document.getElementById('player-audio').paused;"
+    ), "feedback replaced the player or interrupted playback"
+    with sqlite3.connect(data_dir / "app.db") as connection:
+        signal = connection.execute(
+            "SELECT signal FROM recommendation_feedback WHERE track_id = ?",
+            (browser.execute("return window.__feedbackTrackId"),),
+        ).fetchone()
+    assert signal == ("like",), signal
+
+    browser.execute(
+        "document.querySelector('.mix-track-list .recommendation-feedback').open = true;"
+        "window.__feedbackContent = document.getElementById('content');"
+    )
+    feedback_requests = counter.path_count("/feedback")
+    browser.execute(
+        "document.querySelector("
+        "'.mix-track-list .recommendation-feedback button[value=retract]')"
+        ".scrollIntoView({block: 'center'});"
+    )
+    browser.click(".mix-track-list .recommendation-feedback button[value='retract']")
+    wait_until(
+        lambda: counter.path_count("/feedback") > feedback_requests
+        and browser.execute(
+            "return window.__feedbackContent !== document.getElementById('content')"
+        ),
+        "HTMX recommendation feedback retraction",
+    )
+    assert browser.execute(
+        "return window.__feedbackPlayer === document.getElementById('player')"
+        " && window.__feedbackSession === document.getElementById('player').getAttribute('data-session-id')"
+        " && window.__feedbackSrc === document.getElementById('player-audio').src"
+        " && !document.getElementById('player-audio').paused;"
+    ), "feedback retraction replaced the player or interrupted playback"
+    with sqlite3.connect(data_dir / "app.db") as connection:
+        remaining = connection.execute(
+            "SELECT COUNT(*) FROM recommendation_feedback WHERE track_id = ?",
+            (browser.execute("return window.__feedbackTrackId"),),
+        ).fetchone()[0]
+    assert remaining == 0, remaining
+
     first_time = browser.volume_state()["currentTime"]
     wait_until(
         lambda: browser.volume_state()["currentTime"] != first_time,
@@ -827,7 +899,7 @@ def main():
             )
 
             browser = Browser(driver_port)
-            exercise_volume_browser(browser, base_url, proxy.counter)
+            exercise_volume_browser(browser, base_url, proxy.counter, data_dir)
             browser.close()
             browser.close()
             browser = Browser(driver_port, storage_enabled=False)
@@ -839,7 +911,8 @@ def main():
             print(
                 "browser smoke test passed: Candidate saving and Track-only playback, volume/mute, "
                 "keyboard, native events, responsive layout, HTMX Session preservation, "
-                "reload Session destruction with volume persistence, invalid/blocked storage, "
+                "feedback without playback interruption, reload Session destruction with volume persistence, "
+                "invalid/blocked storage, "
                 "NotAllowedError Candidate safety, no raw Play Events or extra audio requests, "
                 "read-only Media Files"
             )
