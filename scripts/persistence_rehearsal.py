@@ -727,6 +727,30 @@ def fixture_drill(args: argparse.Namespace, drill: Drill) -> None:
     if len(buttons) < 7:
         raise RehearsalError(f"expected seven playable fixture Tracks: {buttons}")
     track_ids = sorted({int(button["data-track-id"]) for button in buttons})
+    # Save the Candidate before revision-changing Full Listen/Enrichment writes,
+    # matching confirmed playback.
+    mix_button = next(button for button in buttons if button.get("data-mix-generation-key"))
+    mix_track_id = int(mix_button["data-track-id"])
+    mix_duration = int(mix_button["data-track-duration-ms"])
+    generation_key = mix_button["data-mix-generation-key"]
+    saved = request_json(
+        base,
+        "/api/mix-candidates/save",
+        "POST",
+        {"generation_key": generation_key, "track_id": mix_track_id},
+        201,
+    )
+    mix_id = saved["mix_id"]
+    retry = request_json(
+        base,
+        "/api/mix-candidates/save",
+        "POST",
+        {"generation_key": generation_key, "track_id": mix_track_id},
+        200,
+    )
+    if retry["mix_id"] != mix_id or retry.get("created") is not False:
+        raise RehearsalError(f"saved Mix retry was not idempotent: {retry}")
+
     first_button = next(button for button in buttons if int(button["data-track-id"]) == track_ids[0])
     track_id = int(first_button["data-track-id"])
     duration = int(first_button["data-track-duration-ms"])
@@ -767,27 +791,6 @@ def fixture_drill(args: argparse.Namespace, drill: Drill) -> None:
         201,
     )
 
-    mix_button = next(button for button in play_buttons(page(base, "/mixes")) if button.get("data-mix-generation-key"))
-    mix_track_id = int(mix_button["data-track-id"])
-    mix_duration = int(mix_button["data-track-duration-ms"])
-    generation_key = mix_button["data-mix-generation-key"]
-    saved = request_json(
-        base,
-        "/api/mix-candidates/save",
-        "POST",
-        {"generation_key": generation_key, "track_id": mix_track_id},
-        201,
-    )
-    mix_id = saved["mix_id"]
-    retry = request_json(
-        base,
-        "/api/mix-candidates/save",
-        "POST",
-        {"generation_key": generation_key, "track_id": mix_track_id},
-        200,
-    )
-    if retry["mix_id"] != mix_id or retry.get("created") is not False:
-        raise RehearsalError(f"saved Mix retry was not idempotent: {retry}")
     mix_listen = full_listen(
         base,
         "fixture-mix-session",
