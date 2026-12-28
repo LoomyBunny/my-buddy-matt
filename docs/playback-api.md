@@ -1,6 +1,6 @@
-# Playback Session, Full Listen, Recent, and local recommendation API
+# Playback Session, Full Listen, Recent, prepared Up Next, and local recommendation API
 
-This is the contract consumed by the player (#15) and Recent/dashboard (#16). The domain invariants are defined in `GLOSSARY.md` and `docs/adr/0007-session-scoped-full-listens-and-fixed-auto-play.md`.
+This is the contract consumed by the player (#15 and #21) and Recent/dashboard (#16). The domain invariants are defined in `GLOSSARY.md` and `docs/adr/0007-session-scoped-full-listens-and-fixed-auto-play.md`.
 
 All routes currently act as the default Host User. Timestamps in requests are RFC 3339; the API normalizes them to UTC with millisecond precision (for example, `2026-12-25T10:00:00.000Z`). Client-generated Session and Track Playback IDs must contain 1–128 ASCII letters, digits, `-`, `_`, `.`, or `:`.
 
@@ -193,7 +193,7 @@ A missing Track returns `404`. An existing Track returns `200` with one of four 
 }
 ```
 
-`provenance` describes the stored list; `current_provenance` describes the current run and input revision. They differ for stale data. One SQLite read snapshot covers state, provenance, and candidates, so a concurrent rescan cannot mix rows from different runs. The read performs only prepared-header/item SELECTs and never invokes ranking. Application write transactions use `BEGIN IMMEDIATE` to prevent deferred read-to-write snapshot upgrades during concurrent preparation. The anchor is excluded at preparation time and storage enforces candidate uniqueness. Album/Mix/already-queued exclusions are applied as a stable filter by the playback consumer (#21), without reordering the remaining stored candidates.
+`provenance` describes the stored list; `current_provenance` describes the current run and input revision. They differ for stale data. One SQLite read snapshot covers state, provenance, and candidates, so a concurrent rescan cannot mix rows from different runs. The read performs only prepared-header/item SELECTs and never invokes ranking. Application write transactions use `BEGIN IMMEDIATE` to prevent deferred read-to-write snapshot upgrades during concurrent preparation. The anchor is excluded at preparation time and storage enforces candidate uniqueness. Album/Mix/already-queued exclusions are applied as a stable filter by the playback consumer, without reordering the remaining stored candidates.
 
 ### Processing status and validity
 
@@ -208,6 +208,8 @@ The scanner generation is a deterministic hash of the Library projection used by
 `local-up-next-v2` persists a top-eight local genre profile and genre/history base scores in keyset batches. The worker materializes the global `(base_score DESC, Track ID ASC)` order in keyset batches too, checkpointing its score/Track cursor and position after every batch. Anchor batches then use only global positions `0..=candidate_limit` in a set-based join, excluding the anchor and shifting later positions down when necessary; there is no full-Library Rust snapshot, per-anchor greedy rescan, or per-anchor window query. This global base ordering is deliberately versioned separately from `local-mix-v1`, which applies request-specific exclusions and anchored sonic/diversity transitions. Generation hashing is also keyset-batched. Scoring, ordering, and anchor cursors persist independently, so restart resumes all three phases without recomputing completed batches. Each scan/preparation attempt has a random worker token checked before run installation and by every fence, progress, and failure write; older overlapping attempts cannot adopt a newer cursor, double-count work, or fail a newer run. Completed-run read validity does not require token equality, so unchanged scans can reuse completed work only while every current list belongs to that run. Reinstalling an older A run after an intervening B run replays any overwritten anchor ownership from the persistent scoring/order checkpoints rather than trusting A's obsolete anchor cursor. Anchor queries use forced batch-first join order to avoid quadratic SQLite plans. The default candidate limit is 25 and the default batch size is 256. Tests can bound them with `MY_BUDDY_MATT_TEST_UP_NEXT_CANDIDATE_LIMIT` and `MY_BUDDY_MATT_TEST_UP_NEXT_BATCH_SIZE`; `MY_BUDDY_MATT_TEST_UP_NEXT_DELAY_MS` and `MY_BUDDY_MATT_TEST_UP_NEXT_GATE_DIR` provide deterministic restart coverage, with `scoring-` and `order-` marking those phases separately from anchor gates.
 
 ## Stateless local recommendations
+
+This endpoint remains separate from prepared Up Next and is not used to construct player Queues (#21).
 
 ```http
 POST /api/recommendations/local
@@ -264,12 +266,12 @@ The response is:
 
 The `local-mix-v1` profile uses only local SQLite state: the existing all-time Full Listen genre profile, all-time Full Listen count/recency, configured genre/history/sonic/diversity weights, and greedy adjacent sonic transitions with Artist/Album penalties. The current Track anchors the first transition. Recency is evaluated at UTC midnight on `ranking_date`, and Track ID is the deterministic tie-breaker, so identical local state and configuration produce identical ordering and scores throughout that UTC day. The endpoint performs no outbound calls and writes no Session, Full Listen, Candidate, or Queue state.
 
-### Fixed client-held Queue procedure for #15
+### Fixed client-held Queue procedure for #21
 
-This remains the current player contract until #21. That ticket replaces the recommendation request in step 2 with the prepared Up Next read above and retains the immediate fallback for pending/stale data.
-
-1. At manual Session start, form the selected Track, ordered Album, or saved Mix context on the client.
-2. Call this endpoint once with the manual selection, starting/current Track, all context/already-queued Track IDs in `exclude_track_ids`, and `limit: null` to retrieve the complete post-context ordering.
-3. Append that response unchanged after the context. Do not call recommendations again after later Full Listens and do not lazily re-rank or replace Tracks. Stop at the end of the fixed client-held Queue; an empty/exhausted response means there are no more eligible Tracks.
+1. At manual Session start, synchronously capture and stably de-duplicate the selected Track, ordered Album, or saved Mix context. Start the first Track's `src`/`load`/`play` in the original User-action call stack with that context as the immediate Queue. Individual Track controls, including Candidate and saved-Mix Track buttons and Replay, always supply a one-Track context; only dedicated Album/Mix controls supply their full ordered context.
+2. After selected playback is dispatched, make one `GET /api/tracks/{starting_track_id}/up-next` read for that manual Session. The player does not call `/api/recommendations/local`, rank Tracks, or construct a stateless recommendation ordering. The player's `data-up-next-state` is `loading` while this initial read is outstanding.
+3. For a valid `ready` response with the matching anchor, stably filter the anchor, all selected-context and already-queued Track IDs (including skipped Tracks), and candidate duplicates. Append the remaining candidates in stored order without reloading the current Track or reordering existing entries, then set `data-up-next-state` to `ready`. A ready empty array is valid. Responses belonging to a newer, exhausted, or otherwise inactive Session are ignored.
+4. Missing, pending, unavailable, stale, malformed, and failed reads set `data-up-next-state` to `fallback` and retain the already-playing context: one Track for an individual selection, or only the existing Album/Mix context for a dedicated selection. There is no ranking fallback, request retry loop, or exhaustion refill; refill is separately scoped to #22.
+5. Skips, auto-play, HTMX navigation, and Full Listens do not issue more prepared/recommendation reads or reorder existing Queue entries. Full Listens may make future prepared reads stale, but do not mutate the active Queue. Replay starts a fresh manual Track Session and may make one new prepared read; a full browser reload ends the Session.
 
 The server deliberately does not store this active Queue.

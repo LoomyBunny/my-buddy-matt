@@ -473,6 +473,7 @@
     setPlayerData("queue-exhausted", activeSession && activeSession.queueState === "exhausted"
       ? "true"
       : "false");
+    setPlayerData("up-next-state", activeSession ? activeSession.upNextState : "");
     setPlayerData("listened-ms", currentTrackPlayback
       ? String(currentTrackPlayback.listenedMs)
       : "0");
@@ -568,8 +569,8 @@
       return;
     }
     // A playing event with live, ready media is the first confirmed playback.
-    // Queue preparation, blocked play promises, and missing/failed audio never
-    // reach this boundary and therefore cannot save an ephemeral Candidate.
+    // Incomplete Session setup, blocked play promises, and missing/failed audio
+    // never reach this boundary and therefore cannot save an ephemeral Candidate.
     playback.mixSaveRequested = true;
     saveMixCandidate(playback.mixGenerationKey, playback.trackId).catch(function () {
       if (currentTrackPlayback === playback) {
@@ -1013,7 +1014,7 @@
     };
   }
 
-  function trackFromRecommendation(track) {
+  function trackFromPreparedCandidate(track) {
     return {
       id: Number(track.id),
       url: track.audio_url,
@@ -1057,6 +1058,7 @@
       activeSession.active = false;
       activeSession.queue = [];
       activeSession.queueState = queueState;
+      activeSession.upNextState = "closed";
     }
     // Exhaustion is a hard playback boundary for both natural ends and
     // explicit skips. In particular, skipping the final Track must not leave
@@ -1128,6 +1130,69 @@
     syncControls();
   }
 
+  function finishPreparedQueue(session, generation, anchorTrackId, response) {
+    if (!isCurrentSession(session, generation) || !session.active ||
+        session.queueState !== "ready") {
+      return;
+    }
+    if (!response || Number(response.anchor_track_id) !== anchorTrackId ||
+        response.status !== "ready" || !Array.isArray(response.candidates)) {
+      session.upNextState = "fallback";
+      syncSessionData();
+      return;
+    }
+
+    var candidates;
+    try {
+      // Convert the complete response before changing the Queue so malformed
+      // data cannot leave a partially appended prepared prefix.
+      candidates = response.candidates.map(trackFromPreparedCandidate);
+    } catch (error) {
+      session.upNextState = "fallback";
+      syncSessionData();
+      return;
+    }
+
+    // Prepared order is authoritative. Filter the anchor, selected context,
+    // every already-queued Track (including skipped Tracks), and duplicates
+    // without sorting or otherwise reordering the remaining candidates.
+    var queued = Object.create(null);
+    session.queue.forEach(function (track) {
+      queued[track.id] = true;
+    });
+    queued[anchorTrackId] = true;
+    candidates.forEach(function (track) {
+      if (!validTrack(track) || queued[track.id]) {
+        return;
+      }
+      queued[track.id] = true;
+      session.queue.push(track);
+    });
+    session.upNextState = "ready";
+    syncSessionData();
+  }
+
+  function readPreparedUpNext(session, generation, anchorTrackId) {
+    var path = "/api/tracks/" + encodeURIComponent(anchorTrackId) + "/up-next";
+    fetch(path, { headers: { "Accept": "application/json" } }).then(function (response) {
+      if (!response.ok) {
+        throw new Error("Prepared Up Next returned HTTP " + response.status);
+      }
+      return response.json();
+    }).then(function (response) {
+      finishPreparedQueue(session, generation, anchorTrackId, response);
+    }).catch(function () {
+      if (!isCurrentSession(session, generation) || !session.active ||
+          session.queueState !== "ready") {
+        return;
+      }
+      // Missing, stale, pending, unavailable, malformed, and failed reads all
+      // retain the immediate context-only fallback. Never rank on the click path.
+      session.upNextState = "fallback";
+      syncSessionData();
+    });
+  }
+
   function beginManualSession(selection, context, options) {
     context = uniqueTracks(context);
     if (context.length === 0) {
@@ -1147,16 +1212,16 @@
     }
 
     var generation = ++sessionGeneration;
-    var trackOnly = selection.kind === "track";
     var session = {
       id: createPlaybackId("session"),
       selection: { kind: selection.kind, id: Number(selection.id) },
       startingTrackId: context[0].id,
       startingTrackPlaybackId: createPlaybackId("playback"),
       startedAt: new Date().toISOString(),
-      queue: trackOnly ? context.slice() : [],
+      queue: context.slice(),
       index: 0,
-      queueState: trackOnly ? "ready" : "building",
+      queueState: "ready",
+      upNextState: "loading",
       active: true,
       generation: generation,
     };
@@ -1170,65 +1235,16 @@
     clearError();
     updateThumbnail(currentTrack.albumPlaceholder);
     syncTrackIdentity();
-    setPlaybackState(
-      "loading",
-      trackOnly
-        ? "Starting " + currentTrack.title
-        : "Building Playback Queue for " + currentTrack.title + "…"
-    );
+    setPlaybackState("loading", "Starting " + currentTrack.title);
     syncControls();
     updateProgress(0);
 
-    if (trackOnly) {
-      // A single Track is already the complete Session. Start it in the
-      // original User-action call stack; never wait for recommendations.
-      syncSessionData();
-      loadQueueTrack(0, session.startingTrackPlaybackId, options);
-      return;
-    }
-
-    Promise.resolve().then(function () {
-      if (!isCurrentSession(session, generation)) {
-        return null;
-      }
-      var request = {
-        selection: session.selection,
-        current_track_id: session.startingTrackId,
-        exclude_track_ids: context.map(function (track) { return track.id; }),
-        limit: null,
-      };
-      return fetch("/api/recommendations/local", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(request),
-      }).then(function (response) {
-        return response.json().then(function (body) {
-          if (!response.ok) {
-            throw new Error("Local recommendations returned HTTP " + response.status);
-          }
-          return body;
-        });
-      });
-    }).then(function (response) {
-      if (!response || !isCurrentSession(session, generation)) {
-        return;
-      }
-      if (!Array.isArray(response.tracks)) {
-        throw new Error("Local recommendations returned no Track ordering");
-      }
-      var recommended = response.tracks.map(trackFromRecommendation);
-      session.queue = uniqueTracks(context.concat(recommended));
-      session.queueState = "ready";
-      syncSessionData();
-      loadQueueTrack(0, session.startingTrackPlaybackId, options);
-    }).catch(function (error) {
-      if (!isCurrentSession(session, generation)) {
-        return;
-      }
-      showError("Could not build the Playback Queue: " + error.message);
-      finishSession("error");
-      syncControls();
-    });
+    // Every selection starts its existing context in the original User-action
+    // call stack. The prepared read may complete the Queue later, but audio and
+    // the context-only fallback never wait for it.
+    syncSessionData();
+    loadQueueTrack(0, session.startingTrackPlaybackId, options);
+    readPreparedUpNext(session, generation, session.startingTrackId);
   }
 
   document.addEventListener("click", function (event) {
@@ -1303,7 +1319,7 @@
         return;
       }
       // Track Skips are deliberately not submitted. Advancing retains the
-      // Session and its fixed Queue, just like a natural media end.
+      // Session and its current Queue, just like a natural media end.
       advanceQueue();
     });
   }

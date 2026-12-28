@@ -3805,8 +3805,11 @@ fn artist_grid_and_headers_render_deterministic_placeholders_and_player_metadata
 
     let javascript = app.get("/static/app.js");
     assert!(javascript.body.contains("data-album-placeholder"));
-    assert!(javascript.body.contains("/api/recommendations/local"));
-    assert!(javascript.body.contains("limit: null"));
+    assert!(javascript.body.contains("/up-next"));
+    assert!(
+        !javascript.body.contains("/api/recommendations/local"),
+        "the player must read prepared Up Next data instead of ranking on a click"
+    );
     assert!(javascript.body.contains("/full-listen"));
     assert!(javascript.body.contains("/api/mix-candidates/save"));
     assert!(
