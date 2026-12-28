@@ -84,6 +84,49 @@ def music_snapshot(music_dir):
     )
 
 
+def make_music_fixture(ffmpeg, destination):
+    """Create enough real audio for feedback checks without natural exhaustion."""
+    subprocess.run(
+        [
+            ffmpeg,
+            "-v",
+            "error",
+            "-y",
+            "-stream_loop",
+            "120",
+            "-i",
+            str(ROOT / "tests/fixtures/track.flac"),
+            "-t",
+            "60",
+            "-map",
+            "0:a:0",
+            "-c:a",
+            "flac",
+            "-map_metadata",
+            "-1",
+            "-metadata",
+            "title=Title flac",
+            "-metadata",
+            "artist=Artist flac",
+            "-metadata",
+            "album=Album flac",
+            "-metadata",
+            "album_artist=Album Artist flac",
+            "-metadata",
+            "track=2",
+            "-metadata",
+            "disc=1",
+            "-metadata",
+            "date=2024",
+            "-metadata",
+            "genre=Genre flac",
+            str(destination),
+        ],
+        cwd=ROOT,
+        check=True,
+    )
+
+
 class RequestCounter:
     def __init__(self):
         self.lock = threading.Lock()
@@ -836,8 +879,9 @@ def main():
         raise RuntimeError(f"application binary does not exist: {binary}")
     geckodriver = shutil.which("geckodriver")
     firefox = shutil.which("firefox")
-    if not geckodriver or not firefox:
-        raise RuntimeError("Firefox and geckodriver are required")
+    ffmpeg = os.environ.get("FFMPEG") or shutil.which("ffmpeg")
+    if not geckodriver or not firefox or not ffmpeg:
+        raise RuntimeError("Firefox, geckodriver, and ffmpeg are required (set FFMPEG to override)")
 
     with tempfile.TemporaryDirectory(prefix="my-buddy-matt-browser-") as temporary:
         temporary_path = Path(temporary)
@@ -845,7 +889,7 @@ def main():
         data_dir = temporary_path / "data"
         music_dir.mkdir()
         data_dir.mkdir()
-        shutil.copyfile(ROOT / "tests/fixtures/track.flac", music_dir / "song.flac")
+        make_music_fixture(ffmpeg, music_dir / "song.flac")
         snapshot_before = music_snapshot(music_dir)
 
         app_port = free_port()

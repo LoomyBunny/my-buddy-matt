@@ -167,7 +167,7 @@ SKIP_BUILD=1 IMAGE=ghcr.io/loomybunny/my-buddy-matt:latest ./scripts/container-s
 
 ### Browser smoke test
 
-With Firefox and geckodriver installed, this boots the real app and checks the
+With Firefox, geckodriver, and ffmpeg installed, this boots the real app and checks the
 persistent volume/mute controls in headless Firefox. It covers Candidate saving
 and local Queue playback, keyboard input, native volume events, narrow layouts,
 HTMX Session preservation, full-reload Session destruction with volume
@@ -180,7 +180,8 @@ reuse an existing build.
 python3 scripts/browser-smoke-test.py
 ```
 
-Set `BIN=/path/to/my-buddy-matt` to test a different binary.
+Set `BIN=/path/to/my-buddy-matt` to test a different binary and `FFMPEG` to
+override the executable used to create the disposable 60-second FLAC fixture.
 
 ### Artist browser acceptance test
 
