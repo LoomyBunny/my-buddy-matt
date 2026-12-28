@@ -1,0 +1,22 @@
+{
+  "schema_version": "my-buddy-matt/essentia-evaluation-decision-v1",
+  "status": "PENDING",
+  "acceptance_threshold": {
+    "status": "PENDING",
+    "primary_signal": "explicit_feedback",
+    "criteria": [],
+    "rationale": null
+  },
+  "pre_registration": {
+    "registered_by": null,
+    "registered_at": null,
+    "results_seen": false
+  },
+  "go_no_go": {
+    "status": "PENDING",
+    "decision": null,
+    "recorded_by": null,
+    "recorded_at": null,
+    "rationale": null
+  }
+}

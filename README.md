@@ -94,7 +94,12 @@ Integration tests in `tests/app_shell.rs` boot the real binary against temporary
 music and data directories and exercise it through HTTP. `tests/musicbrainz_pilot.rs`
 boots the real router with injected mock MusicBrainz transports and a fake clock;
 its format, throttling, retry, versioned-cache, licensing, and offline tests make
-no real outbound provider calls.
+no real outbound provider calls. Focused exhaustion-refill coverage uses real
+scanned fixture Libraries and disposable databases under `/tmp/opencode`:
+
+```sh
+cargo test --locked --test up_next_refill
+```
 
 The prepared-Up-Next acceptance test also builds the documented production shape
 (58,566 logical Tracks and 118,478 Media Files) from real tagged fixtures, then
@@ -113,16 +118,33 @@ fixture-derived Ogg audio. It uses no npm packages:
 
 ```sh
 cargo build --locked
+node scripts/player-up-next-browser-test.mjs
+node scripts/player-up-next-refill-browser-test.mjs
+UP_NEXT_REFILL_REAL_ROUTE=1 node scripts/player-up-next-refill-browser-test.mjs
 node scripts/player-status-browser-test.mjs
 node scripts/player-full-listen-browser-test.mjs
 ```
 
-The focused Full Listen suite also uses a local observing proxy to verify
-accumulated listening, identical-retry idempotency, fixed Album/Mix/Track
-Queues, explicit skips, exhaustion, and Session lifetime boundaries.
+The prepared-Up-Next suite uses a local observing proxy to prove synchronous
+selected-Track playback, real prepared Queue ordering/filtering for every
+player control, immediate missing/stale fallback, no click-path ranking, and
+unchanged Full Listen/Recent behavior. The focused refill suite holds and
+releases local refill responses to prove no pre-exhaustion work, one shared
+append-only refill per Session, cancellation, and visible non-retrying failure.
+Its `UP_NEXT_REFILL_REAL_ROUTE=1` mode forwards refill requests to the real HTTP
+route and verifies the persisted batch while retaining the player assertions.
+`tests/up_next_refill.rs` covers the transactional service/handler, restart
+reuse, and history preservation. The focused Full Listen suite explicitly
+forces stale prepared reads to verify accumulated listening, identical-retry
+idempotency, context-only Album/Mix/Track fallback Queues, explicit skips,
+exhaustion, and Session lifetime boundaries.
 
 Set `BIN`, `FIREFOX` (an absolute executable path), `GECKODRIVER`, or `FFMPEG`
 to override the default tool locations.
+
+See [Persistence and deployment](docs/persistence-deployment.md) for the required
+named-volume, backup, migration, verification, restore, and rollback gate,
+including Metadata Corrections and prepared Up Next refill continuations.
 
 See [Container build caching](docs/container-builds.md) for fast incremental
 Docker builds, optional BuildKit cache mounts, and the repeatable cache
@@ -145,7 +167,7 @@ SKIP_BUILD=1 IMAGE=ghcr.io/loomybunny/my-buddy-matt:latest ./scripts/container-s
 
 ### Browser smoke test
 
-With Firefox and geckodriver installed, this boots the real app and checks the
+With Firefox, geckodriver, and ffmpeg installed, this boots the real app and checks the
 persistent volume/mute controls in headless Firefox. It covers Candidate saving
 and local Queue playback, keyboard input, native volume events, narrow layouts,
 HTMX Session preservation, full-reload Session destruction with volume
@@ -158,7 +180,8 @@ reuse an existing build.
 python3 scripts/browser-smoke-test.py
 ```
 
-Set `BIN=/path/to/my-buddy-matt` to test a different binary.
+Set `BIN=/path/to/my-buddy-matt` to test a different binary and `FFMPEG` to
+override the executable used to create the disposable 60-second FLAC fixture.
 
 ### Artist browser acceptance test
 

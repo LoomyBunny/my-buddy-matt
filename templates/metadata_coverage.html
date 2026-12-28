@@ -11,6 +11,7 @@
   <p role="status">No available logical Tracks are present. Percentages are not applicable rather than 0% quality.</p>
   {% endif %}
   <p>Coverage describes <strong>presence, not quality or recommendation eligibility</strong>. Missing, pending, stale, rejected, unverified, and unlistened data remains visible as unknown/not present; it is not treated as zero-quality or as an exclusion.</p>
+  <p>Corrected coverage uses the per-User <strong>{{ report.correction_policy }}</strong> overlay. Original Tags and conflicts remain visible as provenance. Core display corrections never re-key Track Identity; identifier corrections remain advisory; Enrichment notes never replace sonic data. Use <strong>Review / correct</strong> on any Track for the explicit offline workflow.</p>
 
   <table class="metadata-coverage-summary">
     <thead><tr><th scope="col">Coverage</th><th scope="col">Covered / available</th><th scope="col">Percentage</th><th scope="col">Not covered</th><th scope="col">Bounded detail</th></tr></thead>
@@ -30,11 +31,14 @@
   <section class="metadata-provenance">
     <h3>Provenance and conflicts</h3>
     <dl>
+      <dt>Tracks with active per-User corrections</dt><dd>{{ report.provenance.corrected_tracks }} — review individual Tracks below</dd>
+      <dt>Tracks with retained core Tag identity diagnostics</dt><dd>{{ report.provenance.core_diagnostic_tracks }} — <a href="/metadata?issue=core#details">review</a></dd>
+      <dt>Tracks with conflicting normalized genre sequences</dt><dd>{{ report.provenance.genre_conflict_tracks }} — <a href="/metadata?issue=genres#details">review</a></dd>
       <dt>Tracks with stale sonic Enrichment</dt><dd>{{ report.provenance.stale_enrichment }} — <a href="/metadata?issue=enrichment#details">review</a></dd>
       <dt>Tracks with pending identifier imports</dt><dd>{{ report.provenance.identifier_import_pending }} — <a href="/metadata?issue=identifiers#details">review</a></dd>
       <dt>Tracks with incomplete identifier imports</dt><dd>{{ report.provenance.identifier_import_incomplete }} — <a href="/metadata?issue=identifiers#details">review</a></dd>
       <dt>Tracks with invalid current identifier observations</dt><dd>{{ report.provenance.invalid_identifier_tracks }} — <a href="/metadata?issue=conflicts#details">review</a></dd>
-      <dt>Tracks with conflicting current Track-level declarations</dt><dd>{{ report.provenance.identifier_conflict_tracks }} — <a href="/metadata?issue=conflicts#details">review</a></dd>
+      <dt>Tracks with conflicting effective / original Track-level declarations</dt><dd>{{ report.provenance.identifier_conflict_tracks }} / {{ report.provenance.original_identifier_conflict_tracks }} — <a href="/metadata?issue=conflicts#details">review</a></dd>
       <dt>Tracks with candidate / rejected / conflict verification state</dt><dd>{{ report.provenance.verification_candidate_tracks }} / {{ report.provenance.verification_rejected_tracks }} / {{ report.provenance.verification_conflict_tracks }} — <a href="/metadata?issue=verification#details">review</a></dd>
     </dl>
     <p>Only complete current identifier imports contribute declarations. Pending/incomplete observations are quarantined, not counted as valid or as current conflicts. A Track can have valid declaration coverage and still have a conflict; both facts are shown. Conflict indicators cover current Track-level values and ordered Artist sequences; each Album's MusicBrainz page retains the full values and Album-level checks.</p>
@@ -62,6 +66,7 @@
             {% if !row.artist_names.is_empty() %}<br>{{ row.artist_names }}{% if row.artist_credit_count > 6 %} … ({{ row.artist_credit_count }} credits; first 6 shown){% endif %}{% endif %}
             <br><a href="/albums/{{ row.album_id }}">{{ row.album_title }}</a> · <a href="/albums/{{ row.album_id }}/musicbrainz">MusicBrainz evidence</a>
             <br><code>{{ row.preferred_path }}</code>
+            <br><a href="/metadata/corrections/{{ row.id }}">Review / correct</a>
           </td>
           <td>
             {% if row.metadata_notes.is_empty() %}Core/genre/identifier coverage is present; see the other states in this row.{% else %}
@@ -76,7 +81,7 @@
       </tbody>
     </table>
     {% endif %}
-    <p>Details use keyset pagination rather than loading the Library into Rust. Artist display is limited to 6 credits and invalid-identifier examples to 3 per listed Track; the complete evidence remains available through the Track and Album links.</p>
+    <p>Details use keyset pagination rather than loading the Library into Rust. Artist display is limited to 6 credits and invalid-identifier examples to 3 per listed Track; the complete evidence remains available through the Track, Album, and correction-review links. Genre conflicts compare normalized sequences across current Media Files and are review signals, not automatic errors.</p>
   </section>
 </section>
 {% endblock %}

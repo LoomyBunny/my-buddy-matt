@@ -9,11 +9,13 @@ use axum::{Form, Json};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use sqlx::{FromRow, Sqlite, SqlitePool, Transaction};
+use sqlx::{FromRow, Sqlite, SqliteConnection, SqlitePool, Transaction};
 
-use crate::library::normalize_component;
+use crate::metadata_coverage::corrections;
 use crate::mixes::MixCache;
 use crate::up_next;
+
+pub(crate) const MAX_RANKING_INPUT_ATTEMPTS: usize = 3;
 
 pub const FEEDBACK_SCHEMA_VERSION: i64 = 1;
 pub const FEEDBACK_RANKER_VERSION: &str = "explicit-feedback-v1";
@@ -600,8 +602,8 @@ pub async fn artist_feedback(
         .map_err(|error| internal(error, "failed to load Artist feedback"))
 }
 
-pub async fn load_profile(
-    pool: &SqlitePool,
+async fn load_profile_conn(
+    connection: &mut SqliteConnection,
     user_id: i64,
 ) -> Result<FeedbackProfile, FeedbackError> {
     let rows = sqlx::query_as::<_, (Option<i64>, Option<i64>, String)>(
@@ -609,7 +611,7 @@ pub async fn load_profile(
          WHERE user_id = ? ORDER BY signal, track_id, artist_id, id",
     )
     .bind(user_id)
-    .fetch_all(pool)
+    .fetch_all(&mut *connection)
     .await
     .map_err(|error| internal(error, "failed to load recommendation feedback profile"))?;
     let mut profile = FeedbackProfile::default();
@@ -651,7 +653,7 @@ pub async fn load_profile(
          ORDER BY f.track_id, ta.position, ta.artist_id",
     )
     .bind(user_id)
-    .fetch_all(pool)
+    .fetch_all(&mut *connection)
     .await
     .map_err(|error| internal(error, "failed to load liked Track Artists"))?;
     let mut artists_by_track = profile
@@ -681,48 +683,45 @@ pub async fn load_profile(
         }
     }
 
-    let genre_rows = sqlx::query_as::<_, (i64, Option<String>, Option<String>)>(
-        "SELECT f.track_id, g.normalized_value, t.genre \
-         FROM recommendation_feedback f \
-         JOIN tracks t ON t.id = f.track_id \
-         LEFT JOIN track_genres g ON g.track_id = f.track_id \
-           AND g.normalized_value <> 'unknown' \
-         WHERE f.user_id = ? AND f.signal = 'like' \
-         ORDER BY f.track_id, g.normalized_value",
-    )
-    .bind(user_id)
-    .fetch_all(pool)
-    .await
-    .map_err(|error| internal(error, "failed to load liked Track genres"))?;
-    let mut genres_by_track = profile
-        .liked_track_ids
-        .iter()
-        .map(|track_id| (*track_id, BTreeSet::new()))
-        .collect::<BTreeMap<_, BTreeSet<String>>>();
-    let mut legacy_genres = BTreeMap::new();
-    for (track_id, genre, legacy_genre) in genre_rows {
-        if let Some(genre) = genre {
-            genres_by_track.entry(track_id).or_default().insert(genre);
-        }
-        if let Some(legacy_genre) = legacy_genre {
-            legacy_genres.insert(track_id, legacy_genre);
-        }
-    }
-    for (track_id, legacy_genre) in legacy_genres {
-        let genres = genres_by_track.entry(track_id).or_default();
-        if genres.is_empty() {
-            let normalized = normalize_component(&legacy_genre);
-            if !normalized.is_empty() && normalized != "unknown" {
-                genres.insert(normalized);
-            }
-        }
-    }
-    for genres in genres_by_track.values() {
-        for genre in genres {
+    let liked_track_ids = profile.liked_track_ids.iter().copied().collect::<Vec<_>>();
+    let effective_genres =
+        corrections::effective_genres_conn(connection, user_id, &liked_track_ids)
+            .await
+            .map_err(|error| {
+                internal_anyhow(error, "failed to load corrected liked Track genres")
+            })?;
+    for genres in effective_genres.values() {
+        // The policy returns a set per Track; collect defensively so each
+        // effective genre contributes at most once per liked Track.
+        for genre in genres.iter().collect::<BTreeSet<_>>() {
             *profile.liked_genre_counts.entry(genre.clone()).or_default() += 1;
         }
     }
     Ok(profile)
+}
+
+/// Load a consistent feedback profile through a pool-owned read snapshot.
+pub async fn load_profile(
+    pool: &SqlitePool,
+    user_id: i64,
+) -> Result<FeedbackProfile, FeedbackError> {
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|error| internal(error, "failed to begin feedback profile snapshot"))?;
+    let profile = load_profile_conn(&mut tx, user_id).await?;
+    tx.commit()
+        .await
+        .map_err(|error| internal(error, "failed to finish feedback profile snapshot"))?;
+    Ok(profile)
+}
+
+/// Load a feedback profile in the caller's transaction for owner fencing.
+pub async fn load_profile_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    user_id: i64,
+) -> Result<FeedbackProfile, FeedbackError> {
+    load_profile_conn(tx, user_id).await
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

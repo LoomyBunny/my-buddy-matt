@@ -1,6 +1,6 @@
-# Playback Session, Full Listen, Recent, and local recommendation API
+# Playback Session, Full Listen, Recent, prepared Up Next, and local recommendation API
 
-This is the contract consumed by the player (#15) and Recent/dashboard (#16). The domain invariants are defined in `GLOSSARY.md` and `docs/adr/0007-session-scoped-full-listens-and-fixed-auto-play.md`.
+This is the contract consumed by the player (#15 and #21) and Recent/dashboard (#16). The domain invariants are defined in `GLOSSARY.md` and `docs/adr/0007-session-scoped-full-listens-and-fixed-auto-play.md`.
 
 All routes currently act as the default Host User. Timestamps in requests are RFC 3339; the API normalizes them to UTC with millisecond precision (for example, `2026-12-25T10:00:00.000Z`). Client-generated Session and Track Playback IDs must contain 1–128 ASCII letters, digits, `-`, `_`, `.`, or `:`.
 
@@ -189,11 +189,15 @@ A missing Track returns `404`. An existing Track returns `200` with one of four 
     "input_fingerprint": "64-character-input-hash",
     "input_revision": 4,
     "prepared_at": null
-  }
+  },
+  "refill_run_id": 7,
+  "refill_after_position": 24
 }
 ```
 
-`provenance` describes the stored list; `current_provenance` describes the current run and input revision. They differ for stale data. One SQLite read snapshot covers state, provenance, and candidates, so a concurrent rescan cannot mix rows from different runs. The read performs only prepared-header/item SELECTs and never invokes ranking. Application write transactions use `BEGIN IMMEDIATE` to prevent deferred read-to-write snapshot upgrades during concurrent preparation. The anchor is excluded at preparation time and storage enforces candidate uniqueness. Album/Mix/already-queued exclusions are applied as a stable filter by the playback consumer (#21), without reordering the remaining stored candidates.
+`provenance` describes the stored list; `current_provenance` describes the current run and input revision. They differ for stale data. One SQLite read snapshot covers state, provenance, and candidates, so a concurrent rescan cannot mix rows from different runs. The read performs only prepared-header/item/cursor SELECTs and never invokes ranking. Application write transactions use `BEGIN IMMEDIATE` to prevent deferred read-to-write snapshot upgrades during concurrent preparation. The anchor is excluded at preparation time and storage enforces candidate uniqueness. Album/Mix/already-queued exclusions are applied as a stable filter by the playback consumer, without reordering the remaining stored candidates.
+
+For a `ready` list, `refill_run_id` and `refill_after_position` pin the Session's single possible continuation to this immutable run and its exclusive global base-order cursor. A ready empty list uses cursor `-1`. Both fields are null for `pending`, `unavailable`, and `stale` responses. These credentials do not make a stale new read valid and are not a server-held Session Queue.
 
 ### Processing status and validity
 
@@ -207,7 +211,74 @@ The scanner generation is a deterministic hash of the Library projection used by
 
 `local-up-next-v2` persists a top-eight local genre profile and genre/history base scores in keyset batches. The worker materializes the global `(base_score DESC, Track ID ASC)` order in keyset batches too, checkpointing its score/Track cursor and position after every batch. Anchor batches then use only global positions `0..=candidate_limit` in a set-based join, excluding the anchor and shifting later positions down when necessary; there is no full-Library Rust snapshot, per-anchor greedy rescan, or per-anchor window query. This global base ordering is deliberately versioned separately from `local-mix-v1`, which applies request-specific exclusions and anchored sonic/diversity transitions. Generation hashing is also keyset-batched. Scoring, ordering, and anchor cursors persist independently, so restart resumes all three phases without recomputing completed batches. Each scan/preparation attempt has a random worker token checked before run installation and by every fence, progress, and failure write; older overlapping attempts cannot adopt a newer cursor, double-count work, or fail a newer run. Completed-run read validity does not require token equality, so unchanged scans can reuse completed work only while every current list belongs to that run. Reinstalling an older A run after an intervening B run replays any overwritten anchor ownership from the persistent scoring/order checkpoints rather than trusting A's obsolete anchor cursor. Anchor queries use forced batch-first join order to avoid quadratic SQLite plans. The default candidate limit is 25 and the default batch size is 256. Tests can bound them with `MY_BUDDY_MATT_TEST_UP_NEXT_CANDIDATE_LIMIT` and `MY_BUDDY_MATT_TEST_UP_NEXT_BATCH_SIZE`; `MY_BUDDY_MATT_TEST_UP_NEXT_DELAY_MS` and `MY_BUDDY_MATT_TEST_UP_NEXT_GATE_DIR` provide deterministic restart coverage, with `scoring-` and `order-` marking those phases separately from anchor gates.
 
+### Exhaustion-only refill (#22)
+
+```http
+POST /api/playback-sessions/{session_id}/up-next/refill
+Content-Type: application/json
+```
+
+```json
+{
+  "anchor_track_id": 100,
+  "run_id": 7,
+  "after_position": 24,
+  "exclude_track_ids": [100, 101, 102],
+  "queue_index": 2,
+  "final_track_playback_id": "01JYZ7M4E6M4F8Y3N7Y6Z6Q7XK"
+}
+```
+
+The player sends this request once, only after every entry in its ready Queue has played or been skipped. `run_id` and `after_position` must come from that Session's initial ready read. `exclude_track_ids` is the duplicate-free Session Queue in order, including selected context and skipped Tracks; IDs must be positive and the anchor must be first. `queue_index` must identify its final zero-based entry, and `final_track_playback_id` identifies that entry's Track Playback. The Session ID and Track Playback ID follow the same 1–128 character rule as Full Listen requests. Sessions without Full Listens need not exist in `playback_sessions`, because the active Queue remains client-held.
+
+The service uses only the existing local SQLite run and materialized base order. It performs no stateless recommendation request, production re-ranking, provider request, or Media File write. Before writing, it verifies that the original run/list is still current, the attested index is the final Queue entry, and every stored candidate through `after_position` is in the ordered exclusion set. A non-final index—including a fully populated Queue at index zero—or an inconsistent prefix returns `409` with code `up_next_not_exhausted` and prepares nothing. Candidates after the cursor are ignored for this consistency check so another Session may share later work without invalidating an identical retry. A missing anchor returns `404`; an old run, unavailable list, or otherwise incompatible snapshot returns `409` with code `up_next_not_ready`; malformed IDs/cursors return `400`.
+
+The final index and Track Playback ID are structured **client exhaustion attestation**, analogous to player-reported Full Listen evidence. Queue membership alone is not consumption evidence, and the server does not independently verify media playback or Track Skips: those remain client-held under ADR-0007. The player's exhaustion transition is therefore the authority for when this endpoint is called; the server validates the attestation's shape and exclusion consistency rather than claiming independent proof of listening.
+
+A successful response is:
+
+```json
+{
+  "status": "ready",
+  "session_id": "client-session-id",
+  "anchor_track_id": 100,
+  "run_id": 7,
+  "candidates": [],
+  "provenance": {
+    "scanner_generation": "64-character-content-hash",
+    "ranker_version": "local-up-next-v2",
+    "ranking_date": "2026-12-26",
+    "input_fingerprint": "64-character-input-hash",
+    "input_revision": 4,
+    "prepared_at": "2026-12-26T10:00:00.000Z"
+  },
+  "current_provenance": {
+    "scanner_generation": "64-character-content-hash",
+    "ranker_version": "local-up-next-v2",
+    "ranking_date": "2026-12-26",
+    "input_fingerprint": "64-character-input-hash",
+    "input_revision": 5,
+    "prepared_at": null
+  },
+  "after_position": 24,
+  "next_position": 49,
+  "prepared_count": 25,
+  "reused_count": 0,
+  "exhausted": false
+}
+```
+
+The next batch is bounded by the run's existing `candidate_limit`. Candidates append in global `(base_score, Track ID)` order, excluding the anchor and every requested Session Track from the response. The player independently applies the same stable exclusion/duplicate filter before appending. `next_position` is the last global position in the stored batch, before Session-specific response filtering. `exhausted` describes the remaining global base order, not whether Session filtering happened to leave an empty response.
+
+New candidate rows use the existing `up_next_candidates` table and compacted append positions. `prepared_count` reports rows inserted by this call; `reused_count` reports rows already shared by another request. An identical request retry returns the same candidates and cursor with `prepared_count: 0`, and does not rewrite provenance. `up_next_lists.prepared_at` changes only when at least one row is inserted. Together with the unchanged run provenance, these rows are the durable refill progress/provenance record; no migration or Session Queue table is added. An unchanged restart/rescan reuses the completed run and these rows byte-for-byte.
+
+Full Listens, feedback, and Enrichment can advance `current_provenance.input_revision` while playback continues. The refill deliberately remains pinned to the original run rather than re-ranking the active Queue. This exception does not change new prepared-read validity: those reads remain `stale`, and a newer scan/run rejects the old Session's refill. The response exposes both provenance values so this distinction is visible.
+
+The browser stores one promise and an `AbortController` per Session. Repeated `ended`/skip events share the pending request. Existing Queue entries, index, and current Track do not change while it is pending. A valid nonempty result appends only unseen Tracks and then advances normally; an empty filtered result ends as exhausted. A new manual selection or full reload aborts and invalidates the old result by Session identity/generation. An already-received local transaction may finish and retain reusable shared work, but its late response cannot enter the new Session. HTTP errors and malformed responses end cleanly with visible status and no refill retry or polling loop. Full Listen submission and Recent retain their existing independent idempotency/retry behavior.
+
 ## Stateless local recommendations
+
+This endpoint remains separate from prepared Up Next and is not used to construct player Queues (#21).
 
 ```http
 POST /api/recommendations/local
@@ -264,12 +335,14 @@ The response is:
 
 The `local-mix-v1` profile uses only local SQLite state: the existing all-time Full Listen genre profile, all-time Full Listen count/recency, configured genre/history/sonic/diversity weights, and greedy adjacent sonic transitions with Artist/Album penalties. The current Track anchors the first transition. Recency is evaluated at UTC midnight on `ranking_date`, and Track ID is the deterministic tie-breaker, so identical local state and configuration produce identical ordering and scores throughout that UTC day. The endpoint performs no outbound calls and writes no Session, Full Listen, Candidate, or Queue state.
 
-### Fixed client-held Queue procedure for #15
+### Fixed client-held Queue procedure for #21 and #22
 
-This remains the current player contract until #21. That ticket replaces the recommendation request in step 2 with the prepared Up Next read above and retains the immediate fallback for pending/stale data.
-
-1. At manual Session start, form the selected Track, ordered Album, or saved Mix context on the client.
-2. Call this endpoint once with the manual selection, starting/current Track, all context/already-queued Track IDs in `exclude_track_ids`, and `limit: null` to retrieve the complete post-context ordering.
-3. Append that response unchanged after the context. Do not call recommendations again after later Full Listens and do not lazily re-rank or replace Tracks. Stop at the end of the fixed client-held Queue; an empty/exhausted response means there are no more eligible Tracks.
+1. At manual Session start, synchronously capture and stably de-duplicate the selected Track, ordered Album, or saved Mix context. Start the first Track's `src`/`load`/`play` in the original User-action call stack with that context as the immediate Queue. Individual Track controls, including Candidate and saved-Mix Track buttons and Replay, always supply a one-Track context; only dedicated Album/Mix controls supply their full ordered context.
+2. After selected playback is dispatched, make one `GET /api/tracks/{starting_track_id}/up-next` read for that manual Session. The player does not call `/api/recommendations/local`, rank Tracks, or construct a stateless recommendation ordering. The player's `data-up-next-state` is `loading` while this initial read is outstanding.
+3. For a valid `ready` response with the matching anchor, stably filter the anchor, all selected-context and already-queued Track IDs (including skipped Tracks), and candidate duplicates. Append the remaining candidates in stored order without reloading the current Track or reordering existing entries, then set `data-up-next-state` to `ready`. A ready empty array is valid. Responses belonging to a newer, exhausted, or otherwise inactive Session are ignored.
+4. Missing, pending, unavailable, stale, malformed, and failed reads set `data-up-next-state` to `fallback` and retain the already-playing context: one Track for an individual selection, or only the existing Album/Mix context for a dedicated selection. There is no ranking fallback, request retry loop, or exhaustion refill for these fallback Sessions.
+5. Before exhaustion, skips, auto-play, HTMX navigation, and Full Listens issue no refill/recommendation requests and do not reorder existing Queue entries. At exhaustion of a ready Queue with refill credentials, the player enters `data-queue-state="refilling"` and `data-up-next-refill-state="pending"`, then makes the single request documented above. Repeated events share it. Existing entries and the current Track remain fixed while pending.
+6. A valid refill response stably filters every Session Track and duplicate, appends the remainder in response order, sets refill state to `ready`, and advances to the first appended Track. Empty results set refill state to `exhausted` and end the Session. Failure sets refill state to `failed`, preserves the final content sample/history, shows an error, ends cleanly, and never retries the refill. A Session that already used its refill ends at its next exhaustion instead of requesting another batch.
+7. Full Listens may make future prepared reads stale, but do not re-rank the active Queue or its Session-pinned refill. Replay starts a fresh manual Track Session and may make one new prepared read/refill. A new manual selection or full browser reload ends the old Session, aborts its pending refill, and ignores late results.
 
 The server deliberately does not store this active Queue.

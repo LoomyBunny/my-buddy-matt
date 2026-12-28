@@ -1,0 +1,71 @@
+{
+  "schema_version": "my-buddy-matt/essentia-evaluation-sample-v1",
+  "sample": {
+    "id": null,
+    "reviewer": null,
+    "reviewed_at": null,
+    "representative_rationale": null,
+    "manual_review_complete": false,
+    "volkerball_only": null,
+    "genre_strata": [
+      {
+        "genre": null,
+        "track_ids": [],
+        "reviewer": null,
+        "reviewed_at": null,
+        "rationale": null
+      },
+      {
+        "genre": null,
+        "track_ids": [],
+        "reviewer": null,
+        "reviewed_at": null,
+        "rationale": null
+      }
+    ]
+  },
+  "ranking": {
+    "user_id": null,
+    "source_commit": null,
+    "expected_ranker_version": "local-mix-v1",
+    "expected_feedback_ranker_version": null,
+    "binary_sha256": null,
+    "weights": {
+      "genre": null,
+      "history": null,
+      "sonic_current": null,
+      "diversity": null
+    }
+  },
+  "cases": [
+    {
+      "case_id": null,
+      "genre_stratum": null,
+      "selection": {
+        "kind": "track",
+        "id": null
+      },
+      "current_track_id": null,
+      "candidate_track_ids": [],
+      "exclude_track_ids": [],
+      "feedback_ids": [],
+      "full_listen_ids": [],
+      "mix_plays": [
+        {
+          "full_listen_id": null,
+          "mix_id": null,
+          "session_id": null
+        }
+      ],
+      "manual_comparisons": [
+        {
+          "preferred_track_id": null,
+          "alternative_track_id": null,
+          "reviewer": null,
+          "reviewed_at": null,
+          "rationale": null
+        }
+      ]
+    }
+  ]
+}

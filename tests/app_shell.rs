@@ -1197,11 +1197,12 @@ fn serves_http_and_live_scan_progress_while_scanning() {
     let gate_dir_env = gate_dir.to_string_lossy().into_owned();
     let envs = [
         ("MY_BUDDY_MATT_TEST_SCAN_BATCH_SIZE", "2"),
-        ("MY_BUDDY_MATT_TEST_SCAN_DELAY_MS", "400"),
         ("MY_BUDDY_MATT_TEST_SCAN_GATE_DIR", gate_dir_env.as_str()),
     ];
-    // Explicit batch gates keep the scanning states stable while HTTP is tested.
+    // Hold the scan before its first batch so startup HTTP and every progress
+    // observation below are synchronized with scan state rather than timing.
     let app = TestApp::start_with_env(&fixture.data_dir, &fixture.music_dir, &envs);
+    wait_for_test_gate(&gate_dir, 0);
     assert_eq!(app.get("/healthz").status, 200);
 
     let first_page = app.get("/library");
@@ -1224,23 +1225,15 @@ fn serves_http_and_live_scan_progress_while_scanning() {
     assert!(first_fragment.body.contains("Tracks indexed"));
 
     release_scan_gate(&gate_dir, 0);
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let partial_fragment = loop {
-        let fragment = app.get(&fragment_href);
-        if fragment.body.contains(">Artist 01</a>") {
-            assert!(
-                fragment.body.contains("data-scan-state=\"scanning\""),
-                "scan finished before the partial state was observed"
-            );
-            break fragment;
-        }
-        assert!(
-            !fragment.body.contains("data-scan-state=\"completed\""),
-            "scan completed before the first batch could be observed"
-        );
-        assert!(Instant::now() < deadline, "partial Artist never appeared");
-        std::thread::sleep(Duration::from_millis(10));
-    };
+    wait_for_test_gate(&gate_dir, 1);
+    let partial_fragment = app.get(&fragment_href);
+    assert_eq!(partial_fragment.status, 200);
+    assert!(
+        partial_fragment
+            .body
+            .contains("data-scan-state=\"scanning\"")
+    );
+    assert!(partial_fragment.body.contains(">Artist 01</a>"));
     assert!(partial_fragment.body.contains("a_corrupt.mp3"));
     assert!(partial_fragment.body.contains("1 skipped"));
 
@@ -1255,7 +1248,6 @@ fn serves_http_and_live_scan_progress_while_scanning() {
     assert_eq!(partial_artist_page.status, 200);
     assert!(partial_artist_page.body.contains("Album 01"));
 
-    let requests_start = Instant::now();
     std::thread::scope(|scope| {
         for _ in 0..8 {
             let port = app.port;
@@ -1264,32 +1256,26 @@ fn serves_http_and_live_scan_progress_while_scanning() {
                     let response =
                         http_get(port, "/library").expect("concurrent request should succeed");
                     assert_eq!(response.status, 200);
+                    assert!(
+                        response.body.contains("data-scan-state=\"scanning\""),
+                        "concurrent HTTP response was not served during the active scan"
+                    );
+                    assert!(response.body.contains(">Artist 01</a>"));
                 }
             });
         }
     });
-    assert!(
-        requests_start.elapsed() < Duration::from_secs(2),
-        "concurrent requests should stay responsive during scanning"
-    );
 
     release_scan_gate(&gate_dir, 1);
-    let updated_fragment = loop {
-        let fragment = app.get(&fragment_href);
-        if fragment.body.contains(">Artist 03</a>") {
-            assert!(
-                fragment.body.contains("data-scan-state=\"scanning\""),
-                "scan finished before the progress update was observed"
-            );
-            break fragment;
-        }
-        assert!(
-            !fragment.body.contains("data-scan-state=\"completed\""),
-            "scan completed before a progress update was observed"
-        );
-        assert!(Instant::now() < deadline, "fragment never advanced");
-        std::thread::sleep(Duration::from_millis(10));
-    };
+    wait_for_test_gate(&gate_dir, 2);
+    let updated_fragment = app.get(&fragment_href);
+    assert_eq!(updated_fragment.status, 200);
+    assert!(
+        updated_fragment
+            .body
+            .contains("data-scan-state=\"scanning\"")
+    );
+    assert!(updated_fragment.body.contains(">Artist 03</a>"));
     assert_ne!(
         updated_fragment.body, partial_fragment.body,
         "fragment should return updated progress counts"
@@ -3805,8 +3791,11 @@ fn artist_grid_and_headers_render_deterministic_placeholders_and_player_metadata
 
     let javascript = app.get("/static/app.js");
     assert!(javascript.body.contains("data-album-placeholder"));
-    assert!(javascript.body.contains("/api/recommendations/local"));
-    assert!(javascript.body.contains("limit: null"));
+    assert!(javascript.body.contains("/up-next"));
+    assert!(
+        !javascript.body.contains("/api/recommendations/local"),
+        "the player must read prepared Up Next data instead of ranking on a click"
+    );
     assert!(javascript.body.contains("/full-listen"));
     assert!(javascript.body.contains("/api/mix-candidates/save"));
     assert!(

@@ -44,6 +44,26 @@ _Avoid_: Info, details
 Derived data the app computes about a **Track** or **Media File** — normalized genres, sonic features, mood, lyric keywords — stored separately from the file. Sonic Enrichment is Track-level and sourced from the Track's **Preferred Media File**; only one active evaluation exists per Track.
 _Avoid_: Analysis, processing
 
+**Enrichment Queue**:
+The **Host**'s ordered collection of explicitly selected **Enrichment Batches**, distinct from the **Playback Queue**.
+_Avoid_: Playback Queue, automatic analysis queue
+
+**Enrichment Batch**:
+A bounded, explicit **Host** selection of **Track** IDs for sonic **Enrichment**, with a persistent outcome for every requested ID.
+_Avoid_: Enrichment job, Library-wide analysis
+
+**Enrichment Batch Item**:
+The selection, source provenance, progress, and outcome for one requested **Track** ID within an **Enrichment Batch**.
+_Avoid_: Analysis task, file job
+
+**Metadata Correction**:
+An explicit, source-provenanced **User** overlay for descriptive **Metadata**. It preserves the original **Media File**, **Track Identity**, history, and **Enrichment**; it is not an automatic repair or file retagging operation.
+_Avoid_: Automatic repair, canonical retagging
+
+**Effective Metadata**:
+The per-**User** view assembled from scanner **Metadata**, **Enrichment**, and active **Metadata Correction** rows. Missing or cleared values remain unknown and neutral rather than becoming exclusion criteria.
+_Avoid_: Canonical metadata, identity metadata
+
 **Artist**:
 The credited creator of a **Track** or **Album**.
 _Avoid_: Performer, band, creator
@@ -69,7 +89,7 @@ A period of playback begun by a **User**'s explicit selection of a **Track**, **
 _Avoid_: Play Event, listening session
 
 **Playback Queue**:
-The fixed, Session-local sequence of **Tracks** formed when a **Playback Session** starts, with selected **Album** or **Mix** Tracks first and **Up Next** candidates afterward. A Track is not repeated within a Session.
+The fixed, Session-local sequence of **Tracks** formed when a **Playback Session** starts, with selected **Album** or **Mix** Tracks first and **Up Next** candidates afterward. One bounded exhaustion refill may append previously unseen Tracks without reordering existing entries; a Session receives at most one refill, and a Track is not repeated within it.
 _Avoid_: Dynamic queue, endless queue
 
 **Up Next**:
@@ -77,7 +97,7 @@ The ordered **Track** candidates eligible to follow another Track in a **Playbac
 _Avoid_: Endless radio, dynamic recommendations
 
 **Prepared Up Next List**:
-A bounded, persistent snapshot of **Up Next** candidates for one anchor **Track**, with scanner-generation and ranking-input provenance. It is distinct from the active **Playback Queue** and may be ready, pending, unavailable, or stale.
+A bounded, persistent snapshot of **Up Next** candidates for one anchor **Track**, with scanner-generation and ranking-input provenance. Exhaustion refills append bounded continuations to the same snapshot. It is distinct from the active **Playback Queue** and may be ready, pending, unavailable, or stale.
 _Avoid_: Saved Mix, server-held Session Queue
 
 **Track Playback**:

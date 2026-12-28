@@ -8,11 +8,16 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use sqlx::{FromRow, Sqlite, SqlitePool, Transaction};
 
+use crate::metadata_coverage::corrections;
 use crate::mixes::{MixWeights, PlayableTrack};
 
 mod provenance;
+mod refill;
 mod worker;
 
+pub use refill::{
+    RefillError, RefillRequest, RefillResponse, RefillState, prepare_refill, refill_handler,
+};
 pub(crate) use worker::mark_scan_started_tx;
 pub use worker::{mark_scan_failed, mark_scan_started, process_after_scan};
 
@@ -81,6 +86,10 @@ pub struct PreparedUpNext {
     pub candidates: Vec<PlayableTrack>,
     pub provenance: Option<UpNextProvenance>,
     pub current_provenance: Option<UpNextProvenance>,
+    /// Session-pinned credentials for the single exhaustion refill in #22.
+    /// They are present only for a ready list and never make a stale new read valid.
+    pub refill_run_id: Option<i64>,
+    pub refill_after_position: Option<i64>,
 }
 
 #[derive(Debug, FromRow)]
@@ -128,6 +137,7 @@ pub(super) struct RunInput<'a> {
     pub input_revision: i64,
     pub ranking_date: &'a str,
     pub weights_hash: &'a str,
+    pub feedback_fingerprint: &'a str,
 }
 
 #[derive(Debug, FromRow)]
@@ -349,6 +359,14 @@ pub async fn get_prepared_up_next(
     } else {
         Vec::new()
     };
+    let (refill_run_id, refill_after_position) = if status == "ready" {
+        let list = list.as_ref().expect("a ready list has persistent state");
+        let after_position =
+            load_refill_after_position_tx(&mut tx, user_id, anchor_track_id, list.run_id).await?;
+        (Some(list.run_id), Some(after_position))
+    } else {
+        (None, None)
+    };
     let response = PreparedUpNext {
         status,
         anchor_track_id,
@@ -362,9 +380,34 @@ pub async fn get_prepared_up_next(
             current_provenance.input_revision = current.state.input_revision;
             current_provenance
         }),
+        refill_run_id,
+        refill_after_position,
     };
     tx.commit().await?;
     Ok(Some(response))
+}
+
+async fn load_refill_after_position_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    user_id: i64,
+    anchor_track_id: i64,
+    run_id: i64,
+) -> Result<i64> {
+    let position = sqlx::query_scalar::<_, Option<i64>>(
+        "SELECT MAX(o.position) FROM up_next_candidates c \
+         JOIN up_next_base_order o \
+           ON o.run_id = ? AND o.track_id = c.candidate_track_id \
+         WHERE c.user_id = ? AND c.anchor_track_id = ?",
+    )
+    .bind(run_id)
+    .bind(user_id)
+    .bind(anchor_track_id)
+    .fetch_one(&mut **tx)
+    .await
+    .context("failed to load prepared Up Next refill cursor")?;
+    // -1 is the exclusive cursor before global position zero. It is valid for
+    // a ready empty list, whose exhaustion still makes exactly one local read.
+    Ok(position.unwrap_or(-1))
 }
 
 #[derive(Debug, FromRow)]
@@ -416,7 +459,46 @@ async fn load_candidates_tx(
     .fetch_all(&mut **tx)
     .await
     .context("failed to read prepared Up Next candidates")?;
+    let mut candidates = build_candidates(rows);
+    corrections::apply_to_playable_tracks_tx(tx, user_id, &mut candidates).await?;
+    Ok(candidates)
+}
 
+async fn load_base_order_candidates_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    user_id: i64,
+    run_id: i64,
+    after_position: i64,
+    through_position: i64,
+) -> Result<Vec<PlayableTrack>> {
+    let rows = sqlx::query_as::<_, CandidateRow>(
+        "SELECT o.position, o.track_id AS candidate_track_id, o.base_score AS score, \
+                t.title, t.album_id, a.title AS album_title, \
+                album_artist.name AS album_artist_name, t.duration_ms, \
+                artist.name AS artist_name \
+         FROM up_next_base_order o \
+         JOIN tracks t ON t.id = o.track_id \
+         JOIN media_files preferred \
+           ON preferred.id = t.preferred_media_file_id AND preferred.track_id = t.id \
+         JOIN albums a ON a.id = t.album_id \
+         JOIN artists album_artist ON album_artist.id = a.album_artist_id \
+         LEFT JOIN track_artists ta ON ta.track_id = t.id \
+         LEFT JOIN artists artist ON artist.id = ta.artist_id \
+         WHERE o.run_id = ? AND o.position > ? AND o.position <= ? \
+         ORDER BY o.position, ta.position, artist.name",
+    )
+    .bind(run_id)
+    .bind(after_position)
+    .bind(through_position)
+    .fetch_all(&mut **tx)
+    .await
+    .context("failed to read refilled Up Next candidates")?;
+    let mut candidates = build_candidates(rows);
+    corrections::apply_to_playable_tracks_tx(tx, user_id, &mut candidates).await?;
+    Ok(candidates)
+}
+
+fn build_candidates(rows: Vec<CandidateRow>) -> Vec<PlayableTrack> {
     let mut builders = BTreeMap::<i64, CandidateBuilder>::new();
     for row in rows {
         let builder = builders
@@ -436,7 +518,7 @@ async fn load_candidates_tx(
         }
     }
 
-    Ok(builders
+    builders
         .into_values()
         .map(|builder| {
             let artist_names = if builder.artist_names.is_empty() {
@@ -460,7 +542,7 @@ async fn load_candidates_tx(
                 score_display: format!("{:.3}", builder.score),
             }
         })
-        .collect())
+        .collect()
 }
 
 pub(crate) async fn invalidate_ranking_inputs_tx(tx: &mut Transaction<'_, Sqlite>) -> Result<()> {
