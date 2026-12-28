@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import copy
 import importlib.util
 import json
 from pathlib import Path
@@ -110,12 +111,56 @@ class RehearsalGuardrailTest(unittest.TestCase):
         report = json.loads((drill.work / "report.json").read_text())
         self.assertNotIn("cleanup_errors", report)
 
+    def test_refill_retry_validation_covers_every_stored_field(self):
+        first = {
+            "status": "ready",
+            "session_id": "fixture-refill-session",
+            "anchor_track_id": 4,
+            "run_id": 3,
+            "candidates": [{"id": 2}, {"id": 3}],
+            "provenance": {
+                "scanner_generation": "scanner",
+                "ranker_version": "local-up-next-v2",
+                "ranking_date": "2026-12-28",
+                "input_fingerprint": "fingerprint",
+                "input_revision": 5,
+                "prepared_at": "2026-12-28T00:00:00.000Z",
+            },
+            "current_provenance": {"input_revision": 5},
+            "after_position": 2,
+            "next_position": 4,
+            "prepared_count": 2,
+            "reused_count": 0,
+            "exhausted": False,
+        }
+        retry = copy.deepcopy(first)
+        retry["prepared_count"] = 0
+        retry["reused_count"] = 2
+        retry["current_provenance"] = {"input_revision": 99}
+        rehearsal.validate_refill_retry(first, retry)
+
+        mutations = [
+            lambda response: response.__setitem__("exhausted", True),
+            lambda response: response.__setitem__("after_position", 99),
+            lambda response: response.__setitem__("session_id", "other-session"),
+            lambda response: response["provenance"].__setitem__("scanner_generation", "changed"),
+            lambda response: response["provenance"].__setitem__("input_revision", 99),
+        ]
+        for mutate in mutations:
+            with self.subTest(mutate=mutate):
+                changed = copy.deepcopy(retry)
+                mutate(changed)
+                with self.assertRaises(rehearsal.RehearsalError):
+                    rehearsal.validate_refill_retry(first, changed)
+
     def test_start_disables_pulls_and_mounts_music_read_only(self):
         music = self.work / "music"
         data = self.work / "data"
         music.mkdir()
         data.mkdir()
-        drill = rehearsal.Drill(self.work / "drill", False)
+        drill = rehearsal.Drill(
+            self.work / "drill", False, {"MY_BUDDY_MATT_TEST_UP_NEXT_CANDIDATE_LIMIT": "2"}
+        )
         calls = []
 
         def fake_docker(*args, check=True):
@@ -137,6 +182,7 @@ class RehearsalGuardrailTest(unittest.TestCase):
         self.assertIn("--pull=never", run_args)
         self.assertIn(f"{music.resolve()}:/music:ro", run_args)
         self.assertIn(f"{data.resolve()}:/data", run_args)
+        self.assertIn("MY_BUDDY_MATT_TEST_UP_NEXT_CANDIDATE_LIMIT=2", run_args)
 
 
 if __name__ == "__main__":

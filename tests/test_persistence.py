@@ -348,6 +348,68 @@ class PersistenceTest(unittest.TestCase):
             report["tables"]["duplicates"]["missing_or_changed_baseline_rows"], 1
         )
 
+    def test_correction_provenance_and_refill_continuations_are_dynamic_state(self):
+        connection = self.source_connection
+        connection.execute(
+            "CREATE TABLE metadata_corrections ("
+            "id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, track_id INTEGER NOT NULL, "
+            "normalized_value TEXT NOT NULL, idempotency_key TEXT NOT NULL UNIQUE)"
+        )
+        connection.execute(
+            "INSERT INTO metadata_corrections VALUES (1, 1, 100, 'corrected', 'correction-1')"
+        )
+        connection.execute(
+            "CREATE TABLE up_next_candidates ("
+            "user_id INTEGER NOT NULL, anchor_track_id INTEGER NOT NULL, "
+            "position INTEGER NOT NULL, candidate_track_id INTEGER NOT NULL, score REAL NOT NULL, "
+            "PRIMARY KEY (user_id, anchor_track_id, position))"
+        )
+        connection.execute("INSERT INTO up_next_candidates VALUES (1, 100, 0, 101, 0.9)")
+        connection.commit()
+        backup = self.root / "current-state-backup"
+        persistence.backup_database(self.source, backup, "sha256:old")
+        candidate = self.root / "current-state-candidate.db"
+        shutil.copyfile(backup / "app.db", candidate)
+
+        connection = sqlite3.connect(candidate)
+        connection.execute(
+            "UPDATE metadata_corrections SET normalized_value='changed' WHERE id=1"
+        )
+        connection.commit()
+        connection.close()
+        changed = persistence.compare_databases(backup, candidate, False, False)
+        self.assertFalse(changed["ok"])
+        self.assertEqual(
+            changed["tables"]["metadata_corrections"]["missing_or_changed_baseline_rows"], 1
+        )
+
+        connection = sqlite3.connect(candidate)
+        connection.execute(
+            "UPDATE metadata_corrections SET normalized_value='corrected' WHERE id=1"
+        )
+        connection.execute("INSERT INTO up_next_candidates VALUES (1, 100, 1, 102, 0.8)")
+        connection.commit()
+        connection.close()
+        appended = persistence.compare_databases(backup, candidate, False, False)
+        self.assertFalse(appended["ok"])
+        reviewed = persistence.compare_databases(
+            backup, candidate, False, False, allow_prepared_changes=True
+        )
+        self.assertTrue(reviewed["ok"], reviewed["failures"])
+        self.assertIn(
+            "reviewed additive prepared checkpoint",
+            reviewed["tables"]["up_next_candidates"]["accepted_deltas"],
+        )
+
+        continuation_backup = self.root / "continuation-backup"
+        persistence.backup_database(candidate, continuation_backup, "sha256:new")
+        restarted = self.root / "continuation-restarted.db"
+        shutil.copyfile(continuation_backup / "app.db", restarted)
+        preserved = persistence.compare_databases(continuation_backup, restarted, False, False)
+        self.assertTrue(preserved["ok"], preserved["failures"])
+        self.assertEqual(preserved["tables"]["up_next_candidates"]["candidate_count"], 2)
+        self.assertEqual(preserved["tables"]["metadata_corrections"]["candidate_count"], 1)
+
     def test_prepared_reuse_checks_identity_provenance_and_progress(self):
         connection = self.source_connection
         connection.execute(
@@ -505,6 +567,14 @@ class PersistenceTest(unittest.TestCase):
         )
         self.assertFalse(dropped["ok"])
         self.assertIn("missing table: scan_errors", dropped["failures"])
+
+    def test_compare_help_describes_diagnostic_equivalence(self):
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            with self.assertRaises(SystemExit) as raised:
+                persistence.build_parser().parse_args(["compare", "--help"])
+        self.assertEqual(raised.exception.code, 0)
+        self.assertIn("resolution/new-file equivalence", stdout.getvalue())
 
     def test_cli_restore_is_safe_by_default(self):
         target = self.target_from_backup()

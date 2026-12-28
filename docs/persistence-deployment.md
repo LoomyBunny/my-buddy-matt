@@ -45,12 +45,17 @@ The manifest covers every application table, not just startup health:
 - embedded/cached genre Metadata, identifier observations, Enrichment, raw
   MusicBrainz responses, Album/Track verification, release candidates, verification
   runs, provider retry state, and recommendation feedback;
+- per-User, append-only Metadata Corrections, including raw/normalized/display
+  values, source, idempotency keys, supersession, and timestamps;
 - prepared Up Next runs, current state, lists, candidates, genre profiles, base
   scores, global base order, cursors, worker/scan fencing, and ranking-input
-  provenance.
+  provenance, plus G refill continuations: appended candidate rows, updated
+  `prepared_at`, pinned run IDs, and the refill cursor derived from global order.
 
 The active Playback Queue is client-held and is not a server database table.
-Ephemeral Mix Candidates are intentionally not persistent state.
+G refill responses append persistent prepared candidates without turning that
+active Queue into server-held state. Ephemeral Mix Candidates are intentionally
+not persistent state.
 
 ## Tools and safety defaults
 
@@ -135,7 +140,15 @@ Migrations are embedded in each binary and applied by SQLx during startup before
 the HTTP listener starts. Do not hand-apply migration files or edit the SQLx
 ledger. Record the pre/post ledgers from the verified manifests; a failed,
 missing, or checksum-mismatched migration stops the gate. This workstream adds
-no migration and requires no manual schema step.
+no migration and requires no manual schema step. The integrated schema currently
+includes 0017/`metadata_corrections`; the Rust tests declare the exact current
+migration and application-table expectations so a future unreviewed schema change
+fails until those expectations are reviewed.
+
+**Image-specific evidence:** earlier migration 1–16 large-copy results are not
+approval for the current integrated binary or any later build. Rerun the backup,
+upgrade/reuse, named-volume, restore, and rollback gates for every new integrated
+image and record its immutable image ID.
 
 **Rollback compatibility floor:** an old binary may be started only with a
 restored backup whose complete SQLx migration ledger and checksums that binary
@@ -189,13 +202,24 @@ the only copy inside the same volume.
 
 ### Representative named-volume fixture
 
-This mode creates three tagged local FLACs with FFmpeg, then uses real HTTP APIs
-to create a Full Listen, valid synthetic Enrichment, a saved Mix, a Mix Play,
-feedback, and prepared Up Next lists. It also populates raw provider responses,
-Album/Track verification, release candidates, verification runs, and provider
-retry state directly in the disposable DB using `example.invalid` provenance
+This mode creates seven tagged local FLACs with FFmpeg and configures a
+two-candidate prepared limit. It uses real HTTP APIs to create a Full Listen,
+valid synthetic Enrichment, a saved Mix, a Mix Play, feedback, and prepared Up
+Next lists. It seeds one valid per-User Metadata Correction directly in the
+disposable DB (the real D browser suite owns correction HTTP behavior), advances
+the ranking revision, and lets the real app prepare a corrected run. It also
+populates raw provider responses, Album/Track verification, release candidates,
+verification runs, and provider retry state using `example.invalid` provenance
 strings; it makes zero provider requests. The synthetic sidecar tests
 persistence; it is not Essentia inference or a recommendation-quality result.
+
+The fixture then calls the real `POST
+/api/playback-sessions/:session_id/up-next/refill` route. Seven Tracks and the
+two-candidate limit guarantee a nonempty continuation. It proves the appended
+candidates, advanced cursor, pinned run, and `prepared_at` survive source,
+upgrade, named-volume recreation, and rollback restarts. Identical refill
+retries immediately and after every restart must return zero prepared writes,
+reuse the same continuation, and preserve the stored response/provenance.
 
 ```bash
 python3 scripts/persistence_rehearsal.py fixture \
@@ -207,14 +231,15 @@ python3 scripts/persistence_rehearsal.py fixture \
 
 Add `--cleanup-disposable` only when the unique drill volume should be removed
 after the report is written. The fixture mode expects both images to support the
-current prepared-Up Next/feedback API; use upgrade mode for older schemas.
+current prepared-Up Next, feedback, Metadata Correction, and refill schemas/APIs;
+use upgrade mode for older schemas.
 
 The drill proves idempotent API retries, exact API-visible state across stop /
 remove / recreate with the same named volume, full prepared-work reuse, exact
-multiset/attempt-aware comparison (including the populated provider cache),
-restore, old-binary rollback against the pre-upgrade source API, and unchanged
-read-only Music. It checks both the old→new upgrade and a subsequent same-image
-recreation.
+multiset/attempt-aware comparison (including correction provenance, provider
+cache, and refill rows), restore, old-binary rollback against the pre-upgrade
+source API, and unchanged read-only Music. It checks both the old→new upgrade
+and a subsequent same-image recreation.
 
 ### Disposable copy of a large DB
 
@@ -405,11 +430,14 @@ cargo clippy --locked --all-targets -- -D warnings
 ```
 
 The Rust tests build a real migration-0015 DB with every old application table
-populated, upgrade through SQLx to 0016, compare every existing row, seed
-feedback, and prove repeated runs and close/reopen are idempotent. Another test
-populates all current tables and repeats the current migrator. Snapshots include
-SQL types/values, blobs, nulls, schema SQL, prepared cursors, and provenance; they
-are not startup-only checks.
+populated, upgrade through every current migration, and compare every existing
+row plus the old ledger prefix. Only reviewed new tables and ledger rows are
+allowed. They then seed feedback and populated per-User Metadata Corrections and
+prove repeated runs and close/reopen are idempotent. Another test populates every
+current table and repeats the current migrator. Explicit current migration/table
+expectations make a future unreviewed schema change fail. Snapshots include SQL
+types/values, blobs, nulls, schema SQL, prepared cursors/refill rows, correction
+provenance, and ranking provenance; they are not startup-only checks.
 
 The Python tests prove committed-WAL backup inclusion, self-contained immutable
 verification, tamper rejection, no-overwrite behavior, safe-by-default restore,
@@ -417,18 +445,20 @@ marker and binary-ref enforcement, existing-inode WAL-target restore, pre/post
 busy-WAL failure handling and recovery reports, dropped-column and
 duplicate-multiplicity detection, scoped additions, migration-ledger tamper
 detection, explicit scan-status replacement with diagnostic resolution
-equivalence, prior-run/cursor protection, and prepared identity/provenance/
-full-reuse checks. Separate driver
-tests prove the explicit opt-in, unique/live-name guards, no-cleanup default,
-cleanup-failure retry, disabled image pulls, and read-only Music mounts. Run the
+equivalence, prior-run/cursor protection, prepared identity/provenance/full-reuse
+checks, and dynamic correction/refill-row preservation. Separate driver tests
+prove the explicit opt-in, unique/live-name guards, no-cleanup default,
+cleanup-failure retry, disabled image pulls, read-only Music mounts, and small
+candidate-limit environment propagation. Run the
 Rust suite serially when container drills are active so process startup contention
 is not mistaken for a persistence failure.
 
 Then run the applicable disposable fixture and large-DB rehearsals above. Record
 the actual report paths, image IDs, source/candidate counts, migration ledgers,
-comparison results, prepared run ID/reuse counts, restore recovery checkpoint,
-rollback binary, and any limitations. Never convert an unrun large-DB drill into
-a claimed pass.
+comparison results, prepared run ID/reuse counts, correction IDs/revisions,
+refill cursors and retry counts, restore recovery checkpoint, rollback binary,
+and any limitations. Never convert an unrun large-DB drill or an earlier image's
+result into a claimed pass for the current binary.
 
 ## 7. If an empty or wrong Instance appears
 

@@ -1065,7 +1065,7 @@ def build_parser() -> argparse.ArgumentParser:
     compare.add_argument("--candidate", type=Path, required=True)
     compare.add_argument("--allow-additions", action="store_true", help="allow additions only in reviewed Library scan tables")
     compare.add_argument("--require-prepared-reuse", action="store_true")
-    compare.add_argument("--allow-scan-changes", action="store_true", help="allow reviewed scan_status replacement only; scan_errors stay exact")
+    compare.add_argument("--allow-scan-changes", action="store_true", help="allow reviewed scan_status replacement and scan_errors resolution/new-file equivalence")
     compare.add_argument("--allow-prepared-changes", action="store_true", help="allow reviewed new runs and additive checkpoints")
     compare.add_argument("--output", type=Path)
 

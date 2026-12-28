@@ -142,6 +142,10 @@ exhaustion, and Session lifetime boundaries.
 Set `BIN`, `FIREFOX` (an absolute executable path), `GECKODRIVER`, or `FFMPEG`
 to override the default tool locations.
 
+See [Persistence and deployment](docs/persistence-deployment.md) for the required
+named-volume, backup, migration, verification, restore, and rollback gate,
+including Metadata Corrections and prepared Up Next refill continuations.
+
 See [Container build caching](docs/container-builds.md) for fast incremental
 Docker builds, optional BuildKit cache mounts, and the repeatable cache
 verification workflow.
