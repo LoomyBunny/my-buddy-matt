@@ -648,25 +648,103 @@ async fn process_anchor_batches(
         .fetch_one(&mut *tx)
         .await?;
 
-        // Preserve current lists and their candidates. Only lists being
-        // replaced by this run have their old candidate rows removed.
+        // Preserve current lists and their candidates. When replacing a list,
+        // retain its refill suffix only if every row is also the exact continuation
+        // in the new run. Validation is all-or-nothing per anchor so a partial or
+        // reordered suffix can never survive under the new list's provenance.
         sqlx::query(
             "WITH batch AS (\
                SELECT id FROM tracks WHERE id > ? ORDER BY id LIMIT ?\
+             ), \
+             replaced AS (\
+               SELECT l.user_id, l.track_id AS anchor_track_id, \
+                 old_run.candidate_limit AS old_candidate_limit \
+               FROM up_next_lists l \
+               JOIN up_next_runs old_run ON old_run.id = l.run_id \
+               WHERE l.user_id = ? AND l.track_id IN (SELECT id FROM batch) \
+                 AND l.run_id <> ?\
+             ), \
+             suffix_lists AS (\
+               SELECT r.* FROM replaced r \
+               WHERE EXISTS (\
+                 SELECT 1 FROM up_next_candidates c \
+                 WHERE c.user_id = r.user_id \
+                   AND c.anchor_track_id = r.anchor_track_id \
+                   AND c.position >= r.old_candidate_limit\
+               )\
+             ), \
+             new_prefix AS (\
+               SELECT r.user_id, r.anchor_track_id, COUNT(*) AS base_count \
+               FROM suffix_lists r \
+               CROSS JOIN tracks t ON t.id = r.anchor_track_id \
+               CROSS JOIN media_files preferred \
+                 ON preferred.id = t.preferred_media_file_id AND preferred.track_id = t.id \
+               CROSS JOIN up_next_base_scores anchor_score \
+                 ON anchor_score.run_id = ? AND anchor_score.track_id = r.anchor_track_id \
+               LEFT JOIN up_next_base_order anchor \
+                 ON anchor.run_id = ? AND anchor.track_id = r.anchor_track_id \
+               CROSS JOIN up_next_base_order candidate \
+                 ON candidate.run_id = ? AND candidate.position <= ? \
+               WHERE candidate.track_id <> r.anchor_track_id \
+                 AND CASE WHEN anchor.track_id IS NULL THEN candidate.position \
+                   ELSE candidate.position - (candidate.position > anchor.position) END < ? \
+               GROUP BY r.user_id, r.anchor_track_id\
+             ), \
+             suffix_check AS (\
+               SELECT r.user_id, r.anchor_track_id, r.old_candidate_limit, \
+                 COUNT(c.position) AS suffix_rows, \
+                 MIN(c.position) AS first_position, \
+                 MAX(c.position) AS last_position, \
+                 SUM(CASE WHEN candidate.track_id IS NULL THEN 1 ELSE 0 END) AS invalid_rows \
+               FROM suffix_lists r \
+               JOIN new_prefix np \
+                 ON np.user_id = r.user_id AND np.anchor_track_id = r.anchor_track_id \
+                AND np.base_count = r.old_candidate_limit \
+               JOIN up_next_candidates c \
+                 ON c.user_id = r.user_id AND c.anchor_track_id = r.anchor_track_id \
+                AND c.position >= r.old_candidate_limit \
+               LEFT JOIN up_next_base_order anchor \
+                 ON anchor.run_id = ? AND anchor.track_id = r.anchor_track_id \
+               LEFT JOIN up_next_base_order candidate \
+                 ON candidate.run_id = ? AND candidate.track_id = c.candidate_track_id \
+                AND candidate.base_score = c.score \
+                AND c.position = CASE WHEN anchor.track_id IS NULL THEN candidate.position \
+                  ELSE candidate.position - (candidate.position > anchor.position) END \
+               GROUP BY r.user_id, r.anchor_track_id, r.old_candidate_limit\
+             ), \
+             valid_suffix AS (\
+               SELECT user_id, anchor_track_id, old_candidate_limit \
+               FROM suffix_check \
+               WHERE first_position = old_candidate_limit \
+                 AND last_position = old_candidate_limit + suffix_rows - 1 \
+                 AND invalid_rows = 0\
              ) \
              DELETE FROM up_next_candidates \
              WHERE user_id = ? AND anchor_track_id IN (SELECT id FROM batch) \
                AND EXISTS (\
-                 SELECT 1 FROM up_next_lists l \
-                 WHERE l.user_id = up_next_candidates.user_id \
-                   AND l.track_id = up_next_candidates.anchor_track_id \
-                   AND l.run_id <> ?\
+                 SELECT 1 FROM replaced r \
+                 WHERE r.user_id = up_next_candidates.user_id \
+                   AND r.anchor_track_id = up_next_candidates.anchor_track_id\
+               ) \
+               AND NOT EXISTS (\
+                 SELECT 1 FROM valid_suffix v \
+                 WHERE v.user_id = up_next_candidates.user_id \
+                   AND v.anchor_track_id = up_next_candidates.anchor_track_id \
+                   AND up_next_candidates.position >= v.old_candidate_limit\
                )",
         )
         .bind(run.last_track_id)
         .bind(options.batch_size as i64)
         .bind(run.user_id)
         .bind(run_id)
+        .bind(run_id)
+        .bind(run_id)
+        .bind(run_id)
+        .bind(options.candidate_limit as i64)
+        .bind(options.candidate_limit as i64)
+        .bind(run_id)
+        .bind(run_id)
+        .bind(run.user_id)
         .execute(&mut *tx)
         .await?;
         sqlx::query(
@@ -725,13 +803,15 @@ async fn process_anchor_batches(
                AND NOT EXISTS (\
                  SELECT 1 FROM up_next_candidates existing \
                  WHERE existing.user_id = al.user_id \
-                   AND existing.anchor_track_id = al.track_id\
+                   AND existing.anchor_track_id = al.track_id \
+                   AND existing.position < ?\
                )",
         )
         .bind(run.last_track_id)
         .bind(options.batch_size as i64)
         .bind(run.user_id)
         .bind(run_id)
+        .bind(options.candidate_limit as i64)
         .bind(options.candidate_limit as i64)
         .bind(options.candidate_limit as i64)
         .execute(&mut *tx)
