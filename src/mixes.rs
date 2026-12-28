@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::{Sqlite, SqlitePool, Transaction};
 
+use crate::feedback::{self, FeedbackProfile};
 use crate::library::normalize_component;
 
 const DEFAULT_MIX_SIZE: usize = 25;
@@ -168,6 +169,14 @@ impl MixTrack {
     pub fn album_placeholder_svg(&self) -> String {
         crate::placeholder::Placeholder::from_name(&self.album_title).svg()
     }
+
+    /// Primary credited Artist for server-rendered feedback controls. Saved
+    /// Mixes intentionally return None because their immutable snapshots do
+    /// not retain live Artist IDs; the feedback handler can resolve the source
+    /// Track instead.
+    pub fn primary_artist_id(&self) -> Option<i64> {
+        self.artist_ids.first().copied()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -227,10 +236,17 @@ where
     MixError::Internal(anyhow::Error::new(error).context(context))
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct CacheInner {
+    users: HashMap<i64, UserCache>,
+}
+
+#[derive(Debug)]
+struct UserCache {
     day: String,
     genre_enabled: bool,
+    weights_key: String,
+    feedback_fingerprint: String,
     candidates: HashMap<String, MixCandidate>,
 }
 
@@ -243,49 +259,90 @@ pub struct MixCache {
 impl MixCache {
     pub fn new() -> Self {
         Self {
-            inner: Mutex::new(CacheInner {
-                day: String::new(),
-                genre_enabled: true,
-                candidates: HashMap::new(),
-            }),
+            inner: Mutex::new(CacheInner::default()),
             next_id: AtomicU64::new(0),
         }
     }
 
-    fn valid(&self, day: &str, genre_enabled: bool) -> Option<Vec<MixCandidate>> {
+    fn valid(
+        &self,
+        day: &str,
+        user_id: i64,
+        genre_enabled: bool,
+        weights_key: &str,
+        feedback_fingerprint: &str,
+    ) -> Option<Vec<MixCandidate>> {
         let inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
-        if inner.day != day || inner.genre_enabled != genre_enabled {
+        let cache = inner.users.get(&user_id)?;
+        if cache.day != day
+            || cache.genre_enabled != genre_enabled
+            || cache.weights_key != weights_key
+            || cache.feedback_fingerprint != feedback_fingerprint
+            || cache.candidates.is_empty()
+        {
             return None;
         }
-        let mut candidates = inner.candidates.values().cloned().collect::<Vec<_>>();
+        let mut candidates = cache.candidates.values().cloned().collect::<Vec<_>>();
         candidates.sort_by_key(|candidate| candidate.kind.order());
         Some(candidates)
     }
 
-    fn replace(&self, day: String, genre_enabled: bool, candidates: Vec<MixCandidate>) {
+    fn replace(
+        &self,
+        day: String,
+        user_id: i64,
+        genre_enabled: bool,
+        weights_key: String,
+        feedback_fingerprint: String,
+        candidates: &[MixCandidate],
+    ) {
         let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
-        inner.day = day;
-        inner.genre_enabled = genre_enabled;
-        inner.candidates = candidates
-            .into_iter()
-            .map(|candidate| (candidate.generation_key.clone(), candidate))
-            .collect();
+        inner.users.insert(
+            user_id,
+            UserCache {
+                day,
+                genre_enabled,
+                weights_key,
+                feedback_fingerprint,
+                candidates: candidates
+                    .iter()
+                    .cloned()
+                    .map(|candidate| (candidate.generation_key.clone(), candidate))
+                    .collect(),
+            },
+        );
     }
 
-    pub(crate) fn get(&self, generation_key: &str) -> Option<MixCandidate> {
+    pub(crate) fn get(
+        &self,
+        generation_key: &str,
+        user_id: i64,
+        feedback_fingerprint: &str,
+    ) -> Option<MixCandidate> {
+        let inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        let cache = inner.users.get(&user_id)?;
+        if cache.feedback_fingerprint != feedback_fingerprint {
+            return None;
+        }
+        cache.candidates.get(generation_key).cloned()
+    }
+
+    pub(crate) fn invalidate_user(&self, user_id: i64) {
         self.inner
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .candidates
-            .get(generation_key)
-            .cloned()
+            .users
+            .remove(&user_id);
     }
 
     pub(crate) fn mark_saved(&self, generation_key: &str, mix_id: i64) {
         let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
-        if let Some(candidate) = inner.candidates.get_mut(generation_key) {
-            candidate.saved_mix_id = Some(mix_id);
-            candidate.saved_url = format!("/mixes/{mix_id}");
+        for cache in inner.users.values_mut() {
+            if let Some(candidate) = cache.candidates.get_mut(generation_key) {
+                candidate.saved_mix_id = Some(mix_id);
+                candidate.saved_url = format!("/mixes/{mix_id}");
+                break;
+            }
         }
     }
 
@@ -307,6 +364,16 @@ impl Default for MixCache {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn weights_cache_key(weights: &MixWeights) -> String {
+    format!(
+        "{}:{}:{}:{}",
+        weights.genre.to_bits(),
+        weights.history.to_bits(),
+        weights.sonic.to_bits(),
+        weights.diversity.to_bits()
+    )
 }
 
 #[derive(Clone, Debug, sqlx::FromRow)]
@@ -359,22 +426,52 @@ pub async fn daily_candidates(
     refresh: bool,
 ) -> Result<Vec<MixCandidate>, MixError> {
     let day = Local::now().date_naive().to_string();
-    if !refresh && let Some(candidates) = cache.valid(&day, genre_enabled) {
+    let feedback = feedback::load_profile(pool, user_id)
+        .await
+        .map_err(|error| internal(error, "failed to load Mix feedback"))?;
+    let feedback_fingerprint = feedback.fingerprint();
+    let weights_key = weights_cache_key(weights);
+    if !refresh
+        && let Some(candidates) = cache.valid(
+            &day,
+            user_id,
+            genre_enabled,
+            &weights_key,
+            &feedback_fingerprint,
+        )
+    {
         return Ok(candidates);
     }
 
     let mut candidates = Vec::with_capacity(MixKind::ALL.len());
     for kind in MixKind::ALL {
-        let candidate =
-            generate_candidate(pool, cache, user_id, weights, genre_enabled, &day, kind).await?;
+        let candidate = generate_candidate(
+            pool,
+            cache,
+            user_id,
+            weights,
+            genre_enabled,
+            &day,
+            kind,
+            &feedback,
+        )
+        .await?;
         candidates.push(candidate);
     }
-    cache.replace(day, genre_enabled, candidates);
-    Ok(cache
-        .valid(&Local::now().date_naive().to_string(), genre_enabled)
-        .unwrap_or_default())
+    cache.replace(
+        day,
+        user_id,
+        genre_enabled,
+        weights_key,
+        feedback_fingerprint,
+        &candidates,
+    );
+    // Return this generation directly. Re-reading a shared cache slot could
+    // turn a concurrent replacement or invalidation into a successful empty page.
+    Ok(candidates)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn generate_candidate(
     pool: &SqlitePool,
     cache: &MixCache,
@@ -383,6 +480,7 @@ async fn generate_candidate(
     genre_enabled: bool,
     day: &str,
     kind: MixKind,
+    feedback: &FeedbackProfile,
 ) -> Result<MixCandidate, MixError> {
     let now = Utc::now();
     let cutoff_30 = (now - Duration::days(30)).to_rfc3339_opts(SecondsFormat::Millis, true);
@@ -395,9 +493,12 @@ async fn generate_candidate(
         .into_iter()
         .filter(|row| is_eligible(row, kind))
         .collect::<Vec<_>>();
-    let candidate_pool_size = eligible_rows.len();
-
-    let eligible_tracks = tracks_from_rows(pool, eligible_rows).await?;
+    let eligible_tracks = tracks_from_rows(pool, eligible_rows)
+        .await?
+        .into_iter()
+        .filter(|track| feedback.allows(track.id, &track.artist_ids))
+        .collect::<Vec<_>>();
+    let candidate_pool_size = eligible_tracks.len();
     let profile = load_genre_profile(
         pool,
         user_id,
@@ -407,15 +508,19 @@ async fn generate_candidate(
         &eligible_tracks,
     )
     .await?;
-    let mut tracks = rank_tracks(eligible_tracks, &profile, kind, weights, genre_enabled, now);
 
-    // Fill remaining slots with any available tracks not already selected,
-    // so a Mix always tries to reach MIX_SIZE even when local listening
-    // history does not cover enough eligible tracks.
+    // Fill remaining slots with any available Tracks not already selected.
+    // With positive feedback, eligible and fill Tracks are ranked together so
+    // a like can affect the complete subsequent Mix rather than only storage.
+    // With no positive signal this preserves the original rank-then-fill path.
     let target_size = mix_size();
-    if tracks.len() < target_size {
-        let exclude_ids = tracks.iter().map(|t| t.id).collect::<Vec<_>>();
-        let fill_count = target_size - tracks.len();
+    let mut fill_tracks = Vec::new();
+    if eligible_tracks.len() < target_size {
+        let exclude_ids = eligible_tracks
+            .iter()
+            .map(|track| track.id)
+            .collect::<Vec<_>>();
+        let fill_count = target_size - eligible_tracks.len();
         let fill_rows = load_fill_rows(
             pool,
             user_id,
@@ -425,13 +530,41 @@ async fn generate_candidate(
             fill_count,
         )
         .await?;
-        let fill_tracks = tracks_from_rows(pool, fill_rows).await?;
-        tracks.extend(fill_tracks);
+        fill_tracks = tracks_from_rows(pool, fill_rows)
+            .await?
+            .into_iter()
+            .filter(|track| feedback.allows(track.id, &track.artist_ids))
+            .collect();
     }
+    let tracks = if feedback.has_positive() {
+        let mut combined = eligible_tracks;
+        combined.extend(fill_tracks);
+        rank_tracks(
+            combined,
+            &profile,
+            kind,
+            weights,
+            genre_enabled,
+            now,
+            feedback,
+        )
+    } else {
+        let mut tracks = rank_tracks(
+            eligible_tracks,
+            &profile,
+            kind,
+            weights,
+            genre_enabled,
+            now,
+            feedback,
+        );
+        tracks.extend(fill_tracks);
+        tracks
+    };
 
     let generation_key = cache.next_generation_key(day, kind);
     let analyzer_versions = load_analyzer_versions(pool).await?;
-    let selection_inputs = json!({
+    let mut selection_inputs = json!({
         "day": day,
         "kind": kind.as_str(),
         "theme": profile.theme,
@@ -448,6 +581,20 @@ async fn generate_candidate(
         },
         "generated_at": now.to_rfc3339_opts(SecondsFormat::Millis, true),
     });
+    if !feedback.is_empty() {
+        selection_inputs["feedback"] = json!({
+            "schema_version": feedback::FEEDBACK_SCHEMA_VERSION,
+            "ranker_version": feedback::FEEDBACK_RANKER_VERSION,
+            "fingerprint": feedback.fingerprint(),
+            "direct_like_boost": feedback::DIRECT_LIKE_BOOST,
+            "artist_boost_per_liked_track": feedback::ARTIST_LIKE_BOOST_PER_TRACK,
+            "artist_boost_cap": feedback::ARTIST_LIKE_BOOST_CAP,
+            "genre_boost_per_liked_track": feedback::GENRE_LIKE_BOOST_PER_TRACK,
+            "genre_boost_cap": feedback::GENRE_LIKE_BOOST_CAP,
+            "negative_track_ids": feedback.negative_track_ids,
+            "excluded_artist_ids": feedback.excluded_artist_ids,
+        });
+    }
     let selection_inputs_json = serde_json::to_string(&selection_inputs)
         .map_err(|error| internal(error, "failed to serialize Mix selection inputs"))?;
     let weights_json = serde_json::to_string(weights)
@@ -535,8 +682,9 @@ async fn load_fill_rows(
     limit: usize,
 ) -> Result<Vec<CandidateRow>, MixError> {
     if exclude_ids.is_empty() || limit == 0 {
-        // No exclusions means every track is eligible; just take the first N.
-        let sql = "WITH play_stats AS (\
+        // No Track ID exclusions means every feedback-eligible Track can fill.
+        let sql = format!(
+            "WITH play_stats AS (\
            SELECT track_id, \
              COUNT(*) AS all_full_listens, \
              SUM(CASE WHEN crossed_at >= ? THEN 1 ELSE 0 END) AS full_listens_30, \
@@ -560,11 +708,15 @@ async fn load_fill_rows(
          LEFT JOIN play_stats ps ON ps.track_id = t.id \
          LEFT JOIN track_enrichment e ON e.track_id = t.id \
            AND e.source_media_file_id = t.preferred_media_file_id \
+         WHERE {} \
          ORDER BY t.id \
-         LIMIT ?";
-        return sqlx::query_as::<_, CandidateRow>(sql)
+         LIMIT ?",
+            feedback::ELIGIBLE_TRACK_SQL
+        );
+        return sqlx::query_as::<_, CandidateRow>(&sql)
             .bind(cutoff_30)
             .bind(cutoff_90)
+            .bind(user_id)
             .bind(user_id)
             .bind(limit as i64)
             .fetch_all(pool)
@@ -598,9 +750,10 @@ async fn load_fill_rows(
          LEFT JOIN play_stats ps ON ps.track_id = t.id \
          LEFT JOIN track_enrichment e ON e.track_id = t.id \
            AND e.source_media_file_id = t.preferred_media_file_id \
-         WHERE t.id NOT IN ({placeholders}) \
+         WHERE t.id NOT IN ({placeholders}) AND {} \
          ORDER BY t.id \
-         LIMIT ?"
+         LIMIT ?",
+        feedback::ELIGIBLE_TRACK_SQL
     );
     let mut query = sqlx::query_as::<_, CandidateRow>(&sql)
         .bind(cutoff_30)
@@ -610,6 +763,7 @@ async fn load_fill_rows(
         query = query.bind(id);
     }
     query
+        .bind(user_id)
         .bind(limit as i64)
         .fetch_all(pool)
         .await
@@ -846,6 +1000,7 @@ enum RankingKind {
     LocalRecommendation,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn rank_tracks(
     rows: Vec<MixTrack>,
     profile: &GenreProfile,
@@ -853,6 +1008,7 @@ fn rank_tracks(
     weights: &MixWeights,
     genre_enabled: bool,
     now: DateTime<Utc>,
+    feedback: &FeedbackProfile,
 ) -> Vec<MixTrack> {
     rank_tracks_inner(
         rows,
@@ -863,6 +1019,7 @@ fn rank_tracks(
         now,
         Some(mix_size()),
         None,
+        feedback,
     )
 }
 
@@ -872,6 +1029,7 @@ fn rank_local_tracks(
     weights: &MixWeights,
     now: DateTime<Utc>,
     anchor: &MixTrack,
+    feedback: &FeedbackProfile,
 ) -> Vec<MixTrack> {
     rank_tracks_inner(
         rows,
@@ -882,6 +1040,7 @@ fn rank_local_tracks(
         now,
         None,
         Some(anchor),
+        feedback,
     )
 }
 
@@ -892,6 +1051,7 @@ fn ranking_base_score(
     weights: &MixWeights,
     genre_enabled: bool,
     now: DateTime<Utc>,
+    feedback: &FeedbackProfile,
 ) -> f64 {
     let genre = if genre_enabled {
         genre_affinity(track, profile)
@@ -902,11 +1062,13 @@ fn ranking_base_score(
         RankingKind::Mix(kind) => history_score(track, kind, now),
         RankingKind::LocalRecommendation => local_history_score(track, now),
     };
-    if genre_enabled {
+    let base = if genre_enabled {
         weights.genre * genre + weights.history * history
     } else {
         weights.history * history
-    }
+    };
+    let boost = feedback.affinity_boost(track.id, &track.artist_ids, &track.genres);
+    if boost == 0.0 { base } else { base + boost }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -919,11 +1081,14 @@ fn rank_tracks_inner(
     now: DateTime<Utc>,
     limit_before_ordering: Option<usize>,
     anchor: Option<&MixTrack>,
+    feedback: &FeedbackProfile,
 ) -> Vec<MixTrack> {
     let mut scored = rows
         .into_iter()
+        .filter(|track| feedback.allows(track.id, &track.artist_ids))
         .map(|mut track| {
-            let base = ranking_base_score(&track, profile, kind, weights, genre_enabled, now);
+            let base =
+                ranking_base_score(&track, profile, kind, weights, genre_enabled, now, feedback);
             track.base_score = base;
             ScoredTrack { track, base }
         })
@@ -1302,6 +1467,7 @@ pub(crate) fn score_local_base_batch(
     profile: &LocalBaseProfile,
     weights: &MixWeights,
     now: DateTime<Utc>,
+    feedback: &FeedbackProfile,
 ) {
     let profile = GenreProfile {
         theme: String::new(),
@@ -1315,6 +1481,7 @@ pub(crate) fn score_local_base_batch(
             weights,
             true,
             now,
+            feedback,
         );
     }
 }
@@ -1360,6 +1527,9 @@ pub async fn local_recommendations(
         .and_utc();
     let cutoff_30 = (now - Duration::days(30)).to_rfc3339_opts(SecondsFormat::Millis, true);
     let cutoff_90 = (now - Duration::days(90)).to_rfc3339_opts(SecondsFormat::Millis, true);
+    let feedback = feedback::load_profile(pool, user_id)
+        .await
+        .map_err(|error| internal(error, "failed to load local recommendation feedback"))?;
     let all_rows = load_candidate_rows(pool, user_id, &cutoff_30, &cutoff_90).await?;
     let current_row = all_rows
         .iter()
@@ -1446,7 +1616,11 @@ pub async fn local_recommendations(
         .into_iter()
         .filter(|row| !excluded.contains(&row.id))
         .collect::<Vec<_>>();
-    let candidate_tracks = tracks_from_rows(pool, candidate_rows).await?;
+    let candidate_tracks = tracks_from_rows(pool, candidate_rows)
+        .await?
+        .into_iter()
+        .filter(|track| feedback.allows(track.id, &track.artist_ids))
+        .collect::<Vec<_>>();
     let current_track = tracks_from_rows(pool, vec![current_row])
         .await?
         .into_iter()
@@ -1464,7 +1638,14 @@ pub async fn local_recommendations(
         &candidate_tracks,
     )
     .await?;
-    let ranked = rank_local_tracks(candidate_tracks, &profile, weights, now, &current_track);
+    let ranked = rank_local_tracks(
+        candidate_tracks,
+        &profile,
+        weights,
+        now,
+        &current_track,
+        &feedback,
+    );
     let total_matching = ranked.len();
     let take = limit
         .map(|value| usize::try_from(value).unwrap_or(usize::MAX))
@@ -1556,8 +1737,11 @@ pub async fn save_candidate_for_playback(
         });
     }
 
+    let feedback = feedback::load_profile(pool, user_id)
+        .await
+        .map_err(|error| internal(error, "failed to validate Mix candidate feedback"))?;
     let candidate = cache
-        .get(generation_key)
+        .get(generation_key, user_id, &feedback.fingerprint())
         .ok_or_else(|| invalid("Mix candidate is no longer available; refresh Mixes"))?;
     if !candidate.tracks.iter().any(|track| track.id == track_id) {
         return Err(invalid("Mix candidate does not contain this Track"));
@@ -1774,6 +1958,8 @@ mod tests {
     };
     use std::collections::HashMap;
 
+    use crate::feedback::FeedbackProfile;
+
     fn track(id: i64, album_id: i64, artist_ids: Vec<i64>) -> MixTrack {
         MixTrack {
             id,
@@ -1867,6 +2053,7 @@ mod tests {
             &weights,
             chrono::Utc::now(),
             &anchor,
+            &FeedbackProfile::default(),
         );
         assert_eq!(
             ranked[0].id, 2,
@@ -1876,7 +2063,14 @@ mod tests {
         let rows = (0..30)
             .map(|id| track(id, id, vec![id]))
             .collect::<Vec<_>>();
-        let complete = rank_local_tracks(rows, &profile, &weights, chrono::Utc::now(), &anchor);
+        let complete = rank_local_tracks(
+            rows,
+            &profile,
+            &weights,
+            chrono::Utc::now(),
+            &anchor,
+            &FeedbackProfile::default(),
+        );
         assert_eq!(complete.len(), 30);
     }
 

@@ -12,6 +12,7 @@ use super::{
     load_state, load_state_tx, weights_fingerprint,
 };
 use crate::db::HOST_ROLE;
+use crate::feedback::{self, ELIGIBLE_TRACK_SQL};
 use crate::mixes::{self, LocalBaseProfile, MixWeights};
 
 #[derive(Debug)]
@@ -286,6 +287,9 @@ async fn score_batches(
     }
 
     let profile = ensure_genre_profile(pool, &run, worker_token).await?;
+    let feedback = feedback::load_profile(pool, run.user_id)
+        .await
+        .map_err(|error| anyhow!(error.to_string()))?;
     let now = ranking_time(&run)?;
     let mut gate_index = 0usize;
     loop {
@@ -307,7 +311,7 @@ async fn score_batches(
         if batch.is_empty() {
             break;
         }
-        mixes::score_local_base_batch(&mut batch, &profile, weights, now);
+        mixes::score_local_base_batch(&mut batch, &profile, weights, now, &feedback);
         let last_track_id = batch.last().expect("nonempty batch").id;
 
         let mut tx = crate::db::begin_immediate(pool).await?;
@@ -363,30 +367,41 @@ async fn load_base_order_batch(
     run: &RunRow,
     batch_size: usize,
 ) -> Result<Vec<(i64, f64)>> {
+    // Base scores cover every playable Track so an excluded Track can still be
+    // an anchor. Only the materialized candidate ordering omits active feedback
+    // exclusions; keyset cursors always refer to the last eligible row.
     if let Some(cursor_score) = run.order_cursor_score {
-        sqlx::query_as::<_, (i64, f64)>(
-            "SELECT track_id, base_score FROM up_next_base_scores \
-             WHERE run_id = ? AND (base_score < ? OR (base_score = ? AND track_id > ?)) \
-             ORDER BY base_score DESC, track_id ASC LIMIT ?",
-        )
-        .bind(run.id)
-        .bind(cursor_score)
-        .bind(cursor_score)
-        .bind(run.order_cursor_track_id)
-        .bind(batch_size as i64)
-        .fetch_all(pool)
-        .await
-        .context("failed to load resumed Up Next base-order batch")
+        let sql = format!(
+            "SELECT s.track_id, s.base_score FROM up_next_base_scores s \
+             JOIN tracks t ON t.id = s.track_id \
+             WHERE s.run_id = ? AND {ELIGIBLE_TRACK_SQL} \
+               AND (s.base_score < ? OR (s.base_score = ? AND s.track_id > ?)) \
+             ORDER BY s.base_score DESC, s.track_id ASC LIMIT ?"
+        );
+        sqlx::query_as::<_, (i64, f64)>(&sql)
+            .bind(run.id)
+            .bind(run.user_id)
+            .bind(cursor_score)
+            .bind(cursor_score)
+            .bind(run.order_cursor_track_id)
+            .bind(batch_size as i64)
+            .fetch_all(pool)
+            .await
+            .context("failed to load resumed Up Next base-order batch")
     } else {
-        sqlx::query_as::<_, (i64, f64)>(
-            "SELECT track_id, base_score FROM up_next_base_scores \
-             WHERE run_id = ? ORDER BY base_score DESC, track_id ASC LIMIT ?",
-        )
-        .bind(run.id)
-        .bind(batch_size as i64)
-        .fetch_all(pool)
-        .await
-        .context("failed to load initial Up Next base-order batch")
+        let sql = format!(
+            "SELECT s.track_id, s.base_score FROM up_next_base_scores s \
+             JOIN tracks t ON t.id = s.track_id \
+             WHERE s.run_id = ? AND {ELIGIBLE_TRACK_SQL} \
+             ORDER BY s.base_score DESC, s.track_id ASC LIMIT ?"
+        );
+        sqlx::query_as::<_, (i64, f64)>(&sql)
+            .bind(run.id)
+            .bind(run.user_id)
+            .bind(batch_size as i64)
+            .fetch_all(pool)
+            .await
+            .context("failed to load initial Up Next base-order batch")
     }
 }
 
@@ -411,15 +426,19 @@ async fn ensure_base_order(
                 tx.rollback().await?;
                 return Err(anyhow!(Superseded));
             }
-            let (expected, actual) = sqlx::query_as::<_, (i64, i64)>(
+            let sql = format!(
                 "SELECT \
-                   (SELECT COUNT(*) FROM up_next_base_scores WHERE run_id = ?), \
-                   (SELECT COUNT(*) FROM up_next_base_order WHERE run_id = ?)",
-            )
-            .bind(run_id)
-            .bind(run_id)
-            .fetch_one(&mut *tx)
-            .await?;
+                   (SELECT COUNT(*) FROM up_next_base_scores s \
+                    JOIN tracks t ON t.id = s.track_id \
+                    WHERE s.run_id = ? AND {ELIGIBLE_TRACK_SQL}), \
+                   (SELECT COUNT(*) FROM up_next_base_order WHERE run_id = ?)"
+            );
+            let (expected, actual) = sqlx::query_as::<_, (i64, i64)>(&sql)
+                .bind(run_id)
+                .bind(run.user_id)
+                .bind(run_id)
+                .fetch_one(&mut *tx)
+                .await?;
             if expected != actual {
                 anyhow::bail!("Up Next base ordering stored {actual} of {expected} Tracks");
             }
@@ -664,10 +683,10 @@ async fn process_anchor_batches(
         .execute(&mut *tx)
         .await?;
 
-        // Only global positions 0..=limit can contribute to a prefix. If the
-        // anchor is in that range, later rows shift down one; otherwise the
-        // first `limit` rows are already the answer. This is one indexed join
-        // per batch rather than one window query per anchor.
+        // Only eligible global positions 0..=limit can contribute to a prefix.
+        // Included anchors shift later rows down one. An excluded anchor has a
+        // base score but no candidate-order row, so the first `limit` eligible
+        // rows are used unchanged and the excluded Track can still anchor Up Next.
         sqlx::query(
             "WITH batch AS (\
                SELECT id FROM tracks WHERE id > ? ORDER BY id LIMIT ?\
@@ -676,18 +695,22 @@ async fn process_anchor_batches(
                user_id, anchor_track_id, position, candidate_track_id, score\
              ) \
              SELECT al.user_id, al.track_id, \
-               candidate.position - (candidate.position > anchor.position), \
+               CASE WHEN anchor.track_id IS NULL THEN candidate.position \
+                 ELSE candidate.position - (candidate.position > anchor.position) END, \
                candidate.track_id, candidate.base_score \
              FROM batch b \
              CROSS JOIN up_next_lists al \
                ON al.user_id = ? AND al.track_id = b.id \
               AND al.run_id = ? AND al.status = 'ready' \
-             CROSS JOIN up_next_base_order anchor \
+             CROSS JOIN up_next_base_scores anchor_score \
+               ON anchor_score.run_id = al.run_id AND anchor_score.track_id = al.track_id \
+             LEFT JOIN up_next_base_order anchor \
                ON anchor.run_id = al.run_id AND anchor.track_id = al.track_id \
              CROSS JOIN up_next_base_order candidate \
                ON candidate.run_id = al.run_id AND candidate.position <= ? \
-             WHERE candidate.track_id <> anchor.track_id \
-               AND candidate.position - (candidate.position > anchor.position) < ? \
+             WHERE candidate.track_id <> al.track_id \
+               AND CASE WHEN anchor.track_id IS NULL THEN candidate.position \
+                 ELSE candidate.position - (candidate.position > anchor.position) END < ? \
                AND NOT EXISTS (\
                  SELECT 1 FROM up_next_candidates existing \
                  WHERE existing.user_id = al.user_id \
@@ -812,8 +835,30 @@ async fn prepare_after_scan(
     let scanner_generation = library_generation(pool).await?;
     let ranking_date = Utc::now().date_naive().to_string();
     let weights_hash = weights_fingerprint(weights)?;
-    let input_fingerprint = fingerprint(&(RANKER_VERSION, &ranking_date, &weights_hash))?;
-    let state = load_state(pool).await?;
+    // Read the profile and revision on the same side of every feedback commit.
+    // prepare_run still fences a write that arrives after this consistent pair.
+    let (feedback_profile, state) = loop {
+        let before = load_state(pool).await?;
+        let profile = feedback::load_profile(pool, user_id)
+            .await
+            .map_err(|error| anyhow!(error.to_string()))?;
+        let after = load_state(pool).await?;
+        if before.input_revision == after.input_revision {
+            break (profile, after);
+        }
+    };
+    // Preserve the exact v2 input identity when no feedback exists. Active
+    // feedback adds its content fingerprint in addition to input_revision.
+    let input_fingerprint = if feedback_profile.is_empty() {
+        fingerprint(&(RANKER_VERSION, &ranking_date, &weights_hash))?
+    } else {
+        fingerprint(&(
+            RANKER_VERSION,
+            &ranking_date,
+            &weights_hash,
+            feedback_profile.fingerprint(),
+        ))?
+    };
     let input = RunInput {
         user_id,
         worker_token,

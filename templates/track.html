@@ -18,6 +18,43 @@
         {% else %}
         <p class="empty-note">No Media Files are currently available for this retained Track.</p>
         {% endif %}
+        <details class="recommendation-feedback">
+          <summary>Recommendation feedback</summary>
+          <p>Likes add a direct affinity boost and boost related Tracks. Negative Track feedback and excluded Artists affect future Mix and Up Next candidates.</p>
+          <form method="post" action="/feedback">
+            <input type="hidden" name="track_id" value="{{ track.id }}">
+            <input type="hidden" name="anchor_track_id" value="{{ track.id }}">
+            <input type="hidden" name="context" value="track:{{ track.id }}">
+            <input type="hidden" name="return_to" value="/tracks/{{ track.id }}">
+            <button type="submit" name="signal" value="like">Like · more like this</button>
+            <button type="submit" name="signal" value="dislike">Dislike · less like this</button>
+            <button type="submit" name="signal" value="not_interested">Not interested</button>
+            <button type="submit" name="signal" value="retract">Clear Track feedback</button>
+          </form>
+          {% if artists.is_empty() %}
+          <form method="post" action="/feedback">
+            <input type="hidden" name="artist_id" value="{{ track.album_artist_id }}">
+            <input type="hidden" name="source_track_id" value="{{ track.id }}">
+            <input type="hidden" name="anchor_track_id" value="{{ track.id }}">
+            <input type="hidden" name="context" value="track:{{ track.id }}">
+            <input type="hidden" name="return_to" value="/tracks/{{ track.id }}">
+            <button type="submit" name="signal" value="exclude_artist">Exclude {{ track.album_artist_name }}</button>
+            <button type="submit" name="signal" value="retract">Allow {{ track.album_artist_name }} again</button>
+          </form>
+          {% else %}
+          {% for artist in artists %}
+          <form method="post" action="/feedback">
+            <input type="hidden" name="artist_id" value="{{ artist.id }}">
+            <input type="hidden" name="source_track_id" value="{{ track.id }}">
+            <input type="hidden" name="anchor_track_id" value="{{ track.id }}">
+            <input type="hidden" name="context" value="track:{{ track.id }}">
+            <input type="hidden" name="return_to" value="/tracks/{{ track.id }}">
+            <button type="submit" name="signal" value="exclude_artist">Exclude {{ artist.name }}</button>
+            <button type="submit" name="signal" value="retract">Allow {{ artist.name }} again</button>
+          </form>
+          {% endfor %}
+          {% endif %}
+        </details>
         <dl>
           <dt>Title</dt>
           <dd>{{ track.title }}</dd>

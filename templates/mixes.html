@@ -56,6 +56,31 @@
         <span class="track-meta">{{ track.artist_names }} · {{ track.album_title }} · {{ track.duration_display }}</span>
         <span class="track-meta">Genres: {{ track.genres_display }} · BPM: {{ track.bpm_display }} · Key: {{ track.key_display }} · Energy: {{ track.energy_display }} · Loudness: {{ track.lufs_display }}</span>
         <span class="track-score">Flow score {{ track.score_display }}</span>
+        <details class="recommendation-feedback">
+          <summary>Recommendation feedback</summary>
+          <p>Likes boost this Track and related Artist/genre affinity. Dislikes and Not interested exclude it from future candidates until cleared.</p>
+          <form method="post" action="/feedback">
+            <input type="hidden" name="track_id" value="{{ track.id }}">
+            <input type="hidden" name="anchor_track_id" value="{{ track.id }}">
+            <input type="hidden" name="context" value="mix-candidate:{{ candidate.kind.as_str() }}">
+            <input type="hidden" name="return_to" value="/mixes{% if !genre_enabled %}?genre=off{% endif %}">
+            <button type="submit" name="signal" value="like">Like · more like this</button>
+            <button type="submit" name="signal" value="dislike">Dislike · less like this</button>
+            <button type="submit" name="signal" value="not_interested">Not interested</button>
+            <button type="submit" name="signal" value="retract">Clear Track feedback</button>
+          </form>
+          <form method="post" action="/feedback">
+            <input type="hidden" name="source_track_id" value="{{ track.id }}">
+            <input type="hidden" name="anchor_track_id" value="{{ track.id }}">
+            {% match track.primary_artist_id() %}
+            {% when Some with (artist_id) %}<input type="hidden" name="artist_id" value="{{ artist_id }}">
+            {% when None %}{% endmatch %}
+            <input type="hidden" name="context" value="mix-candidate:{{ candidate.kind.as_str() }}">
+            <input type="hidden" name="return_to" value="/mixes{% if !genre_enabled %}?genre=off{% endif %}">
+            <button type="submit" name="signal" value="exclude_artist">Exclude Artist</button>
+            <button type="submit" name="signal" value="retract">Allow Artist again</button>
+          </form>
+        </details>
       </li>
       {% endfor %}
     </ol>
