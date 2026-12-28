@@ -1,22 +1,40 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
 use axum::Json;
-use axum::extract::{Path as AxumPath, State};
+use axum::extract::{FromRef, Path as AxumPath, State};
+use axum::http::StatusCode;
 use my_buddy_matt::library::{ScanCoordinator, ScanOptions};
 use my_buddy_matt::metadata_coverage::corrections::{
     CorrectionField, CorrectionInput, CorrectionOperation, store_correction,
 };
-use my_buddy_matt::mixes::MixWeights;
+use my_buddy_matt::mixes::{MixCache, MixWeights};
+use my_buddy_matt::musicbrainz::{
+    MusicBrainzService, MusicBrainzTransport, SystemClock, TransportRequest, TransportResponse,
+    USER_AGENT,
+};
 use my_buddy_matt::playback::FullListenRequest;
+use my_buddy_matt::routes::{AppState, DailyArtistsCache};
 use my_buddy_matt::up_next::{
     PreparedUpNext, RefillError, RefillRequest, RefillState, prepare_refill, refill_handler,
 };
 use my_buddy_matt::{db, scan_lifecycle, up_next};
 use sqlx::SqlitePool;
 use tempfile::TempDir;
+
+struct CountingTransport {
+    calls: AtomicUsize,
+}
+
+impl MusicBrainzTransport for CountingTransport {
+    fn get(&self, _request: TransportRequest) -> Result<TransportResponse, String> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Err("outbound calls are forbidden in this test".into())
+    }
+}
 
 struct Fixture {
     _temp: TempDir,
@@ -223,12 +241,83 @@ async fn protected_counts(pool: &SqlitePool) -> Vec<(&'static str, i64)> {
 fn public_handler_accepts_the_integrators_existing_app_state() {
     use axum::Router;
     use axum::routing::post;
-    use my_buddy_matt::routes::AppState;
 
     let _: Router<Arc<AppState>> = Router::new().route(
         "/api/playback-sessions/:session_id/up-next/refill",
         post(refill_handler),
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn public_refill_handler_makes_zero_provider_transport_calls() {
+    let fixture = Fixture::new(7, 3);
+    let (pool, weights) = fixture.scan().await;
+    let tracks = track_ids(&pool).await;
+    let anchor = tracks[3];
+    let initial = prepared(&pool, &weights, anchor).await;
+    assert_eq!(initial.status, "ready");
+    let mut session_tracks = vec![anchor];
+    session_tracks.extend(ids(&initial.candidates));
+
+    let transport = Arc::new(CountingTransport {
+        calls: AtomicUsize::new(0),
+    });
+    let service = MusicBrainzService::with_options(
+        pool.clone(),
+        transport.clone(),
+        Arc::new(SystemClock),
+        "http://127.0.0.1:9/ws/2".into(),
+        USER_AGENT.into(),
+        Duration::ZERO,
+    );
+    let state = Arc::new(AppState {
+        pool: pool.clone(),
+        music_dir: fixture.music_dir.clone(),
+        scan_options: ScanOptions {
+            batch_size: 25,
+            batch_delay: Duration::ZERO,
+            test_gate_dir: None,
+        },
+        up_next_options: up_next::UpNextOptions::default(),
+        scan_coordinator: Arc::new(ScanCoordinator::new(false)),
+        mix_cache: Arc::new(MixCache::new()),
+        daily_artists_cache: Arc::new(DailyArtistsCache::new()),
+        mix_weights: weights.clone(),
+        musicbrainz: Arc::new(service),
+        expected_authorities: Arc::from(vec!["localhost".to_string()]),
+    });
+
+    let premature = RefillRequest {
+        queue_index: 0,
+        ..request_for(&initial, session_tracks.clone())
+    };
+    let error = refill_handler(
+        State(RefillState::from_ref(&state)),
+        AxumPath("outbound-proof".to_string()),
+        Json(premature),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.status(), StatusCode::CONFLICT);
+    assert_eq!(transport.calls.load(Ordering::SeqCst), 0);
+
+    let request = request_for(&initial, session_tracks);
+    let response = refill_handler(
+        State(RefillState::from_ref(&state)),
+        AxumPath("outbound-proof".to_string()),
+        Json(request),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(response.session_id, "outbound-proof");
+    assert_eq!(response.prepared_count, 3);
+    assert_eq!(
+        ids(&response.candidates),
+        vec![tracks[4], tracks[5], tracks[6]]
+    );
+    assert_eq!(transport.calls.load(Ordering::SeqCst), 0);
+    pool.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
