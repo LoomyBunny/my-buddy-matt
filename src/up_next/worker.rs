@@ -12,7 +12,8 @@ use super::{
     load_state, load_state_tx, weights_fingerprint,
 };
 use crate::db::HOST_ROLE;
-use crate::feedback::{self, ELIGIBLE_TRACK_SQL};
+use crate::feedback::{self, ELIGIBLE_TRACK_SQL, MAX_RANKING_INPUT_ATTEMPTS};
+use crate::metadata_coverage::corrections::{self, CORRECTED_METADATA_POLICY_VERSION};
 use crate::mixes::{self, LocalBaseProfile, MixWeights};
 
 #[derive(Debug)]
@@ -105,6 +106,16 @@ async fn prepare_run(
         || state.scan_token.as_deref() != Some(input.worker_token)
         || state.input_revision != input.input_revision
     {
+        tx.rollback().await?;
+        return Err(anyhow!(Superseded));
+    }
+    // Revision is global, but feedback invalidation is owner-scoped. Recheck
+    // the owner's actual profile inside this immediate transaction so a
+    // different User's skipped revision cannot validate stale work.
+    let current_profile = feedback::load_profile_tx(&mut tx, input.user_id)
+        .await
+        .map_err(|error| anyhow!(error.to_string()))?;
+    if current_profile.fingerprint() != input.feedback_fingerprint {
         tx.rollback().await?;
         return Err(anyhow!(Superseded));
     }
@@ -835,28 +846,45 @@ async fn prepare_after_scan(
     let scanner_generation = library_generation(pool).await?;
     let ranking_date = Utc::now().date_naive().to_string();
     let weights_hash = weights_fingerprint(weights)?;
-    // Read the profile and revision on the same side of every feedback commit.
-    // prepare_run still fences a write that arrives after this consistent pair.
-    let (feedback_profile, state) = loop {
+    // Read feedback, corrected Metadata, and revision on the same side of every
+    // input commit. prepare_run still fences a write that arrives after this
+    // consistent tuple. The bound turns continuous changes into a visible failure.
+    let mut attempts = 0usize;
+    let (feedback_profile, correction_fingerprint, state) = loop {
+        attempts += 1;
         let before = load_state(pool).await?;
         let profile = feedback::load_profile(pool, user_id)
             .await
             .map_err(|error| anyhow!(error.to_string()))?;
+        let correction_fingerprint = corrections::correction_fingerprint(pool, user_id).await?;
         let after = load_state(pool).await?;
         if before.input_revision == after.input_revision {
-            break (profile, after);
+            break (profile, correction_fingerprint, after);
+        }
+        if attempts >= MAX_RANKING_INPUT_ATTEMPTS {
+            anyhow::bail!("ranking inputs changed repeatedly during Up Next preparation");
         }
     };
-    // Preserve the exact v2 input identity when no feedback exists. Active
-    // feedback adds its content fingerprint in addition to input_revision.
+    // Corrected Metadata is an input even when there is no explicit feedback.
+    // The policy version and content fingerprint make unchanged restart/reuse
+    // deterministic while a correction forces a new prepared run.
+    let feedback_fingerprint = feedback_profile.fingerprint();
     let input_fingerprint = if feedback_profile.is_empty() {
-        fingerprint(&(RANKER_VERSION, &ranking_date, &weights_hash))?
+        fingerprint(&(
+            RANKER_VERSION,
+            &ranking_date,
+            &weights_hash,
+            CORRECTED_METADATA_POLICY_VERSION,
+            &correction_fingerprint,
+        ))?
     } else {
         fingerprint(&(
             RANKER_VERSION,
             &ranking_date,
             &weights_hash,
-            feedback_profile.fingerprint(),
+            &feedback_fingerprint,
+            CORRECTED_METADATA_POLICY_VERSION,
+            &correction_fingerprint,
         ))?
     };
     let input = RunInput {
@@ -867,6 +895,7 @@ async fn prepare_after_scan(
         input_revision: state.input_revision,
         ranking_date: &ranking_date,
         weights_hash: &weights_hash,
+        feedback_fingerprint: &feedback_fingerprint,
     };
     wait_for_prepare_test_gate(options, worker_token).await?;
     let prepared = prepare_run(pool, &input, options).await;

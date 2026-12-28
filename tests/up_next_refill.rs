@@ -6,6 +6,9 @@ use std::time::{Duration, SystemTime};
 use axum::Json;
 use axum::extract::{Path as AxumPath, State};
 use my_buddy_matt::library::{ScanCoordinator, ScanOptions};
+use my_buddy_matt::metadata_coverage::corrections::{
+    CorrectionField, CorrectionInput, CorrectionOperation, store_correction,
+};
 use my_buddy_matt::mixes::MixWeights;
 use my_buddy_matt::playback::FullListenRequest;
 use my_buddy_matt::up_next::{
@@ -156,6 +159,20 @@ fn request_for(prepared: &PreparedUpNext, excluded: Vec<i64>) -> RefillRequest {
         exclude_track_ids: excluded,
         queue_index,
         final_track_playback_id: "final-playback".to_string(),
+    }
+}
+
+fn title_correction(user_id: i64, track_id: i64, raw: &str, key: &str) -> CorrectionInput {
+    CorrectionInput {
+        track_id,
+        user_id,
+        field: CorrectionField::Title,
+        value_key: None,
+        operation: CorrectionOperation::Set,
+        source: "refill-integration-test".to_string(),
+        raw_value: raw.to_string(),
+        idempotency_key: key.to_string(),
+        supersede: false,
     }
 }
 
@@ -457,6 +474,127 @@ async fn refill_preserves_full_listen_history_and_new_reads_remain_stale() {
         1
     );
     assert_eq!(prepared(&pool, &weights, anchor).await.status, "stale");
+    pool.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn correction_stales_new_reads_but_preserves_original_run_refill_order() {
+    let fixture = Fixture::new(7, 3);
+    let media_before = music_snapshot(&fixture.music_dir);
+    let (pool, weights) = fixture.scan().await;
+    let host_id = load_host_id(&pool).await;
+    let tracks = track_ids(&pool).await;
+    let anchor = tracks[3];
+    let initial = prepared(&pool, &weights, anchor).await;
+    let initial_run = initial.refill_run_id.unwrap();
+    let initial_revision = initial.provenance.as_ref().unwrap().input_revision;
+    let initial_target = initial.candidates[0].id;
+    let expected = sqlx::query_as::<_, (i64, f64)>(
+        "SELECT track_id, base_score FROM up_next_base_order \
+         WHERE run_id = ? AND position > ? AND track_id <> ? ORDER BY position LIMIT 3",
+    )
+    .bind(initial_run)
+    .bind(initial.refill_after_position.unwrap())
+    .bind(anchor)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(expected.len(), 3);
+    let refill_target = expected[0].0;
+    let mut session_tracks = vec![anchor];
+    session_tracks.extend(ids(&initial.candidates));
+    let request = request_for(&initial, session_tracks);
+
+    store_correction(
+        &pool,
+        &title_correction(
+            host_id,
+            initial_target,
+            "Initial Corrected",
+            "refill-initial-title",
+        ),
+    )
+    .await
+    .unwrap();
+    store_correction(
+        &pool,
+        &title_correction(
+            host_id,
+            refill_target,
+            "Refill Corrected",
+            "refill-next-title",
+        ),
+    )
+    .await
+    .unwrap();
+
+    // A correction invalidates new prepared reads, but does not re-rank the
+    // Session's already captured original run.
+    let stale = prepared(&pool, &weights, anchor).await;
+    assert_eq!(stale.status, "stale");
+    assert!(stale.candidates.is_empty());
+    let refill = prepare_refill(
+        &pool,
+        host_id,
+        "correction-session",
+        request.clone(),
+        &weights,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        ids(&refill.candidates),
+        expected.iter().map(|row| row.0).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        refill
+            .candidates
+            .iter()
+            .map(|track| track.score)
+            .collect::<Vec<_>>(),
+        expected.iter().map(|row| row.1).collect::<Vec<_>>()
+    );
+    assert_eq!(refill.candidates[0].title, "Refill Corrected");
+    assert_eq!(refill.provenance.input_revision, initial_revision);
+    assert_eq!(
+        refill.current_provenance.input_revision,
+        initial_revision + 2
+    );
+    let retry = prepare_refill(
+        &pool,
+        host_id,
+        "correction-session",
+        request.clone(),
+        &weights,
+    )
+    .await
+    .unwrap();
+    assert_eq!(retry.prepared_count, 0);
+    assert_eq!(ids(&retry.candidates), ids(&refill.candidates));
+    assert_eq!(retry.candidates[0].title, "Refill Corrected");
+
+    // A subsequent preparation uses the corrected policy for new initial reads
+    // and installs a new run; the old Session is then rejected as before.
+    pool.close().await;
+    let (pool, weights) = fixture.scan().await;
+    let host_id = load_host_id(&pool).await;
+    let reprepared = prepared(&pool, &weights, anchor).await;
+    assert_eq!(reprepared.status, "ready");
+    assert_ne!(reprepared.refill_run_id, Some(initial_run));
+    assert_eq!(
+        reprepared
+            .candidates
+            .iter()
+            .find(|track| track.id == initial_target)
+            .unwrap()
+            .title,
+        "Initial Corrected"
+    );
+    let old_session = prepare_refill(&pool, host_id, "correction-session", request, &weights)
+        .await
+        .unwrap_err();
+    assert!(matches!(old_session, RefillError::NotReady(_)));
+    assert_eq!(music_snapshot(&fixture.music_dir), media_before);
     pool.close().await;
 }
 
