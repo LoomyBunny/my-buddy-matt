@@ -20,6 +20,7 @@ use crate::db::HOST_ROLE;
 use crate::enrichment;
 use crate::feedback;
 use crate::library::{ScanCoordinator, ScanOptions};
+use crate::metadata_coverage::corrections;
 use crate::mixes::{self, MixCache, MixKind, MixWeights};
 use crate::musicbrainz::{self, MusicBrainzService};
 use crate::placeholder::Placeholder;
@@ -81,6 +82,12 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route(
             "/metadata",
             get(crate::metadata_coverage::page).layer(axum::Extension(state.pool.clone())),
+        )
+        .route(
+            "/metadata/corrections/:track_id",
+            get(corrections::correction_page)
+                .post(submit_metadata_correction)
+                .layer(axum::Extension(state.pool.clone())),
         )
         .route("/artists", get(artists_page))
         .route("/albums", get(albums_page))
@@ -992,7 +999,7 @@ async fn verify_album_musicbrainz(
     headers: HeaderMap,
     Form(form): Form<VerifyMusicBrainzForm>,
 ) -> Result<Response, Response> {
-    require_explicit_musicbrainz_action(&headers, &state.expected_authorities)?;
+    require_explicit_instance_action(&headers, &state.expected_authorities)?;
     let host = load_host(&state.pool).await?;
     state
         .musicbrainz
@@ -1013,7 +1020,7 @@ async fn refresh_album_musicbrainz(
     Path(id): Path<i64>,
     headers: HeaderMap,
 ) -> Result<Response, Response> {
-    require_explicit_musicbrainz_action(&headers, &state.expected_authorities)?;
+    require_explicit_instance_action(&headers, &state.expected_authorities)?;
     let host = load_host(&state.pool).await?;
     let current = state
         .musicbrainz
@@ -1045,7 +1052,7 @@ async fn search_album_musicbrainz(
     headers: HeaderMap,
     Form(form): Form<SearchMusicBrainzForm>,
 ) -> Result<Response, Response> {
-    require_explicit_musicbrainz_action(&headers, &state.expected_authorities)?;
+    require_explicit_instance_action(&headers, &state.expected_authorities)?;
     let host = load_host(&state.pool).await?;
     state
         .musicbrainz
@@ -1067,7 +1074,7 @@ async fn confirm_album_musicbrainz(
     headers: HeaderMap,
     Form(form): Form<ConfirmMusicBrainzForm>,
 ) -> Result<Response, Response> {
-    require_explicit_musicbrainz_action(&headers, &state.expected_authorities)?;
+    require_explicit_instance_action(&headers, &state.expected_authorities)?;
     let host = load_host(&state.pool).await?;
     state
         .musicbrainz
@@ -1088,7 +1095,7 @@ async fn reject_album_musicbrainz_candidate(
     Path((id, mbid)): Path<(i64, String)>,
     headers: HeaderMap,
 ) -> Result<Redirect, Response> {
-    require_explicit_musicbrainz_action(&headers, &state.expected_authorities)?;
+    require_explicit_instance_action(&headers, &state.expected_authorities)?;
     let host = load_host(&state.pool).await?;
     state
         .musicbrainz
@@ -1103,7 +1110,7 @@ async fn purge_album_musicbrainz(
     Path(id): Path<i64>,
     headers: HeaderMap,
 ) -> Result<Redirect, Response> {
-    require_explicit_musicbrainz_action(&headers, &state.expected_authorities)?;
+    require_explicit_instance_action(&headers, &state.expected_authorities)?;
     state
         .musicbrainz
         .purge(id)
@@ -1118,7 +1125,7 @@ async fn cache_album_musicbrainz_supplementary(
     headers: HeaderMap,
     Form(form): Form<SupplementaryMusicBrainzForm>,
 ) -> Result<Response, Response> {
-    require_explicit_musicbrainz_action(&headers, &state.expected_authorities)?;
+    require_explicit_instance_action(&headers, &state.expected_authorities)?;
     let host = load_host(&state.pool).await?;
     let entity = match form.entity_type.as_deref().unwrap_or("release") {
         "release" => musicbrainz::SupplementaryEntity::Release,
@@ -1146,7 +1153,23 @@ async fn credits_page(
     })
 }
 
-fn require_explicit_musicbrainz_action(
+async fn submit_metadata_correction(
+    State(state): State<Arc<AppState>>,
+    Path(track_id): Path<i64>,
+    headers: HeaderMap,
+    Form(form): Form<corrections::CorrectionForm>,
+) -> Result<Response, Response> {
+    require_explicit_instance_action(&headers, &state.expected_authorities)?;
+    corrections::submit_correction(
+        axum::Extension(state.pool.clone()),
+        Path(track_id),
+        headers,
+        Form(form),
+    )
+    .await
+}
+
+fn require_explicit_instance_action(
     headers: &HeaderMap,
     expected_authorities: &[String],
 ) -> Result<(), Response> {
