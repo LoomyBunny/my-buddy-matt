@@ -100,3 +100,7 @@ After building any image, run the unchanged end-to-end regression check:
 ```sh
 SKIP_BUILD=1 IMAGE=my-buddy-matt:dev ./scripts/container-smoke-test.sh
 ```
+
+The 2026-12-27 standard-builder results, local timing sample, and remaining
+BuildKit/multi-architecture verification boundary are recorded in
+[Issue #8 validation](issue-8-validation.md).
