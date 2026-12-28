@@ -120,6 +120,7 @@ fixture-derived Ogg audio. It uses no npm packages:
 cargo build --locked
 node scripts/player-up-next-browser-test.mjs
 node scripts/player-up-next-refill-browser-test.mjs
+UP_NEXT_REFILL_REAL_ROUTE=1 node scripts/player-up-next-refill-browser-test.mjs
 node scripts/player-status-browser-test.mjs
 node scripts/player-full-listen-browser-test.mjs
 ```
@@ -129,7 +130,9 @@ selected-Track playback, real prepared Queue ordering/filtering for every
 player control, immediate missing/stale fallback, no click-path ranking, and
 unchanged Full Listen/Recent behavior. The focused refill suite holds and
 releases local refill responses to prove no pre-exhaustion work, one shared
-append-only refill per Session, cancellation, and visible non-retrying failure;
+append-only refill per Session, cancellation, and visible non-retrying failure.
+Its `UP_NEXT_REFILL_REAL_ROUTE=1` mode forwards refill requests to the real HTTP
+route and verifies the persisted batch while retaining the player assertions.
 `tests/up_next_refill.rs` covers the transactional service/handler, restart
 reuse, and history preservation. The focused Full Listen suite explicitly
 forces stale prepared reads to verify accumulated listening, identical-retry

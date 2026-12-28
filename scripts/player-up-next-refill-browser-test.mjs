@@ -1,8 +1,10 @@
 #!/usr/bin/env node
 // Issue #22 player acceptance coverage using Firefox, the real binary, real
-// prepared reads, and a local observing refill proxy. The public Rust service
-// and handler are tested separately in tests/up_next_refill.rs. No npm packages,
-// external resources, live databases, containers, or provider calls are used.
+// prepared reads, and a local observing refill proxy. The default mode injects
+// refill responses; UP_NEXT_REFILL_REAL_ROUTE=1 forwards them to the real route.
+// The public Rust service and handler are also tested in tests/up_next_refill.rs.
+// No npm packages, external resources, live databases, containers, or provider
+// calls are used.
 
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
@@ -21,6 +23,7 @@ const BIN = process.env.BIN || path.join(ROOT, "target/debug/my-buddy-matt");
 const FIREFOX = process.env.FIREFOX;
 const GECKODRIVER = process.env.GECKODRIVER || "geckodriver";
 const FFMPEG = process.env.FFMPEG || "ffmpeg";
+const REAL_REFILL_ROUTE = process.env.UP_NEXT_REFILL_REAL_ROUTE === "1";
 const FIXTURE = path.join(ROOT, "tests/fixtures/track.ogg");
 const ELEMENT_KEY = "element-6066-11e4-a52e-4f735466cecf";
 const REFILL_PATH = /^\/api\/playback-sessions\/([^/]+)\/up-next\/refill$/;
@@ -321,6 +324,20 @@ function sendLocal(res, record, status, body, contentType = "application/json") 
 }
 
 async function makeRefillResponse(record) {
+  if (REAL_REFILL_ROUTE) {
+    const upstream = await fetch(`${appUrl}${record.path}`, {
+      method: record.method,
+      headers: { "Accept": "application/json", "Content-Type": "application/json" },
+      body: record.body,
+    });
+    const responseBody = await upstream.text();
+    record.upstreamStatus = upstream.status;
+    if (!upstream.ok) {
+      throw new Error(`Real refill route returned ${upstream.status}: ${responseBody}`);
+    }
+    return JSON.parse(responseBody);
+  }
+
   const match = record.path.match(REFILL_PATH);
   assert.ok(match, record.path);
   const request = JSON.parse(record.body);
@@ -617,6 +634,15 @@ try {
       ],
     };
   });
+  if (REAL_REFILL_ROUTE) {
+    assert.equal(refillRequests()[0].upstreamStatus, 200, "the real refill route must be used");
+    assert.equal(normalRefill.prepared_count, 2, "the real route must prepare the next batch");
+    assert.equal(
+      await candidateCount(),
+      countBeforePlayback + normalRefill.prepared_count,
+      "the real route must persist exactly the prepared batch",
+    );
+  }
   refillMode = "success";
   const refillIds = normalRefill.candidates.map((candidate) => Number(candidate.id));
   await waitForScript(`
@@ -761,7 +787,7 @@ try {
   assert.deepEqual(await musicSnapshot(musicDir), snapshotBefore, "Media Files changed");
 
   console.log(
-    "Up Next refill browser verification passed: no pre-exhaustion work; one shared pending request; stable append/filtering; one refill per Session; manual/reload cancellation; visible non-retrying failure with preserved Full Listen; no outbound resources or Media File changes.",
+    `Up Next refill browser verification passed (${REAL_REFILL_ROUTE ? "real refill route" : "injected refill responses"}): no pre-exhaustion work; one shared pending request; stable append/filtering; one refill per Session; manual/reload cancellation; visible non-retrying failure with preserved Full Listen; no outbound resources or Media File changes.`,
   );
 } catch (error) {
   console.error(error.stack || error);

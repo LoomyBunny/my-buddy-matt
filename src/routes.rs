@@ -139,6 +139,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/recommendations/local", post(local_recommendations))
         .route("/api/up-next/status", get(up_next_status))
         .route("/api/tracks/:id/up-next", get(prepared_up_next))
+        .route(
+            "/api/playback-sessions/:session_id/up-next/refill",
+            post(up_next::refill_handler),
+        )
         .route("/api/mix-candidates/save", post(save_mix_candidate))
         .route(
             "/api/tracks/:id/listening-stats",
