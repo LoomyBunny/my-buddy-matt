@@ -1,0 +1,560 @@
+from __future__ import annotations
+
+import copy
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import importlib.util
+import json
+from pathlib import Path
+import shutil
+import sqlite3
+import sys
+import tempfile
+import threading
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SPEC = importlib.util.spec_from_file_location(
+    "essentia_batch_under_test", ROOT / "scripts" / "essentia_batch.py"
+)
+assert SPEC is not None and SPEC.loader is not None
+batch = importlib.util.module_from_spec(SPEC)
+sys.modules[SPEC.name] = batch
+SPEC.loader.exec_module(batch)
+
+
+class FakeAnalyzer:
+    def __init__(self, fail_tracks=(), partial_tracks=(), on_analyze=None):
+        self.fail_tracks = set(fail_tracks)
+        self.partial_tracks = set(partial_tracks)
+        self.on_analyze = on_analyze
+        self.calls = []
+
+    def identity(self):
+        return {
+            "implementation": "fake-essentia-analyzer-v1",
+            "analyzer": {"name": "essentia", "version": "fake-1"},
+            "models": batch.MODEL_PROVENANCE,
+        }
+
+    def analyze(self, source):
+        self.calls.append(
+            {
+                "track_id": source.track_id,
+                "media_file_id": source.media_file_id,
+                "relative_path": source.relative_path,
+                "sha256": source.sha256,
+                "path": source.path,
+            }
+        )
+        if self.on_analyze is not None:
+            self.on_analyze(source)
+        if source.track_id in self.fail_tracks:
+            raise RuntimeError(f"fake analyzer failed for Track {source.track_id}")
+        errors = []
+        if source.track_id in self.partial_tracks:
+            errors.append(
+                batch.error_dict("loudness", "FakeLoudnessFailure", "fake loudness unavailable")
+            )
+        scores = [
+            {
+                "index": index,
+                "label": f"genre_{index:02}",
+                "score": (index % 11) / 10.0,
+            }
+            for index in range(batch.GENRE_COUNT)
+        ]
+        low_level = batch.null_low_level()
+        if not errors:
+            low_level.update(
+                {
+                    "bpm": 120.0,
+                    "bpm_confidence": 1.5,
+                    "key": "C",
+                    "scale": "major",
+                    "key_strength": 0.8,
+                    "energy": {
+                        "algorithm": "fake",
+                        "definition": "fake test energy",
+                        "sum_squared_samples": 4.0,
+                        "rms": 0.25,
+                        "rms_dbfs": -12.0,
+                    },
+                    "loudness": {
+                        "algorithm": "fake",
+                        "integrated_lufs": -14.0,
+                        "loudness_range_lu": 4.0,
+                        "true_peak_dbfs": -1.0,
+                    },
+                }
+            )
+        return {
+            "status": "partial" if errors else "ok",
+            "analyzer": {
+                "name": "essentia",
+                "version": "fake-1",
+                "runtime": "fake analyzer; no Essentia imports",
+            },
+            "models": copy.deepcopy(batch.MODEL_PROVENANCE),
+            "genres": {
+                "type": "multi-label",
+                "aggregation": "fake arithmetic mean",
+                "frame_count": 1,
+                "threshold": 0.5,
+                "score_semantics": "fake independent scores",
+                "scores": scores,
+                "labels_at_or_above_threshold": [
+                    entry["label"] for entry in scores if entry["score"] >= 0.5
+                ],
+            },
+            "low_level": low_level,
+            "runtime": {"genre_wall_seconds": 0.0, "genre_peak_rss_bytes": 0},
+            "warnings": ["fake analyzer warning"],
+            "errors": errors,
+        }
+
+
+class FakeImporter:
+    def __init__(self, fail_media_files=(), on_import=None):
+        self.fail_media_files = set(fail_media_files)
+        self.on_import = on_import
+        self.calls = []
+
+    def import_sidecar(self, media_file_id, sidecar):
+        self.calls.append(
+            {"media_file_id": media_file_id, "sidecar": copy.deepcopy(sidecar)}
+        )
+        if self.on_import is not None:
+            self.on_import(media_file_id, sidecar)
+        if media_file_id in self.fail_media_files:
+            raise batch.BatchError(
+                "import", "FakeImportFailed", f"fake import failed for Media File {media_file_id}"
+            )
+        return {
+            "track_id": int(sidecar["source"]["filename"].split("-")[0])
+            if sidecar["source"]["filename"].split("-")[0].isdigit()
+            else self._track_id(media_file_id),
+            "analyzer_version": sidecar["analyzer"]["version"],
+            "genre_count": len(sidecar["genres"]["scores"]),
+            "top_genres": ["genre_10"],
+            "source_sha256": sidecar["source"]["sha256"],
+        }
+
+    def _track_id(self, media_file_id):
+        # Test fixtures use media_file_id = track_id * 10 for preferred files.
+        return media_file_id // 10
+
+
+class EssentiaBatchTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory(prefix="essentia-batch-test-")
+        self.root = Path(self.temporary.name)
+        self.music = self.root / "music"
+        self.data = self.root / "data"
+        self.output = self.root / "output"
+        self.music.mkdir()
+        self.data.mkdir()
+        self.database = self.data / "app.db"
+        self.connection = sqlite3.connect(self.database)
+        self.connection.executescript(
+            """
+            CREATE TABLE albums (
+                id INTEGER PRIMARY KEY,
+                title TEXT NOT NULL
+            );
+            CREATE TABLE tracks (
+                id INTEGER PRIMARY KEY,
+                preferred_media_file_id INTEGER,
+                title TEXT NOT NULL,
+                album_id INTEGER NOT NULL REFERENCES albums(id),
+                duration_ms INTEGER NOT NULL
+            );
+            CREATE TABLE media_files (
+                id INTEGER PRIMARY KEY,
+                track_id INTEGER NOT NULL REFERENCES tracks(id),
+                path TEXT NOT NULL UNIQUE,
+                file_size INTEGER NOT NULL,
+                modified_ns INTEGER NOT NULL,
+                fidelity_rank INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO albums (id, title) VALUES (1, 'Test Album'), (2, 'Other Album');
+            """
+        )
+        self.connection.commit()
+
+    def tearDown(self):
+        self.connection.close()
+        self.temporary.cleanup()
+
+    def add_track(
+        self,
+        track_id,
+        *,
+        album_id=1,
+        preferred_content=b"preferred audio",
+        alternate_content=b"alternate audio",
+        preferred_name=None,
+    ):
+        preferred_name = preferred_name or f"{track_id}-preferred.flac"
+        alternate_name = f"{track_id}-alternate.flac"
+        preferred_path = self.music / preferred_name
+        alternate_path = self.music / alternate_name
+        preferred_path.write_bytes(preferred_content)
+        alternate_path.write_bytes(alternate_content)
+        preferred_id = track_id * 10
+        alternate_id = track_id * 10 + 1
+        self.connection.execute(
+            "INSERT INTO tracks (id, title, album_id, duration_ms) VALUES (?, ?, ?, ?)",
+            (track_id, f"Track {track_id}", album_id, 180_000),
+        )
+        # Insert the non-preferred encoding first/with the lower ID to ensure
+        # selection follows tracks.preferred_media_file_id, not row order.
+        for media_id, path, content in (
+            (alternate_id, alternate_path, alternate_content),
+            (preferred_id, preferred_path, preferred_content),
+        ):
+            stat_result = path.stat()
+            self.connection.execute(
+                """
+                INSERT INTO media_files
+                    (id, track_id, path, file_size, modified_ns, fidelity_rank)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    media_id,
+                    track_id,
+                    path.name,
+                    len(content),
+                    stat_result.st_mtime_ns,
+                    1 if media_id == preferred_id else 0,
+                ),
+            )
+        self.connection.execute(
+            "UPDATE tracks SET preferred_media_file_id = ? WHERE id = ?",
+            (preferred_id, track_id),
+        )
+        self.connection.commit()
+        return preferred_id, alternate_id, preferred_path, alternate_path
+
+    def options(self, **overrides):
+        values = {
+            "database": self.database,
+            "music_dir": self.music,
+            "output_dir": self.output,
+            "track_ids": (1,),
+            "import_enabled": True,
+        }
+        values.update(overrides)
+        return batch.BatchOptions(**values)
+
+    def test_album_uses_preferred_file_and_posts_exact_import_payload(self):
+        preferred_id, alternate_id, preferred_path, alternate_path = self.add_track(1)
+        original_preferred = preferred_path.read_bytes()
+        original_alternate = alternate_path.read_bytes()
+        original_database = batch.sha256_file(self.database)
+        analyzer = FakeAnalyzer()
+        requests = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+                payload = json.loads(body)
+                requests.append(
+                    {
+                        "path": self.path,
+                        "content_type": self.headers["Content-Type"],
+                        "payload": payload,
+                    }
+                )
+                media_id = payload["media_file_id"]
+                response = {
+                    "track_id": 1 if media_id == preferred_id else 999,
+                    "analyzer_version": payload["sidecar"]["analyzer"]["version"],
+                    "genre_count": len(payload["sidecar"]["genres"]["scores"]),
+                    "top_genres": ["genre_10"],
+                    "source_sha256": payload["sidecar"]["source"]["sha256"],
+                }
+                encoded = json.dumps(response).encode()
+                self.send_response(201)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+
+            def log_message(self, format, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            report = batch.run_batch(
+                self.options(
+                    album_id=1,
+                    track_ids=(),
+                    base_url=f"http://127.0.0.1:{server.server_port}",
+                ),
+                analyzer,
+            )
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
+        self.assertEqual(report["summary"]["failed"], 0, report)
+        self.assertEqual(report["summary"]["imported"], 1)
+        self.assertEqual(len(analyzer.calls), 1)
+        self.assertEqual(analyzer.calls[0]["media_file_id"], preferred_id)
+        self.assertNotEqual(analyzer.calls[0]["media_file_id"], alternate_id)
+        self.assertEqual(analyzer.calls[0]["relative_path"], preferred_path.name)
+        self.assertEqual(len(requests), 1)
+        request = requests[0]
+        self.assertEqual(request["path"], "/api/enrichment/import")
+        self.assertEqual(request["content_type"], "application/json")
+        self.assertEqual(set(request["payload"]), {"media_file_id", "sidecar"})
+        self.assertEqual(request["payload"]["media_file_id"], preferred_id)
+        sidecar = request["payload"]["sidecar"]
+        self.assertEqual(sidecar["schema_version"], batch.SCHEMA_VERSION)
+        self.assertEqual(
+            sidecar["source"]["sha256"], batch.sha256_file(preferred_path)
+        )
+        self.assertNotEqual(
+            sidecar["source"]["sha256"], batch.sha256_file(alternate_path)
+        )
+        self.assertEqual(len(sidecar["genres"]["scores"]), 87)
+        self.assertEqual(sidecar["analyzer"]["name"], "essentia")
+        self.assertEqual(sidecar["analyzer"]["version"], "fake-1")
+        self.assertEqual(
+            sidecar["models"]["embedding"]["sha256"], batch.EMBEDDING_SHA256
+        )
+        self.assertEqual(
+            sidecar["models"]["classifier"]["sha256"], batch.CLASSIFIER_SHA256
+        )
+        self.assertEqual(preferred_path.read_bytes(), original_preferred)
+        self.assertEqual(alternate_path.read_bytes(), original_alternate)
+        self.assertEqual(batch.sha256_file(self.database), original_database)
+
+    def test_explicit_ids_partial_and_per_track_failures_do_not_abort(self):
+        self.add_track(1)
+        self.add_track(2)
+        self.add_track(3)
+        analyzer = FakeAnalyzer(fail_tracks={2}, partial_tracks={3})
+        importer = FakeImporter()
+
+        report = batch.run_batch(
+            self.options(track_ids=(1, 999, 2, 3)), analyzer, importer
+        )
+
+        self.assertEqual([call["track_id"] for call in analyzer.calls], [1, 2, 3])
+        self.assertEqual(
+            [call["media_file_id"] for call in importer.calls], [10, 30]
+        )
+        self.assertEqual(report["summary"]["selected"], 4)
+        self.assertEqual(report["summary"]["failed"], 2)
+        self.assertEqual(report["summary"]["partial"], 1)
+        self.assertEqual(report["summary"]["imported"], 2)
+        by_id = {record["track_id"]: record for record in report["tracks"]}
+        self.assertEqual(by_id[999]["errors"][0]["stage"], "selection")
+        self.assertEqual(by_id[999]["import"], "not-attempted")
+        self.assertEqual(by_id[2]["errors"][0]["stage"], "analysis")
+        self.assertEqual(by_id[2]["import"], "not-attempted")
+        self.assertEqual(by_id[3]["sidecar_status"], "partial")
+        self.assertEqual(by_id[3]["import"], "imported")
+        self.assertEqual(by_id[3]["errors"][0]["stage"], "loudness")
+        partial_sidecar = importer.calls[1]["sidecar"]
+        self.assertEqual(partial_sidecar["status"], "partial")
+        self.assertEqual(partial_sidecar["errors"][0]["type"], "FakeLoudnessFailure")
+
+    def test_resume_is_idempotent_and_force_reanalyzes(self):
+        self.add_track(1)
+        analyzer = FakeAnalyzer()
+        importer = FakeImporter()
+
+        first = batch.run_batch(self.options(), analyzer, importer)
+        sidecar_path = Path(first["tracks"][0]["sidecar_path"])
+        original_sidecar = sidecar_path.read_bytes()
+        second = batch.run_batch(self.options(), analyzer, importer)
+
+        self.assertEqual(first["summary"]["analyzed"], 1)
+        self.assertEqual(second["summary"]["reused"], 1)
+        self.assertEqual(second["summary"]["already_imported"], 1)
+        self.assertEqual(len(analyzer.calls), 1)
+        self.assertEqual(len(importer.calls), 1)
+        self.assertEqual(sidecar_path.read_bytes(), original_sidecar)
+
+        forced = batch.run_batch(self.options(force=True), analyzer, importer)
+        self.assertEqual(forced["summary"]["analyzed"], 1)
+        self.assertEqual(forced["summary"]["imported"], 1)
+        self.assertEqual(len(analyzer.calls), 2)
+        self.assertEqual(len(importer.calls), 2)
+        self.assertEqual(list(self.output.glob(".*.tmp")), [])
+
+    def test_interrupted_import_resumes_without_reanalysis(self):
+        preferred_id, _, _, _ = self.add_track(1)
+        analyzer = FakeAnalyzer()
+        failing_importer = FakeImporter(fail_media_files={preferred_id})
+
+        first = batch.run_batch(self.options(), analyzer, failing_importer)
+        self.assertEqual(first["summary"]["failed"], 1)
+        self.assertEqual(first["tracks"][0]["errors"][0]["stage"], "import")
+        self.assertEqual(first["tracks"][0]["analysis"], "analyzed")
+        self.assertEqual(first["tracks"][0]["import"], "failed")
+        self.assertIsNotNone(first["tracks"][0]["source_sha256"])
+        state = json.loads((self.output / "batch-state.json").read_text())
+        self.assertFalse(state["tracks"]["1"]["imported"])
+        sidecar_path = Path(first["tracks"][0]["sidecar_path"])
+        self.assertTrue(sidecar_path.is_file())
+        original_sidecar = sidecar_path.read_bytes()
+
+        successful_importer = FakeImporter()
+        second = batch.run_batch(self.options(), analyzer, successful_importer)
+        self.assertEqual(second["summary"]["reused"], 1)
+        self.assertEqual(second["summary"]["imported"], 1)
+        self.assertEqual(second["summary"]["failed"], 0)
+        self.assertEqual(len(analyzer.calls), 1)
+        self.assertEqual(len(successful_importer.calls), 1)
+        self.assertEqual(sidecar_path.read_bytes(), original_sidecar)
+
+    def test_tampered_sidecar_hash_is_never_reused_or_imported(self):
+        self.add_track(1)
+        analyzer = FakeAnalyzer()
+        importer = FakeImporter()
+        first = batch.run_batch(self.options(), analyzer, importer)
+        sidecar_path = Path(first["tracks"][0]["sidecar_path"])
+        tampered = json.loads(sidecar_path.read_text())
+        tampered["source"]["sha256"] = "0" * 64
+        sidecar_path.write_text(json.dumps(tampered))
+
+        second = batch.run_batch(self.options(), analyzer, importer)
+
+        self.assertEqual(second["summary"]["analyzed"], 1)
+        self.assertEqual(second["summary"]["failed"], 0)
+        self.assertEqual(len(analyzer.calls), 2)
+        self.assertEqual(len(importer.calls), 2)
+        actual_hash = batch.sha256_file(self.music / "1-preferred.flac")
+        self.assertEqual(
+            importer.calls[-1]["sidecar"]["source"]["sha256"], actual_hash
+        )
+        self.assertNotEqual(
+            importer.calls[-1]["sidecar"]["source"]["sha256"], "0" * 64
+        )
+
+    def test_source_change_during_analysis_is_structured_and_not_imported(self):
+        _, _, preferred_path, _ = self.add_track(1)
+
+        def change_source(source):
+            source.path.write_bytes(b"changed while analyzer was running")
+
+        analyzer = FakeAnalyzer(on_analyze=change_source)
+        importer = FakeImporter()
+        report = batch.run_batch(self.options(), analyzer, importer)
+
+        self.assertEqual(report["summary"]["failed"], 1)
+        self.assertEqual(len(importer.calls), 0)
+        error = report["tracks"][0]["errors"][0]
+        self.assertEqual(error["stage"], "source")
+        self.assertEqual(error["type"], "SourceChanged")
+        self.assertIn("changed during analysis", error["message"])
+        self.assertEqual(list(self.output.glob("*.essentia.json")), [])
+
+    def test_preferred_file_change_before_import_is_stale_then_resumes_on_new_file(self):
+        preferred_id, alternate_id, _, alternate_path = self.add_track(1)
+
+        def change_preference(source):
+            self.connection.execute(
+                "UPDATE tracks SET preferred_media_file_id = ? WHERE id = 1",
+                (alternate_id,),
+            )
+            self.connection.commit()
+
+        analyzer = FakeAnalyzer(on_analyze=change_preference)
+        importer = FakeImporter()
+        first = batch.run_batch(self.options(), analyzer, importer)
+        self.assertEqual(first["summary"]["failed"], 1)
+        self.assertEqual(first["tracks"][0]["errors"][0]["type"], "StalePreferredSource")
+        self.assertEqual(len(importer.calls), 0)
+
+        # The next user-initiated run selects the new Preferred Media File;
+        # the old sidecar/state cannot satisfy the new source identity.
+        second = batch.run_batch(self.options(), FakeAnalyzer(), importer)
+        self.assertEqual(second["summary"]["failed"], 0, second)
+        self.assertEqual(second["summary"]["analyzed"], 1)
+        self.assertEqual(importer.calls[-1]["media_file_id"], alternate_id)
+        self.assertNotEqual(importer.calls[-1]["media_file_id"], preferred_id)
+        self.assertEqual(
+            importer.calls[-1]["sidecar"]["source"]["sha256"],
+            batch.sha256_file(alternate_path),
+        )
+
+    def test_resume_state_is_bound_to_the_selected_library(self):
+        self.add_track(1)
+        batch.run_batch(
+            self.options(import_enabled=False), FakeAnalyzer(), FakeImporter()
+        )
+        other_database = self.data / "other.db"
+        shutil.copyfile(self.database, other_database)
+
+        with self.assertRaises(batch.BatchError) as caught:
+            batch.run_batch(
+                self.options(database=other_database, import_enabled=False),
+                FakeAnalyzer(),
+                FakeImporter(),
+            )
+        self.assertEqual(caught.exception.kind, "StateLibraryMismatch")
+
+    def test_generated_sidecar_matches_repository_json_schema(self):
+        try:
+            import jsonschema
+        except ImportError:
+            self.skipTest("optional jsonschema package is not installed")
+        self.add_track(1)
+        report = batch.run_batch(
+            self.options(import_enabled=False), FakeAnalyzer(), FakeImporter()
+        )
+        sidecar = json.loads(Path(report["tracks"][0]["sidecar_path"]).read_text())
+        schema = json.loads(
+            (
+                ROOT
+                / "docs"
+                / "research"
+                / "essentia-spike"
+                / "sidecar-schema.json"
+            ).read_text()
+        )
+        jsonschema.Draft202012Validator(
+            schema, format_checker=jsonschema.FormatChecker()
+        ).validate(sidecar)
+
+    def test_read_only_library_rejects_writes_and_output_cannot_be_in_music(self):
+        self.add_track(1)
+        library = batch.ReadOnlyLibrary(self.database)
+        try:
+            with self.assertRaises(sqlite3.OperationalError):
+                library.connection.execute("INSERT INTO albums (id, title) VALUES (99, 'no')")
+        finally:
+            library.close()
+
+        with self.assertRaises(batch.BatchError) as caught:
+            batch.run_batch(
+                self.options(output_dir=self.music / "sidecars"), FakeAnalyzer()
+            )
+        self.assertEqual(caught.exception.kind, "OutputInsideMusicDir")
+        with self.assertRaises(batch.BatchError) as caught:
+            batch.run_batch(
+                self.options(report_path=self.music / "report.json"), FakeAnalyzer()
+            )
+        self.assertEqual(caught.exception.kind, "OutputInsideMusicDir")
+        for report_path in (self.database, self.output / "batch-state.json"):
+            with self.subTest(report_path=report_path):
+                with self.assertRaises(batch.BatchError) as caught:
+                    batch.run_batch(
+                        self.options(report_path=report_path), FakeAnalyzer()
+                    )
+                self.assertEqual(caught.exception.kind, "InvalidReportPath")
+        with self.assertRaises(batch.BatchError) as caught:
+            batch.HttpImporter("http://127.0.0.1:8080", float("nan"))
+        self.assertEqual(caught.exception.kind, "InvalidTimeout")
+
+
+if __name__ == "__main__":
+    unittest.main()
