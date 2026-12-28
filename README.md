@@ -94,7 +94,12 @@ Integration tests in `tests/app_shell.rs` boot the real binary against temporary
 music and data directories and exercise it through HTTP. `tests/musicbrainz_pilot.rs`
 boots the real router with injected mock MusicBrainz transports and a fake clock;
 its format, throttling, retry, versioned-cache, licensing, and offline tests make
-no real outbound provider calls.
+no real outbound provider calls. Focused exhaustion-refill coverage uses real
+scanned fixture Libraries and disposable databases under `/tmp/opencode`:
+
+```sh
+cargo test --locked --test up_next_refill
+```
 
 The prepared-Up-Next acceptance test also builds the documented production shape
 (58,566 logical Tracks and 118,478 Media Files) from real tagged fixtures, then
@@ -114,17 +119,22 @@ fixture-derived Ogg audio. It uses no npm packages:
 ```sh
 cargo build --locked
 node scripts/player-up-next-browser-test.mjs
+node scripts/player-up-next-refill-browser-test.mjs
 node scripts/player-status-browser-test.mjs
 node scripts/player-full-listen-browser-test.mjs
 ```
 
 The prepared-Up-Next suite uses a local observing proxy to prove synchronous
 selected-Track playback, real prepared Queue ordering/filtering for every
-player control, immediate missing/stale fallback, no click-path ranking or
-refill, and unchanged Full Listen/Recent behavior. The focused Full Listen
-suite explicitly forces stale prepared reads to verify accumulated listening,
-identical-retry idempotency, context-only Album/Mix/Track fallback Queues,
-explicit skips, exhaustion, and Session lifetime boundaries.
+player control, immediate missing/stale fallback, no click-path ranking, and
+unchanged Full Listen/Recent behavior. The focused refill suite holds and
+releases local refill responses to prove no pre-exhaustion work, one shared
+append-only refill per Session, cancellation, and visible non-retrying failure;
+`tests/up_next_refill.rs` covers the transactional service/handler, restart
+reuse, and history preservation. The focused Full Listen suite explicitly
+forces stale prepared reads to verify accumulated listening, identical-retry
+idempotency, context-only Album/Mix/Track fallback Queues, explicit skips,
+exhaustion, and Session lifetime boundaries.
 
 Set `BIN`, `FIREFOX` (an absolute executable path), `GECKODRIVER`, or `FFMPEG`
 to override the default tool locations.

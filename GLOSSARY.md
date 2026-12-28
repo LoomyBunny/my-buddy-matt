@@ -69,7 +69,7 @@ A period of playback begun by a **User**'s explicit selection of a **Track**, **
 _Avoid_: Play Event, listening session
 
 **Playback Queue**:
-The fixed, Session-local sequence of **Tracks** formed when a **Playback Session** starts, with selected **Album** or **Mix** Tracks first and **Up Next** candidates afterward. A Track is not repeated within a Session.
+The fixed, Session-local sequence of **Tracks** formed when a **Playback Session** starts, with selected **Album** or **Mix** Tracks first and **Up Next** candidates afterward. One bounded exhaustion refill may append previously unseen Tracks without reordering existing entries; a Session receives at most one refill, and a Track is not repeated within it.
 _Avoid_: Dynamic queue, endless queue
 
 **Up Next**:
@@ -77,7 +77,7 @@ The ordered **Track** candidates eligible to follow another Track in a **Playbac
 _Avoid_: Endless radio, dynamic recommendations
 
 **Prepared Up Next List**:
-A bounded, persistent snapshot of **Up Next** candidates for one anchor **Track**, with scanner-generation and ranking-input provenance. It is distinct from the active **Playback Queue** and may be ready, pending, unavailable, or stale.
+A bounded, persistent snapshot of **Up Next** candidates for one anchor **Track**, with scanner-generation and ranking-input provenance. Exhaustion refills append bounded continuations to the same snapshot. It is distinct from the active **Playback Queue** and may be ready, pending, unavailable, or stale.
 _Avoid_: Saved Mix, server-held Session Queue
 
 **Track Playback**:
