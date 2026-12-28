@@ -393,13 +393,13 @@ def metric_percentage(source, metric):
 
 def main():
     binary = Path(os.environ.get("BIN", ROOT / "target/debug/my-buddy-matt"))
-    firefox = os.environ.get("FIREFOX") or shutil.which("firefox")
+    firefox = os.environ.get("FIREFOX")
     geckodriver = os.environ.get("GECKODRIVER") or shutil.which("geckodriver")
     if not binary.exists():
         raise RuntimeError(f"BIN does not exist: {binary}; build it or set BIN")
     if not geckodriver:
         raise RuntimeError("geckodriver is required")
-    if not firefox:
+    if not firefox and not shutil.which("firefox"):
         raise RuntimeError("Firefox is required (set FIREFOX)")
 
     Path("/tmp/opencode").mkdir(parents=True, exist_ok=True)
