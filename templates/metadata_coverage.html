@@ -1,0 +1,82 @@
+{% extends "base.html" %}
+{% block content %}
+<nav class="breadcrumbs" aria-label="Breadcrumb">
+  <a href="/library">Library</a> / <span>Metadata Coverage</span>
+</nav>
+<section class="metadata-coverage">
+  <h2>Metadata Coverage</h2>
+  <p>This offline report reads the existing SQLite Library and performs no network requests. Full Listen coverage is scoped to <strong>{{ host_name }}</strong>.</p>
+  <p><strong>{{ report.available_tracks }}</strong> available logical Tracks have a current Preferred Media File. <strong>{{ report.unavailable_tracks }}</strong> retained Tracks without one are counted separately here but excluded from the percentage denominator and detail lists.</p>
+  {% if report.available_tracks == 0 %}
+  <p role="status">No available logical Tracks are present. Percentages are not applicable rather than 0% quality.</p>
+  {% endif %}
+  <p>Coverage describes <strong>presence, not quality or recommendation eligibility</strong>. Missing, pending, stale, rejected, unverified, and unlistened data remains visible as unknown/not present; it is not treated as zero-quality or as an exclusion.</p>
+
+  <table class="metadata-coverage-summary">
+    <thead><tr><th scope="col">Coverage</th><th scope="col">Covered / available</th><th scope="col">Percentage</th><th scope="col">Not covered</th><th scope="col">Bounded detail</th></tr></thead>
+    <tbody>
+      {% for metric in report.metrics %}
+      <tr data-metric="{{ metric.key }}">
+        <th scope="row">{{ metric.label }}<br><small>{{ metric.description }}</small></th>
+        <td>{{ metric.covered }} / {{ metric.total }}</td>
+        <td>{{ metric.percentage }}</td>
+        <td>{{ metric.not_covered }}</td>
+        <td><a href="/metadata?issue={{ metric.key }}#details">Review</a></td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+
+  <section class="metadata-provenance">
+    <h3>Provenance and conflicts</h3>
+    <dl>
+      <dt>Tracks with stale sonic Enrichment</dt><dd>{{ report.provenance.stale_enrichment }} — <a href="/metadata?issue=enrichment#details">review</a></dd>
+      <dt>Tracks with pending identifier imports</dt><dd>{{ report.provenance.identifier_import_pending }} — <a href="/metadata?issue=identifiers#details">review</a></dd>
+      <dt>Tracks with incomplete identifier imports</dt><dd>{{ report.provenance.identifier_import_incomplete }} — <a href="/metadata?issue=identifiers#details">review</a></dd>
+      <dt>Tracks with invalid current identifier observations</dt><dd>{{ report.provenance.invalid_identifier_tracks }} — <a href="/metadata?issue=conflicts#details">review</a></dd>
+      <dt>Tracks with conflicting current Track-level declarations</dt><dd>{{ report.provenance.identifier_conflict_tracks }} — <a href="/metadata?issue=conflicts#details">review</a></dd>
+      <dt>Tracks with candidate / rejected / conflict verification state</dt><dd>{{ report.provenance.verification_candidate_tracks }} / {{ report.provenance.verification_rejected_tracks }} / {{ report.provenance.verification_conflict_tracks }} — <a href="/metadata?issue=verification#details">review</a></dd>
+    </dl>
+    <p>Only complete current identifier imports contribute declarations. Pending/incomplete observations are quarantined, not counted as valid or as current conflicts. A Track can have valid declaration coverage and still have a conflict; both facts are shown. Conflict indicators cover current Track-level values and ordered Artist sequences; each Album's MusicBrainz page retains the full values and Album-level checks.</p>
+  </section>
+
+  <section id="details" class="metadata-coverage-details">
+    <h3>{{ report.selected_issue.label() }}</h3>
+    <p>{{ report.details.total_matching }} available Tracks match this view. This page shows {{ report.details.showing }}, with at most 25 Tracks per page in Track ID order. Review views can include a covered Track when it also has a conflict or stale/quarantined provenance.</p>
+    {% if report.details.after.is_some() %}<p><a href="{{ report.details.first_url }}">Return to the first page</a>.</p>{% endif %}
+    {% if report.details.has_more %}
+    {% if let Some(url) = report.details.next_url.as_ref() %}
+    <p role="status"><strong>Truncated:</strong> more matching Tracks exist. <a href="{{ url }}">Continue with the next 25</a>.</p>
+    {% endif %}
+    {% endif %}
+    {% if report.details.rows.is_empty() %}
+    <p>No available Tracks match this view{% if report.details.after.is_some() %} after the supplied cursor{% endif %}.</p>
+    {% else %}
+    <table>
+      <thead><tr><th scope="col">Track / Album / Preferred Media File</th><th scope="col">Core, genre, and identifier notes</th><th scope="col">MusicBrainz state</th><th scope="col">Sonic Enrichment</th><th scope="col">Full Listens for {{ host_name }}</th></tr></thead>
+      <tbody>
+        {% for row in report.details.rows %}
+        <tr data-track-id="{{ row.id }}">
+          <td>
+            <a href="/tracks/{{ row.id }}">{{ row.title }}</a>
+            {% if !row.artist_names.is_empty() %}<br>{{ row.artist_names }}{% if row.artist_credit_count > 6 %} … ({{ row.artist_credit_count }} credits; first 6 shown){% endif %}{% endif %}
+            <br><a href="/albums/{{ row.album_id }}">{{ row.album_title }}</a> · <a href="/albums/{{ row.album_id }}/musicbrainz">MusicBrainz evidence</a>
+            <br><code>{{ row.preferred_path }}</code>
+          </td>
+          <td>
+            {% if row.metadata_notes.is_empty() %}Core/genre/identifier coverage is present; see the other states in this row.{% else %}
+            <ul>{% for note in row.metadata_notes %}<li>{{ note }}</li>{% endfor %}</ul>
+            {% endif %}
+          </td>
+          <td>{{ row.verification }}</td>
+          <td>{{ row.enrichment }}</td>
+          <td>{{ row.full_listen_count }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% endif %}
+    <p>Details use keyset pagination rather than loading the Library into Rust. Artist display is limited to 6 credits and invalid-identifier examples to 3 per listed Track; the complete evidence remains available through the Track and Album links.</p>
+  </section>
+</section>
+{% endblock %}
