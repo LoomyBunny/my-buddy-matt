@@ -44,6 +44,18 @@ _Avoid_: Info, details
 Derived data the app computes about a **Track** or **Media File** — normalized genres, sonic features, mood, lyric keywords — stored separately from the file. Sonic Enrichment is Track-level and sourced from the Track's **Preferred Media File**; only one active evaluation exists per Track.
 _Avoid_: Analysis, processing
 
+**Enrichment Queue**:
+The **Host**'s ordered collection of explicitly selected **Enrichment Batches**, distinct from the **Playback Queue**.
+_Avoid_: Playback Queue, automatic analysis queue
+
+**Enrichment Batch**:
+A bounded, explicit **Host** selection of **Track** IDs for sonic **Enrichment**, with a persistent outcome for every requested ID.
+_Avoid_: Enrichment job, Library-wide analysis
+
+**Enrichment Batch Item**:
+The selection, source provenance, progress, and outcome for one requested **Track** ID within an **Enrichment Batch**.
+_Avoid_: Analysis task, file job
+
 **Metadata Correction**:
 An explicit, source-provenanced **User** overlay for descriptive **Metadata**. It preserves the original **Media File**, **Track Identity**, history, and **Enrichment**; it is not an automatic repair or file retagging operation.
 _Avoid_: Automatic repair, canonical retagging
