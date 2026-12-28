@@ -107,3 +107,37 @@ existing runtime essentials.
 Actual BuildKit cache-mount reuse and amd64/arm64 publishing remain for the
 existing BuildKit-enabled CI workflow; no remote or paid build service was
 used for this validation.
+
+## Current-candidate addendum — 2026-12-28
+
+Candidate `39abbd08d52ad6a0f40328c6a3a168d5df7e59d1` (`39abbd0`, PR #26)
+reran the existing standard-builder script with timing enforcement enabled:
+
+```sh
+TMPDIR=/tmp/opencode ENFORCE_TIMING=1 MAX_WARM_SECONDS=300 \
+  MIN_SPEEDUP_PERCENT=20 FORCE_STANDARD_BUILDER=1 \
+  ./scripts/verify-container-build-cache.sh
+```
+
+Result: **passed** (`All container build-cache checks passed`). The raw log is
+`/tmp/opencode/issue-8-39abbd0-standard.log`.
+
+| Check | Seconds | Result |
+|---|---:|---|
+| Clean first build | 158 | Dependency and application steps executed |
+| No-op rebuild | 0 | Dependency and application steps cached |
+| Source-only edit | 38 | Dependencies cached; application rebuilt; **76% speedup** |
+| Template edit | 36 | Dependencies cached; application rebuilt |
+| Static edit | 37 | Dependencies cached; application rebuilt |
+| Migration edit | 36 | Dependencies cached; application rebuilt |
+| Manifest edit | 155 | Correct dependency invalidation |
+| Lockfile edit | 150 | Correct dependency invalidation |
+
+The source-only result satisfies both maintainer targets: under 300 seconds
+and at least 20% faster than the clean build. Hosted workflow run
+`52367169937` also passed `cargo test --locked` on a clean GitHub runner.
+
+**Remaining boundary:** the PR's multi-architecture publish job was skipped,
+so actual BuildKit cache-mount reuse, amd64/arm64 publishing, GHA cache
+cooperation, and a current-candidate container smoke/persistence run remain
+unverified. They are not claimed as passing and are tracked in follow-up #29.
