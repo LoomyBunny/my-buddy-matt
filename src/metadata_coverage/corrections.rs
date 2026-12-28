@@ -971,6 +971,21 @@ pub async fn effective_genres(
         .collect())
 }
 
+/// Connection-bound form of `effective_genres` for owner-fenced ranking reads.
+pub(crate) async fn effective_genres_conn(
+    connection: &mut SqliteConnection,
+    user_id: i64,
+    track_ids: &[i64],
+) -> Result<HashMap<i64, Vec<String>>> {
+    Ok(
+        load_effective_metadata_for_tracks_conn(connection, user_id, track_ids)
+            .await?
+            .into_iter()
+            .map(|(track_id, metadata)| (track_id, metadata.genres))
+            .collect(),
+    )
+}
+
 /// Apply display overlays and the complete effective genre policy to existing
 /// recommendation DTOs, including uncorrected legacy fallback values so DTOs
 /// and profile queries cannot disagree. Artist IDs, Album IDs, Track IDs, sonic
@@ -1161,13 +1176,10 @@ pub async fn effective_library_genre_counts(
 /// Stable content fingerprint for cache/provenance integration. Row IDs and
 /// timestamps are excluded; the policy version and effective current values
 /// are included. Idempotent retries therefore do not change the fingerprint.
-pub async fn correction_fingerprint(pool: &SqlitePool, user_id: i64) -> Result<String> {
-    // One deferred read transaction gives every keyset page the same SQLite
-    // snapshot, so a concurrent supersession cannot be hashed as a hybrid state.
-    let mut tx = pool
-        .begin()
-        .await
-        .context("failed to begin Metadata Correction fingerprint snapshot")?;
+async fn correction_fingerprint_conn(
+    connection: &mut SqliteConnection,
+    user_id: i64,
+) -> Result<String> {
     let mut hasher = Sha256::new();
     hasher.update(b"my-buddy-matt/corrected-metadata/v1\0");
     hasher.update(CORRECTED_METADATA_POLICY_VERSION.as_bytes());
@@ -1185,7 +1197,7 @@ pub async fn correction_fingerprint(pool: &SqlitePool, user_id: i64) -> Result<S
         let rows = sqlx::query_as::<_, CorrectionRecord>(&sql)
             .bind(user_id)
             .bind(after)
-            .fetch_all(&mut *tx)
+            .fetch_all(&mut *connection)
             .await
             .context("failed to fingerprint Metadata Corrections")?;
         if rows.is_empty() {
@@ -1209,10 +1221,24 @@ pub async fn correction_fingerprint(pool: &SqlitePool, user_id: i64) -> Result<S
         }
         after = rows.last().expect("nonempty fingerprint batch").id;
     }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+/// Stable content fingerprint for cache/provenance integration. Row IDs and
+/// timestamps are excluded; the policy version and effective current values
+/// are included. Idempotent retries therefore do not change the fingerprint.
+pub async fn correction_fingerprint(pool: &SqlitePool, user_id: i64) -> Result<String> {
+    // One deferred read transaction gives every keyset page the same SQLite
+    // snapshot, so a concurrent supersession cannot be hashed as a hybrid state.
+    let mut tx = pool
+        .begin()
+        .await
+        .context("failed to begin Metadata Correction fingerprint snapshot")?;
+    let fingerprint = correction_fingerprint_conn(&mut tx, user_id).await?;
     tx.commit()
         .await
         .context("failed to finish Metadata Correction fingerprint snapshot")?;
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(fingerprint)
 }
 
 #[derive(Debug, Deserialize)]

@@ -1,17 +1,18 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::{Display, Formatter};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use chrono::{DateTime, Duration, Local, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sqlx::{Sqlite, SqlitePool, Transaction};
+use sqlx::{Sqlite, SqliteConnection, SqlitePool, Transaction};
 
-use crate::feedback::{self, FeedbackProfile};
+use crate::feedback::{self, FeedbackProfile, MAX_RANKING_INPUT_ATTEMPTS};
 use crate::library::normalize_component;
+use crate::metadata_coverage::corrections::{self, CORRECTED_METADATA_POLICY_VERSION};
 
 const DEFAULT_MIX_SIZE: usize = 25;
 
@@ -236,6 +237,146 @@ where
     MixError::Internal(anyhow::Error::new(error).context(context))
 }
 
+fn internal_anyhow(error: anyhow::Error, context: &'static str) -> MixError {
+    MixError::Internal(error.context(context))
+}
+
+const MAX_INPUT_ATTEMPTS: usize = MAX_RANKING_INPUT_ATTEMPTS;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ScanGeneration {
+    state: String,
+    scanner_generation: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CorrectionCacheKey {
+    fingerprint: String,
+    policy_version: String,
+    input_revision: i64,
+    scan: ScanGeneration,
+}
+
+fn scan_retry_error(state: &str) -> MixError {
+    MixError::Internal(anyhow::anyhow!(
+        "Library scan is {state}; retry Mixes after it finishes"
+    ))
+}
+
+async fn load_scan_generation(pool: &SqlitePool) -> Result<ScanGeneration, MixError> {
+    let (state, scanner_generation) = sqlx::query_as::<_, (String, Option<String>)>(
+        "SELECT s.scan_state, r.scanner_generation \
+         FROM up_next_state s \
+         LEFT JOIN up_next_runs r ON r.id = s.current_run_id \
+         WHERE s.id = 1",
+    )
+    .fetch_one(pool)
+    .await
+    .map_err(|error| internal(error, "failed to load Library scan generation"))?;
+    Ok(ScanGeneration {
+        state,
+        scanner_generation,
+    })
+}
+
+async fn load_scan_generation_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+) -> Result<ScanGeneration, MixError> {
+    let (state, scanner_generation) = sqlx::query_as::<_, (String, Option<String>)>(
+        "SELECT s.scan_state, r.scanner_generation \
+         FROM up_next_state s \
+         LEFT JOIN up_next_runs r ON r.id = s.current_run_id \
+         WHERE s.id = 1",
+    )
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(|error| internal(error, "failed to load Library scan generation for Mix save"))?;
+    Ok(ScanGeneration {
+        state,
+        scanner_generation,
+    })
+}
+
+fn ensure_scan_idle(scan: &ScanGeneration) -> Result<(), MixError> {
+    if scan.state == "idle" {
+        Ok(())
+    } else {
+        Err(scan_retry_error(&scan.state))
+    }
+}
+
+fn inputs_changed() -> MixError {
+    MixError::Internal(anyhow::anyhow!(
+        "ranking inputs changed repeatedly; retry the request"
+    ))
+}
+
+async fn ranking_revision(pool: &SqlitePool) -> Result<i64, MixError> {
+    sqlx::query_scalar::<_, i64>("SELECT input_revision FROM up_next_state WHERE id = 1")
+        .fetch_one(pool)
+        .await
+        .map_err(|error| internal(error, "failed to load ranking input revision"))
+}
+
+async fn ranking_revision_tx(tx: &mut Transaction<'_, Sqlite>) -> Result<i64, MixError> {
+    sqlx::query_scalar::<_, i64>("SELECT input_revision FROM up_next_state WHERE id = 1")
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(|error| internal(error, "failed to load ranking input revision for Mix save"))
+}
+
+async fn load_correction_cache_key(
+    pool: &SqlitePool,
+    user_id: i64,
+) -> Result<CorrectionCacheKey, MixError> {
+    // Pair correction content, revision, and scan generation from one stable
+    // interval. Give short scans a bounded chance to finish; persistent
+    // non-idle scans still fail visibly instead of serving stale candidates.
+    let mut last_scan_error = None;
+    for attempt in 0..MAX_INPUT_ATTEMPTS {
+        let scan_before = load_scan_generation(pool).await?;
+        if let Err(error) = ensure_scan_idle(&scan_before) {
+            last_scan_error = Some(error);
+            if attempt + 1 < MAX_INPUT_ATTEMPTS {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            continue;
+        }
+        let before = ranking_revision(pool).await?;
+        let fingerprint = corrections::correction_fingerprint(pool, user_id)
+            .await
+            .map_err(|error| internal_anyhow(error, "failed to fingerprint corrected Metadata"))?;
+        let after = ranking_revision(pool).await?;
+        let scan_after = load_scan_generation(pool).await?;
+        if let Err(error) = ensure_scan_idle(&scan_after) {
+            last_scan_error = Some(error);
+            if attempt + 1 < MAX_INPUT_ATTEMPTS {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            continue;
+        }
+        if before == after && scan_before == scan_after {
+            return Ok(CorrectionCacheKey {
+                fingerprint,
+                policy_version: CORRECTED_METADATA_POLICY_VERSION.to_string(),
+                input_revision: before,
+                scan: scan_after,
+            });
+        }
+    }
+    Err(last_scan_error.unwrap_or_else(inputs_changed))
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    static DAILY_GENERATION_HOOK: std::sync::Arc<dyn Fn() + Send + Sync>;
+}
+
+#[cfg(test)]
+fn run_daily_generation_hook() {
+    let _ = DAILY_GENERATION_HOOK.try_with(|hook| hook());
+}
+
 #[derive(Debug, Default)]
 struct CacheInner {
     users: HashMap<i64, UserCache>,
@@ -247,12 +388,14 @@ struct UserCache {
     genre_enabled: bool,
     weights_key: String,
     feedback_fingerprint: String,
+    correction: CorrectionCacheKey,
     candidates: HashMap<String, MixCandidate>,
 }
 
 #[derive(Debug)]
 pub struct MixCache {
     inner: Mutex<CacheInner>,
+    generation_locks: Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>,
     next_id: AtomicU64,
 }
 
@@ -260,10 +403,24 @@ impl MixCache {
     pub fn new() -> Self {
         Self {
             inner: Mutex::new(CacheInner::default()),
+            generation_locks: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(0),
         }
     }
 
+    async fn generation_guard(&self, user_id: i64) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self
+            .generation_locks
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        locks
+            .entry(user_id)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    // Revision and scan generation fence new work and unsaved saves; they do
+    // not reshuffle an existing Daily page after Listens or a Library rescan.
     fn valid(
         &self,
         day: &str,
@@ -271,6 +428,7 @@ impl MixCache {
         genre_enabled: bool,
         weights_key: &str,
         feedback_fingerprint: &str,
+        correction: &CorrectionCacheKey,
     ) -> Option<Vec<MixCandidate>> {
         let inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
         let cache = inner.users.get(&user_id)?;
@@ -278,6 +436,8 @@ impl MixCache {
             || cache.genre_enabled != genre_enabled
             || cache.weights_key != weights_key
             || cache.feedback_fingerprint != feedback_fingerprint
+            || cache.correction.fingerprint != correction.fingerprint
+            || cache.correction.policy_version != correction.policy_version
             || cache.candidates.is_empty()
         {
             return None;
@@ -287,6 +447,7 @@ impl MixCache {
         Some(candidates)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn replace(
         &self,
         day: String,
@@ -294,9 +455,19 @@ impl MixCache {
         genre_enabled: bool,
         weights_key: String,
         feedback_fingerprint: String,
+        correction: CorrectionCacheKey,
         candidates: &[MixCandidate],
-    ) {
+    ) -> bool {
         let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        // An older generator must not overwrite a newer generation installed
+        // by a concurrent request. The caller retries with the newer inputs.
+        if inner
+            .users
+            .get(&user_id)
+            .is_some_and(|cache| cache.correction.input_revision > correction.input_revision)
+        {
+            return false;
+        }
         inner.users.insert(
             user_id,
             UserCache {
@@ -304,6 +475,7 @@ impl MixCache {
                 genre_enabled,
                 weights_key,
                 feedback_fingerprint,
+                correction,
                 candidates: candidates
                     .iter()
                     .cloned()
@@ -311,17 +483,19 @@ impl MixCache {
                     .collect(),
             },
         );
+        true
     }
 
-    pub(crate) fn get(
+    fn get(
         &self,
         generation_key: &str,
         user_id: i64,
         feedback_fingerprint: &str,
+        correction: &CorrectionCacheKey,
     ) -> Option<MixCandidate> {
         let inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
         let cache = inner.users.get(&user_id)?;
-        if cache.feedback_fingerprint != feedback_fingerprint {
+        if cache.feedback_fingerprint != feedback_fingerprint || cache.correction != *correction {
             return None;
         }
         cache.candidates.get(generation_key).cloned()
@@ -335,27 +509,56 @@ impl MixCache {
             .remove(&user_id);
     }
 
-    pub(crate) fn mark_saved(&self, generation_key: &str, mix_id: i64) {
+    fn invalidate_if_correction(&self, user_id: i64, correction: &CorrectionCacheKey) {
         let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
-        for cache in inner.users.values_mut() {
-            if let Some(candidate) = cache.candidates.get_mut(generation_key) {
-                candidate.saved_mix_id = Some(mix_id);
-                candidate.saved_url = format!("/mixes/{mix_id}");
-                break;
-            }
+        if inner
+            .users
+            .get(&user_id)
+            .is_some_and(|cache| cache.correction == *correction)
+        {
+            inner.users.remove(&user_id);
         }
     }
 
-    fn next_generation_key(&self, day: &str, kind: MixKind) -> String {
+    pub(crate) fn mark_saved(&self, generation_key: &str, user_id: i64, mix_id: i64) {
+        let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(candidate) = inner
+            .users
+            .get_mut(&user_id)
+            .and_then(|cache| cache.candidates.get_mut(generation_key))
+        {
+            candidate.saved_mix_id = Some(mix_id);
+            candidate.saved_url = format!("/mixes/{mix_id}");
+        }
+    }
+
+    fn next_generation_key(
+        &self,
+        day: &str,
+        kind: MixKind,
+        correction: &CorrectionCacheKey,
+    ) -> String {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
         let counter = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let scanner_prefix = correction
+            .scan
+            .scanner_generation
+            .as_deref()
+            .unwrap_or("")
+            .chars()
+            .take(16)
+            .collect::<String>();
         format!(
-            "{day}:{}:{nanos}:{counter}:{}",
+            "{day}:{}:{nanos}:{counter}:{}:{}:{}:{}:{}",
             kind.as_str(),
-            std::process::id()
+            std::process::id(),
+            correction.policy_version,
+            correction.input_revision,
+            correction.fingerprint,
+            scanner_prefix
         )
     }
 }
@@ -425,50 +628,89 @@ pub async fn daily_candidates(
     genre_enabled: bool,
     refresh: bool,
 ) -> Result<Vec<MixCandidate>, MixError> {
+    // Serialize generators per User so an older same-revision attempt cannot
+    // overwrite a newer one. Other Users retain independent generation lanes.
+    let generation_guard = cache.generation_guard(user_id).await;
+    let _generation_guard = generation_guard.lock().await;
     let day = Local::now().date_naive().to_string();
-    let feedback = feedback::load_profile(pool, user_id)
-        .await
-        .map_err(|error| internal(error, "failed to load Mix feedback"))?;
-    let feedback_fingerprint = feedback.fingerprint();
     let weights_key = weights_cache_key(weights);
-    if !refresh
-        && let Some(candidates) = cache.valid(
-            &day,
-            user_id,
-            genre_enabled,
-            &weights_key,
-            &feedback_fingerprint,
-        )
-    {
-        return Ok(candidates);
-    }
 
-    let mut candidates = Vec::with_capacity(MixKind::ALL.len());
-    for kind in MixKind::ALL {
-        let candidate = generate_candidate(
-            pool,
-            cache,
+    // A correction, Full Listen, feedback change, or Enrichment import advances
+    // the same revision. Never install a generation whose inputs changed while
+    // it was being built; a small deterministic bound prevents retry storms.
+    for _ in 0..MAX_INPUT_ATTEMPTS {
+        let before_revision = ranking_revision(pool).await?;
+        let correction = load_correction_cache_key(pool, user_id).await?;
+        if correction.input_revision != before_revision {
+            continue;
+        }
+        let feedback = feedback::load_profile(pool, user_id)
+            .await
+            .map_err(|error| internal(error, "failed to load Mix feedback"))?;
+        let feedback_fingerprint = feedback.fingerprint();
+
+        if !refresh
+            && let Some(candidates) = cache.valid(
+                &day,
+                user_id,
+                genre_enabled,
+                &weights_key,
+                &feedback_fingerprint,
+                &correction,
+            )
+        {
+            let final_correction = load_correction_cache_key(pool, user_id).await?;
+            if final_correction == correction {
+                return Ok(candidates);
+            }
+            continue;
+        }
+
+        let mut candidates = Vec::with_capacity(MixKind::ALL.len());
+        for kind in MixKind::ALL {
+            let candidate = generate_candidate(
+                pool,
+                cache,
+                user_id,
+                weights,
+                genre_enabled,
+                &day,
+                kind,
+                &correction,
+                &feedback,
+            )
+            .await?;
+            candidates.push(candidate);
+        }
+        #[cfg(test)]
+        run_daily_generation_hook();
+
+        let final_correction = load_correction_cache_key(pool, user_id).await?;
+        if final_correction != correction {
+            continue;
+        }
+        if cache.replace(
+            day.clone(),
             user_id,
-            weights,
             genre_enabled,
-            &day,
-            kind,
-            &feedback,
-        )
-        .await?;
-        candidates.push(candidate);
+            weights_key.clone(),
+            feedback_fingerprint,
+            correction.clone(),
+            &candidates,
+        ) {
+            // Close the installation race as well: if an input commits between
+            // the pre-install check and this post-install check, remove only
+            // this generation and retry. A newer generator's entry is retained.
+            let final_correction = load_correction_cache_key(pool, user_id).await?;
+            if final_correction == correction {
+                // Return this generation directly. Re-reading a shared cache
+                // slot could turn a concurrent replacement into an empty page.
+                return Ok(candidates);
+            }
+            cache.invalidate_if_correction(user_id, &correction);
+        }
     }
-    cache.replace(
-        day,
-        user_id,
-        genre_enabled,
-        weights_key,
-        feedback_fingerprint,
-        &candidates,
-    );
-    // Return this generation directly. Re-reading a shared cache slot could
-    // turn a concurrent replacement or invalidation into a successful empty page.
-    Ok(candidates)
+    Err(inputs_changed())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -480,6 +722,7 @@ async fn generate_candidate(
     genre_enabled: bool,
     day: &str,
     kind: MixKind,
+    correction: &CorrectionCacheKey,
     feedback: &FeedbackProfile,
 ) -> Result<MixCandidate, MixError> {
     let now = Utc::now();
@@ -493,7 +736,7 @@ async fn generate_candidate(
         .into_iter()
         .filter(|row| is_eligible(row, kind))
         .collect::<Vec<_>>();
-    let eligible_tracks = tracks_from_rows(pool, eligible_rows)
+    let eligible_tracks = tracks_from_rows(pool, user_id, eligible_rows)
         .await?
         .into_iter()
         .filter(|track| feedback.allows(track.id, &track.artist_ids))
@@ -530,7 +773,7 @@ async fn generate_candidate(
             fill_count,
         )
         .await?;
-        fill_tracks = tracks_from_rows(pool, fill_rows)
+        fill_tracks = tracks_from_rows(pool, user_id, fill_rows)
             .await?
             .into_iter()
             .filter(|track| feedback.allows(track.id, &track.artist_ids))
@@ -562,7 +805,7 @@ async fn generate_candidate(
         tracks
     };
 
-    let generation_key = cache.next_generation_key(day, kind);
+    let generation_key = cache.next_generation_key(day, kind, correction);
     let analyzer_versions = load_analyzer_versions(pool).await?;
     let mut selection_inputs = json!({
         "day": day,
@@ -580,6 +823,13 @@ async fn generate_candidate(
             "analyzer_versions": analyzer_versions,
         },
         "generated_at": now.to_rfc3339_opts(SecondsFormat::Millis, true),
+        "corrected_metadata": {
+            "policy_version": correction.policy_version.as_str(),
+            "fingerprint": correction.fingerprint.as_str(),
+            "input_revision": correction.input_revision,
+            "scan_state": correction.scan.state.as_str(),
+            "scanner_generation": correction.scan.scanner_generation.as_deref(),
+        },
     });
     if !feedback.is_empty() {
         selection_inputs["feedback"] = json!({
@@ -772,14 +1022,19 @@ async fn load_fill_rows(
 
 async fn tracks_from_rows(
     pool: &SqlitePool,
+    user_id: i64,
     rows: Vec<CandidateRow>,
 ) -> Result<Vec<MixTrack>, MixError> {
     let ids = rows.iter().map(|row| row.id).collect::<Vec<_>>();
     let relations = load_relations(pool, &ids).await?;
-    Ok(rows
+    let mut tracks = rows
         .into_iter()
         .map(|row| row_into_track(row, &relations))
-        .collect())
+        .collect::<Vec<_>>();
+    corrections::apply_to_recommendation_tracks(pool, user_id, &mut tracks)
+        .await
+        .map_err(|error| internal_anyhow(error, "failed to apply corrected Metadata policy"))?;
+    Ok(tracks)
 }
 
 fn row_into_track(row: CandidateRow, relations: &HashMap<i64, Relations>) -> MixTrack {
@@ -924,25 +1179,9 @@ async fn load_genre_profile(
         MixKind::Popular90 => Some(cutoff_90),
         MixKind::DeepCuts | MixKind::Discovery => None,
     };
-    let mut sql = "SELECT normalized_value, COUNT(*) AS weight FROM (\
-         SELECT DISTINCT fl.id, g.normalized_value \
-         FROM track_full_listens fl \
-         JOIN track_genres g ON g.track_id = fl.track_id \
-         WHERE fl.user_id = ? \
-           AND g.normalized_value <> 'unknown'"
-        .to_string();
-    if cutoff.is_some() {
-        sql.push_str(" AND fl.crossed_at >= ?");
-    }
-    sql.push_str(" ) GROUP BY normalized_value ORDER BY weight DESC, normalized_value LIMIT 8");
-    let mut query = sqlx::query_as::<_, (String, i64)>(&sql).bind(user_id);
-    if let Some(cutoff) = cutoff {
-        query = query.bind(cutoff);
-    }
-    let profile_rows = query
-        .fetch_all(pool)
+    let profile_rows = corrections::effective_listen_genre_counts(pool, user_id, cutoff)
         .await
-        .map_err(|error| internal(error, "failed to load genre profile"))?;
+        .map_err(|error| internal_anyhow(error, "failed to load corrected genre profile"))?;
 
     let mut counts = HashMap::<String, i64>::new();
     if profile_rows.is_empty() {
@@ -1356,34 +1595,18 @@ pub(crate) async fn load_local_base_profile(
     pool: &SqlitePool,
     user_id: i64,
 ) -> Result<LocalBaseProfile, MixError> {
-    let history_rows = sqlx::query_as::<_, (String, i64)>(
-        "SELECT normalized_value, COUNT(*) AS weight FROM (\
-           SELECT DISTINCT fl.id, g.normalized_value \
-           FROM track_full_listens fl \
-           JOIN track_genres g ON g.track_id = fl.track_id \
-           WHERE fl.user_id = ? \
-             AND g.normalized_value <> 'unknown'\
-         ) GROUP BY normalized_value ORDER BY weight DESC, normalized_value LIMIT 8",
-    )
-    .bind(user_id)
-    .fetch_all(pool)
-    .await
-    .map_err(|error| internal(error, "failed to load local base genre profile"))?;
+    let history_rows = corrections::effective_listen_genre_counts(pool, user_id, None)
+        .await
+        .map_err(|error| {
+            internal_anyhow(error, "failed to load corrected local base genre profile")
+        })?;
 
     let counts = if history_rows.is_empty() {
-        sqlx::query_as::<_, (String, i64)>(
-            "SELECT g.normalized_value, COUNT(*) AS weight \
-             FROM track_genres g \
-             JOIN tracks t ON t.id = g.track_id \
-             JOIN media_files preferred \
-               ON preferred.id = t.preferred_media_file_id AND preferred.track_id = t.id \
-             WHERE g.normalized_value <> 'unknown' \
-             GROUP BY g.normalized_value \
-             ORDER BY weight DESC, g.normalized_value LIMIT 8",
-        )
-        .fetch_all(pool)
-        .await
-        .map_err(|error| internal(error, "failed to load local base genre fallback"))?
+        corrections::effective_library_genre_counts(pool, user_id)
+            .await
+            .map_err(|error| {
+                internal_anyhow(error, "failed to load corrected local base genre fallback")
+            })?
     } else {
         history_rows
     };
@@ -1459,7 +1682,7 @@ pub(crate) async fn load_local_base_batch(
         .fetch_all(pool)
         .await
         .map_err(|error| internal(error, "failed to load local base batch"))?;
-    tracks_from_rows(pool, rows).await
+    tracks_from_rows(pool, user_id, rows).await
 }
 
 pub(crate) fn score_local_base_batch(
@@ -1616,12 +1839,12 @@ pub async fn local_recommendations(
         .into_iter()
         .filter(|row| !excluded.contains(&row.id))
         .collect::<Vec<_>>();
-    let candidate_tracks = tracks_from_rows(pool, candidate_rows)
+    let candidate_tracks = tracks_from_rows(pool, user_id, candidate_rows)
         .await?
         .into_iter()
         .filter(|track| feedback.allows(track.id, &track.artist_ids))
         .collect::<Vec<_>>();
-    let current_track = tracks_from_rows(pool, vec![current_row])
+    let current_track = tracks_from_rows(pool, user_id, vec![current_row])
         .await?
         .into_iter()
         .next()
@@ -1684,6 +1907,41 @@ pub struct SaveMixCandidateOutcome {
     pub created: bool,
 }
 
+async fn existing_save_outcome_conn(
+    connection: &mut SqliteConnection,
+    user_id: i64,
+    generation_key: &str,
+    track_id: i64,
+) -> Result<Option<SaveMixCandidateOutcome>, MixError> {
+    let existing =
+        sqlx::query_as::<_, (i64, i64)>("SELECT id, user_id FROM mixes WHERE generation_key = ?")
+            .bind(generation_key)
+            .fetch_optional(&mut *connection)
+            .await
+            .map_err(|error| internal(error, "failed to look up saved Mix"))?;
+    let Some((mix_id, owner_id)) = existing else {
+        return Ok(None);
+    };
+    if owner_id != user_id {
+        return Err(invalid("Mix generation key belongs to another User"));
+    }
+    let member = sqlx::query_scalar::<_, i64>(
+        "SELECT EXISTS(SELECT 1 FROM mix_tracks WHERE mix_id = ? AND track_id = ?)",
+    )
+    .bind(mix_id)
+    .bind(track_id)
+    .fetch_one(connection)
+    .await
+    .map_err(|error| internal(error, "failed to validate saved Mix Track"))?;
+    if member != 1 {
+        return Err(invalid("saved Mix does not contain this Track"));
+    }
+    Ok(Some(SaveMixCandidateOutcome {
+        mix_id,
+        created: false,
+    }))
+}
+
 /// Save an ephemeral Candidate when its first Track is played. This operation
 /// is independent of Full Listen submission and never creates a Playback
 /// Session or any raw playback callback row.
@@ -1701,47 +1959,62 @@ pub async fn save_candidate_for_playback(
     }
 
     let _write_guard = MIX_SAVE_WRITE_LOCK.lock().await;
+    // Saved rows are immutable, so their idempotent retry path does not depend
+    // on the current scan or correction inputs. Taking the save lock first also
+    // lets a concurrent retry observe the committed row before input fencing.
+    let mut connection = pool
+        .acquire()
+        .await
+        .map_err(|error| internal(error, "failed to acquire saved Mix read connection"))?;
+    if let Some(outcome) =
+        existing_save_outcome_conn(&mut connection, user_id, generation_key, track_id).await?
+    {
+        cache.mark_saved(generation_key, user_id, outcome.mix_id);
+        return Ok(outcome);
+    }
+    drop(connection);
+
+    // Capture corrected-Metadata provenance before beginning the write
+    // transaction, then check the revision again inside that transaction.
+    let correction = load_correction_cache_key(pool, user_id).await?;
     let mut transaction = crate::db::begin_immediate(pool).await.map_err(|error| {
         MixError::Internal(error.context("failed to begin Mix save transaction"))
     })?;
-    let existing =
-        sqlx::query_as::<_, (i64, i64)>("SELECT id, user_id FROM mixes WHERE generation_key = ?")
-            .bind(generation_key)
-            .fetch_optional(&mut *transaction)
-            .await
-            .map_err(|error| internal(error, "failed to look up saved Mix"))?;
-
-    if let Some((mix_id, owner_id)) = existing {
-        if owner_id != user_id {
-            return Err(invalid("Mix generation key belongs to another User"));
-        }
-        let member = sqlx::query_scalar::<_, i64>(
-            "SELECT EXISTS(SELECT 1 FROM mix_tracks WHERE mix_id = ? AND track_id = ?)",
-        )
-        .bind(mix_id)
-        .bind(track_id)
-        .fetch_one(&mut *transaction)
-        .await
-        .map_err(|error| internal(error, "failed to validate saved Mix Track"))?;
-        if member != 1 {
-            return Err(invalid("saved Mix does not contain this Track"));
-        }
+    if let Some(outcome) =
+        existing_save_outcome_conn(&mut transaction, user_id, generation_key, track_id).await?
+    {
+        let mix_id = outcome.mix_id;
         transaction
             .commit()
             .await
             .map_err(|error| internal(error, "failed to finish idempotent Mix save"))?;
-        cache.mark_saved(generation_key, mix_id);
-        return Ok(SaveMixCandidateOutcome {
-            mix_id,
-            created: false,
-        });
+        cache.mark_saved(generation_key, user_id, mix_id);
+        return Ok(outcome);
+    }
+
+    let scan = load_scan_generation_tx(&mut transaction).await?;
+    if scan != correction.scan
+        || ranking_revision_tx(&mut transaction).await? != correction.input_revision
+    {
+        transaction
+            .rollback()
+            .await
+            .map_err(|error| internal(error, "failed to roll back stale Mix save"))?;
+        return Err(invalid(
+            "Mix ranking inputs or Library scan changed; refresh Mixes",
+        ));
     }
 
     let feedback = feedback::load_profile(pool, user_id)
         .await
         .map_err(|error| internal(error, "failed to validate Mix candidate feedback"))?;
     let candidate = cache
-        .get(generation_key, user_id, &feedback.fingerprint())
+        .get(
+            generation_key,
+            user_id,
+            &feedback.fingerprint(),
+            &correction,
+        )
         .ok_or_else(|| invalid("Mix candidate is no longer available; refresh Mixes"))?;
     if !candidate.tracks.iter().any(|track| track.id == track_id) {
         return Err(invalid("Mix candidate does not contain this Track"));
@@ -1751,7 +2024,7 @@ pub async fn save_candidate_for_playback(
         .commit()
         .await
         .map_err(|error| internal(error, "failed to commit saved Mix"))?;
-    cache.mark_saved(generation_key, mix_id);
+    cache.mark_saved(generation_key, user_id, mix_id);
     Ok(SaveMixCandidateOutcome {
         mix_id,
         created: true,
@@ -2081,3 +2354,7 @@ mod tests {
         assert_eq!(MixKind::ALL.len(), 4);
     }
 }
+
+#[cfg(test)]
+#[path = "mixes/correction_cache_tests.rs"]
+mod correction_cache_tests;

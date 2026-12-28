@@ -8,6 +8,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use sqlx::{FromRow, Sqlite, SqlitePool, Transaction};
 
+use crate::metadata_coverage::corrections;
 use crate::mixes::{MixWeights, PlayableTrack};
 
 mod provenance;
@@ -136,6 +137,7 @@ pub(super) struct RunInput<'a> {
     pub input_revision: i64,
     pub ranking_date: &'a str,
     pub weights_hash: &'a str,
+    pub feedback_fingerprint: &'a str,
 }
 
 #[derive(Debug, FromRow)]
@@ -457,11 +459,14 @@ async fn load_candidates_tx(
     .fetch_all(&mut **tx)
     .await
     .context("failed to read prepared Up Next candidates")?;
-    Ok(build_candidates(rows))
+    let mut candidates = build_candidates(rows);
+    corrections::apply_to_playable_tracks_tx(tx, user_id, &mut candidates).await?;
+    Ok(candidates)
 }
 
 async fn load_base_order_candidates_tx(
     tx: &mut Transaction<'_, Sqlite>,
+    user_id: i64,
     run_id: i64,
     after_position: i64,
     through_position: i64,
@@ -488,7 +493,9 @@ async fn load_base_order_candidates_tx(
     .fetch_all(&mut **tx)
     .await
     .context("failed to read refilled Up Next candidates")?;
-    Ok(build_candidates(rows))
+    let mut candidates = build_candidates(rows);
+    corrections::apply_to_playable_tracks_tx(tx, user_id, &mut candidates).await?;
+    Ok(candidates)
 }
 
 fn build_candidates(rows: Vec<CandidateRow>) -> Vec<PlayableTrack> {

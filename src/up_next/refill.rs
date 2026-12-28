@@ -406,12 +406,17 @@ pub async fn prepare_refill(
         .await?;
     }
 
-    let candidates =
-        load_base_order_candidates_tx(&mut tx, run.id, request.after_position, next_position)
-            .await?
-            .into_iter()
-            .filter(|track| !excluded.contains(&track.id) && track.id != request.anchor_track_id)
-            .collect();
+    let candidates = load_base_order_candidates_tx(
+        &mut tx,
+        user_id,
+        run.id,
+        request.after_position,
+        next_position,
+    )
+    .await?
+    .into_iter()
+    .filter(|track| !excluded.contains(&track.id) && track.id != request.anchor_track_id)
+    .collect();
     let stored_provenance = provenance(run, Some(prepared_at));
     let mut current_provenance = provenance(run, None);
     current_provenance.input_revision = current.state.input_revision;

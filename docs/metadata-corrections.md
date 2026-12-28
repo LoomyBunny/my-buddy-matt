@@ -104,92 +104,96 @@ The public policy API is in `src/metadata_coverage/corrections.rs`:
 - `correction_fingerprint` for cache and prepared-run provenance;
 - `CORRECTED_METADATA_POLICY_VERSION` for explicit policy versioning.
 
-## Main-integrator wiring
+## Integrated correction policy and request flow
 
 ### Routes and navigation
 
-`src/lib.rs` already declares `metadata_coverage`; this workstream declares its
-child module from `src/metadata_coverage.rs`, so **no `lib.rs` edit is needed**.
-In `src/routes.rs`, inside `router(state)`, merge the self-contained router
-before `.with_state(state)`:
+The guarded correction routes are integrated at `/metadata/corrections/:track_id`.
+The coverage template links to them, and the existing `/metadata` navigation is
+sufficient; no additional shared navigation change is required. POSTs require
+`Sec-Fetch-Site: same-origin`, matching Origin/Host, and the Instance's
+expected-authority guard. HTMX validation/conflict responses return a rendered
+fragment with status 200 so the error is visible; non-HTMX clients retain the
+original 400/409 status.
 
-```rust
-.merge(crate::metadata_coverage::corrections::router(state.pool.clone()))
-```
+### Ranking, feedback, and profiles
 
-The router is generic over the application state, so this merge type-checks both
-before `with_state` in the stateful app and in a stateless external harness. It
-wires both GET and POST at `/metadata/corrections/:track_id` and supplies the
-SQLite pool through `Extension`. The owned coverage template already links
-to the workflow, and the existing `/metadata` navigation item is sufficient;
-no `templates/base.html` edit is required. If a separate direct navigation item
-is desired, it belongs to the integrator's shared-navigation change.
+`src/mixes.rs::tracks_from_rows` accepts the relevant User and applies
+`apply_to_recommendation_tracks` before eligibility filtering and ranking. Track
+and Album IDs, ordered Artist relations, sonic/history inputs, and eligibility
+rules are unchanged. Title/Artist/Album overlays are display-only and do not
+alter scores or order. The complete effective genre set intentionally feeds the
+existing genre and feedback-affinity scoring, so a genre correction can change
+scores and the ranker's resulting order without any separate re-ranking rule.
+`load_genre_profile` uses `effective_listen_genre_counts` with the existing
+Popular 30/90 cutoffs and its corrected candidate-row fallback.
+`load_local_base_profile` uses the same effective Full Listen counts and
+`effective_library_genre_counts` when history is empty. Top-eight ordering,
+weight normalization, themes, and neutral empty profiles are preserved.
 
-The module checks `Sec-Fetch-Site: same-origin` and matching Origin/Host on POST.
-Before production exposure, put the Instance's existing expected-authority
-allowlist in front of this POST as well (the same policy used by explicit
-MusicBrainz actions), or move that guard into a shared layer. Do not relax the
-same-origin check to make tests or scripts pass. For HTMX form validation and
-conflict responses, the handler intentionally returns the rendered error
-fragment with status 200 because HTMX does not swap ordinary 4xx responses;
-non-HTMX clients retain the original 400/409 status.
+`src/feedback.rs::load_profile` obtains liked-Track genres through
+`effective_genres` and counts each effective genre at most once per liked Track.
+Direct Track signals, Artist affinity, and Artist exclusions continue to use the
+unchanged identity relations. Thus corrected genres affect both ordinary
+recommendation profiles and explicit-feedback affinity without changing direct
+Track boosts.
 
-### Recommendation and cache wiring (required before claiming corrected ranking)
+### Daily cache, provenance, and save fencing
 
-This workstream intentionally does not edit shared ranking files. The policy
-API is implemented and tested, but the existing ranker does not call it until
-the following shared integration is made:
+Each per-User `MixCache` entry and each generation key carries the
+`corrected-metadata-v1` policy version, `correction_fingerprint`, and
+`input_revision`. Candidate `selection_inputs_json` records the same values under
+`corrected_metadata`. The fingerprint is computed in one SQLite snapshot across
+all keyset pages. Cache hits require the day, genre mode, weights, feedback
+fingerprint, correction fingerprint, and policy version to match. Revision and
+scan generation remain generation/save fences and provenance, not Daily cache
+identity, so Full Listens and rescans do not reshuffle an existing Daily page.
 
-1. In `src/mixes.rs`, change `tracks_from_rows` to accept `user_id`, build a
-   mutable `Vec<MixTrack>`, call
-   `apply_to_recommendation_tracks(pool, user_id, &mut tracks)`, and return it.
-   Update all five call sites (daily eligible/fill rows, local base batches, and
-   local current/candidate rows); each already has the relevant User in scope.
-   Map the policy error through the existing `MixError` internal constructor.
-2. In `load_genre_profile`, replace the raw `track_genres` Full Listen query
-   with `effective_listen_genre_counts(pool, user_id, cutoff)`. Preserve the
-   existing Popular 30/90 cutoff choice and the fallback to the already
-   corrected `rows` when history is empty. In `load_local_base_profile`, use
-   `effective_listen_genre_counts` and, when empty,
-   `effective_library_genre_counts`; preserve the existing weight normalization,
-   top-eight ordering, theme selection, and neutral empty-profile behavior.
-3. In `src/feedback.rs::load_profile`, replace the raw liked-Track
-   `track_genres`/legacy query and fallback loop with
-   `effective_genres(pool, user_id, liked_track_ids)` and aggregate each
-   effective genre once per liked Track. This keeps explicit-feedback genre
-   affinity on the same corrected policy; Artist exclusions and direct Track
-   signals remain based on unchanged identity relations. Preserve the existing
-   early return when there are no liked Tracks.
-4. Include `correction_fingerprint(pool, user_id)` in the daily Mix cache key
-   and candidate generation/provenance. The current `MixCache` key otherwise
-   covers only day, genre mode, weights, and feedback, so a correction could
-   leave a stale cached candidate. Fence candidate generation with the same
-   before/after `up_next_state.input_revision` retry loop used for prepared
-   runs: read revision, fingerprint, feedback and ranking inputs; generate the
-   candidate; read revision again and retry if it changed before installing the
-   cache entry. The fingerprint itself uses one SQLite snapshot across all
-   keyset pages. Also check the fingerprint/revision when `get` returns a
-   candidate for saving; saved Mix snapshots themselves must remain immutable.
-5. In `src/up_next/worker.rs::prepare_after_scan`, read the correction fingerprint
-   inside the existing before/after `input_revision` consistency loop and include
-   it in `input_fingerprint` for both empty and nonempty feedback profiles. The
-   correction writer already invalidates the revision; the fingerprint prevents
-   an unchanged scanner generation from reusing pre-correction prepared data.
-   The corrected `load_local_base_batch` and profile from steps 1–3 then prepare
-   the new run. In `src/up_next.rs::load_candidates_tx`, call
-   `apply_to_playable_tracks_tx` with the same `tx` on the returned mutable
-   candidate slice before returning it. Do not substitute the pool-taking
-   function: the transaction variant preserves `get_prepared_up_next`'s single
-   read snapshot while showing current corrected display values without
-   re-ranking or changing stored order. The body should end in the equivalent
-   of `let mut candidates = ...; apply_to_playable_tracks_tx(tx, user_id,
-   &mut candidates).await?; Ok(candidates)`. No click-time outbound request or
-   automatic enrichment is added.
+Daily generation uses at most **three** deterministic attempts. It reads the
+revision and correction key, loads feedback, and checks the revision again before
+returning a cache hit or installing a new generation. A changed revision discards
+the attempt; repeated changes return an error instead of looping forever or
+installing stale work. A post-install revision check removes the just-installed
+per-User entry only if it still has the same correction key, without deleting a
+newer generator's entry. Per-User generation serialization prevents an older
+generator from overwriting a newer cache entry. Generation requires an idle
+Library scan; a persistent non-idle scan or continuously changing inputs returns
+a retry error after the bound rather than serving stale candidates. Revision-
+driven generations and explicit manual Refreshes are new, unsaved Candidates;
+they never inherit an older Mix's saved marker.
 
-Until those shared edits are integrated, `/metadata` uses corrected coverage,
-but recommendation ordering and cached/prepared candidates remain the existing
-scanner-based behavior. This is an explicit integration limitation, not a claim
-that corrected ranking is already live.
+For an unsaved Candidate, saving captures the correction key before beginning the
+write transaction and rechecks `input_revision` inside `BEGIN IMMEDIATE`.
+Save-time cache retrieval also checks feedback and the complete correction key. The scan
+generation must still match and be idle. A stale unsaved Candidate is rejected
+with a refresh error rather than silently saved. An already saved Mix uses its
+immutable idempotent path before current-input
+fencing, including during a scan or after newer corrections.
+
+### Prepared Up Next and active Sessions
+
+`src/up_next/worker.rs::prepare_after_scan` reads `correction_fingerprint` inside
+its existing before/after revision-consistency loop and includes it, plus the
+policy version, in `input_fingerprint` for both empty and nonempty feedback
+profiles. Input reading has the same three-attempt bound, and the immediate
+prepare transaction rechecks the owner's feedback fingerprint as well as the
+global revision. Existing scan/worker tokens, restart resume, and valid-work
+reuse rules are unchanged. Corrected base batches and profiles therefore prepare
+new runs after corrections, while an unchanged restart can reuse the same run.
+
+Initial prepared reads apply `apply_to_playable_tracks_tx` in their existing
+SQLite transaction. G's exhaustion refill path applies the same function in
+`load_base_order_candidates_tx`, also in the same transaction and with the
+relevant User. Both paths preserve candidate IDs, scores, and order; only the
+current display overlay is applied.
+
+A correction advances the revision, so a **new** prepared read becomes stale
+until a successful new preparation. An active Session's refill remains pinned to
+its original run: it keeps the original candidate IDs, scores, order, and run
+provenance, while display fields may reflect the currently effective correction.
+`current_provenance` reports the newer revision separately. A newer prepared run
+rejects the old Session as before; neither path re-ranks or reorders the
+client-held Playback Queue.
 
 ### Migration
 
@@ -201,41 +205,39 @@ process; do not delete the new table as a substitute for a backup/rollback drill
 
 ## Verification
 
-The correction unit suite uses unique disposable databases under
-`/tmp/opencode`, never the live DB/container. It covers raw/normalized/source/
-User/timestamp provenance, original and effective conflicts, explicit
-supersession, per-User isolation, idempotency before and after reopening the
-DB, migration restart, recommendation DTO boundaries, neutral missing values,
-HTTP same-origin enforcement, visible HTMX conflicts, case-only supersession,
-stateful router merging, transaction-bound prepared reads, legacy-genre
-SQL/Rust agreement, and dynamic full-row snapshots of every protected table
-(including derived Mix Play evidence and all saved Mix snapshot columns). The original coverage tests remain in
-`src/metadata_coverage/tests.rs`.
+The correction and recommendation suites use unique disposable databases under
+`/tmp/opencode`, never the live DB/container. In addition to the original
+coverage/provenance/conflict/restart checks, `tests/corrected_recommendations.rs`
+covers corrected local and Daily ranking, liked-genre affinity, per-User
+isolation, cache provenance, stale-save rejection, saved-Mix immutability, and
+worker reuse. `src/mixes/correction_cache_tests.rs` injects deterministic
+mid-generation corrections and proves retry plus the three-attempt bound.
+`tests/up_next_refill.rs` proves corrected initial reads and Session-pinned
+refill order/provenance. Protected snapshots include every column of identity,
+history, Enrichment, and saved-Mix tables.
 
 Run:
 
 ```sh
-cargo test --lib metadata_coverage
-cargo fmt --check
-cargo clippy --all-targets -- -D warnings
+cargo test --locked --offline --all-targets
+cargo fmt --all -- --check
+cargo clippy --locked --offline --all-targets -- -D warnings
 ```
 
 The focused Firefox suite is `scripts/metadata-corrections-browser-test.py`.
 It creates a local fixture-derived FLAC with ffmpeg, uses a unique disposable
 DB and read-only Music directory on separate ports, submits all four correction
-forms, retries the first payload, checks HTMX player preservation and coverage,
-restarts the app, and compares protected rows and Media File bytes. Run it after
-route integration with the real binary, or with an external harness that merges
-`corrections::router` (as in this workstream's verification, which left shared
-routes untouched):
+forms, retries the first payload, checks HTMX player preservation and visible
+conflicts, restarts the app, and compares full protected rows and Media File
+bytes. Run it against the integrated binary with its expected-authority guard:
 
 ```sh
-FIREFOX=/absolute/path/to/firefox BIN=/path/to/integrated-app-or-harness \
+FIREFOX=/absolute/path/to/firefox BIN=target/debug/my-buddy-matt \
   python3 scripts/metadata-corrections-browser-test.py
 ```
 
-The workstream browser run passed with four corrections, idempotent retry,
+The integrated browser run passes with four corrections, idempotent retry,
 restart, HTMX player preservation, visible HTMX conflict handling, 100%
 corrected genre/identifier coverage, neutral 0% sonic Enrichment coverage, and
-unchanged full protected rows/Media File bytes.
-No live-service or outbound provider check is part of this workflow.
+unchanged full protected rows/Media File bytes. No live-service or outbound
+provider check is part of this workflow.
