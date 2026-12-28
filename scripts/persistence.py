@@ -762,8 +762,18 @@ def compare_databases(
             if not common:
                 report["failures"].append(f"no common columns for table: {table}")
                 continue
-            missing = multiplicity_difference(connection, table, common)
-            added = multiplicity_difference(connection, table, common, reverse=True)
+            comparison_columns = common
+            prepared_run_replacement = False
+            if table == "up_next_lists" and allow_prepared_changes and not require_reuse:
+                # A reviewed new run updates run_id/status/prepared_at in place.
+                # Preserve every logical Track while allowing that attempt-scoped
+                # replacement; exact reuse mode still compares every column.
+                stable = [name for name in ("user_id", "track_id") if name in common]
+                if len(stable) == 2:
+                    comparison_columns = stable
+                    prepared_run_replacement = True
+            missing = multiplicity_difference(connection, table, comparison_columns)
+            added = multiplicity_difference(connection, table, comparison_columns, reverse=True)
             relation_baseline = f"baseline.{quote_identifier(table)}"
             relation_candidate = f"main.{quote_identifier(table)}"
             baseline_count = scalar(connection, f"SELECT COUNT(*) FROM {relation_baseline}")
@@ -776,6 +786,8 @@ def compare_databases(
                 "added_rows_on_common_columns": added,
                 "removed_columns": removed,
                 "added_columns": sorted(candidate_columns - set(baseline_columns)),
+                "compared_columns": comparison_columns,
+                "prepared_run_replacement_allowed": prepared_run_replacement,
                 "accepted_deltas": accepted,
             }
             report["tables"][table] = table_report

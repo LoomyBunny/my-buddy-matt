@@ -410,6 +410,64 @@ class PersistenceTest(unittest.TestCase):
         self.assertEqual(preserved["tables"]["up_next_candidates"]["candidate_count"], 2)
         self.assertEqual(preserved["tables"]["metadata_corrections"]["candidate_count"], 1)
 
+    def test_prepared_run_replacement_preserves_track_coverage(self):
+        connection = self.source_connection
+        connection.execute(
+            "CREATE TABLE up_next_lists ("
+            "user_id INTEGER NOT NULL, track_id INTEGER NOT NULL, "
+            "run_id INTEGER NOT NULL, status TEXT NOT NULL, prepared_at TEXT NOT NULL, "
+            "PRIMARY KEY (user_id, track_id))"
+        )
+        connection.executemany(
+            "INSERT INTO up_next_lists VALUES (?, ?, 1, 'completed', 'old')",
+            [(1, 100), (1, 101)],
+        )
+        connection.commit()
+        backup = self.root / "prepared-list-backup"
+        persistence.backup_database(self.source, backup, "sha256:old")
+        candidate = self.root / "prepared-list-candidate.db"
+        shutil.copyfile(backup / "app.db", candidate)
+
+        connection = sqlite3.connect(candidate)
+        connection.execute(
+            "UPDATE up_next_lists SET run_id=2, prepared_at='new' WHERE user_id=1"
+        )
+        connection.execute(
+            "INSERT INTO up_next_lists VALUES (1, 102, 2, 'completed', 'new')"
+        )
+        connection.commit()
+        connection.close()
+
+        exact = persistence.compare_databases(backup, candidate, False, False)
+        self.assertFalse(exact["ok"])
+        reviewed = persistence.compare_databases(
+            backup, candidate, False, False, allow_prepared_changes=True
+        )
+        self.assertTrue(reviewed["ok"], reviewed["failures"])
+        self.assertEqual(
+            reviewed["tables"]["up_next_lists"]["missing_or_changed_baseline_rows"],
+            0,
+        )
+        self.assertEqual(reviewed["tables"]["up_next_lists"]["candidate_count"], 3)
+
+        required = persistence.compare_databases(
+            backup, candidate, False, True, allow_prepared_changes=True
+        )
+        self.assertFalse(required["ok"])
+
+        connection = sqlite3.connect(candidate)
+        connection.execute("DELETE FROM up_next_lists WHERE user_id=1 AND track_id=101")
+        connection.commit()
+        connection.close()
+        lost = persistence.compare_databases(
+            backup, candidate, False, False, allow_prepared_changes=True
+        )
+        self.assertFalse(lost["ok"])
+        self.assertEqual(
+            lost["tables"]["up_next_lists"]["missing_or_changed_baseline_rows"],
+            1,
+        )
+
     def test_prepared_reuse_checks_identity_provenance_and_progress(self):
         connection = self.source_connection
         connection.execute(
