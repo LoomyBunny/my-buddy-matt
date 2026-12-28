@@ -819,42 +819,89 @@ def command_wait_ready_impl(args: argparse.Namespace) -> int:
     deadline = started + args.timeout
     transitions: list[dict[str, Any]] = []
     scan_observations: list[dict[str, Any]] = []
+    poll_observations: list[dict[str, Any]] = []
+    # Share partial history with the outer failure writer even when an
+    # exceptional exit bypasses the normal detailed document construction.
+    args._transitions = transitions
+    args._scan_observations = scan_observations
+    args._poll_observations = poll_observations
     last_error = "no response"
     last_scan_state = None
     health = scan = status = None
+    request_errors = (OSError, ValueError, json.JSONDecodeError, http.client.HTTPException)
     while time.monotonic() < deadline:
+        poll = {
+            "at_ms": round((time.monotonic() - started) * 1000, 3),
+            "health_http_status": None,
+            "health_error": None,
+            "scan_http_status": None,
+            "scan_state": None,
+            "scan_error": None,
+            "up_next_http_status": None,
+            "up_next_error": None,
+        }
+        poll_observations.append(poll)
+        scan_done = False
+        current_status = None
         try:
             health_status, _, health_body = local_get(args.base_url, "/healthz", timeout=2)
-            if health_status == 200 and health is None:
+            poll["health_http_status"] = health_status
+            poll["health_body_sha256"] = hashlib.sha256(health_body).hexdigest()
+            if health_status == 200:
+                if health is None:
+                    transitions.append({"at_ms": poll["at_ms"], "event": "health_ready"})
                 health = health_body
-                transitions.append({"at_ms": round((time.monotonic() - started) * 1000, 3), "event": "health_ready"})
-            scan_status, _, scan_body = local_get(args.base_url, "/library/fragment", timeout=5)
-            scan = scan_body
-            match = re.search(rb'data-scan-state="([^"]+)"', scan_body)
-            scan_state = match.group(1).decode("utf-8", errors="replace") if match else "unknown"
-            if scan_state != last_scan_state:
-                safe_state = re.sub(r"[^a-zA-Z0-9_-]", "_", scan_state)
-                filename = f"scan-{len(scan_observations):02d}-{safe_state}.html"
-                (output / filename).write_bytes(scan_body)
-                scan_observations.append({
-                    "at_ms": round((time.monotonic() - started) * 1000, 3),
-                    "scan_state": scan_state,
-                    "scan_http_status": scan_status,
-                    "health_http_status": health_status,
-                    "body": filename,
-                    "body_sha256": hashlib.sha256(scan_body).hexdigest(),
-                    "body_bytes": len(scan_body),
-                })
-                last_scan_state = scan_state
-            scan_done = scan_status == 200 and scan_state == "completed"
-            status_code, _, status_body = local_get(args.base_url, "/api/up-next/status", timeout=5)
-            status = json.loads(status_body)
-            if status_code == 200 and status.get("state") == "failed":
-                raise RuntimeError(f"prepared Up Next failed: {status}")
-            if health is not None and scan_done and status_code == 200 and status.get("state") == "completed":
-                break
-        except (OSError, ValueError, json.JSONDecodeError, http.client.HTTPException) as error:
+        except request_errors as error:
+            poll["health_error"] = str(error)
             last_error = str(error)
+        if poll["health_error"] is None:
+            try:
+                scan_status, _, scan_body = local_get(args.base_url, "/library/fragment", timeout=5)
+                poll["scan_http_status"] = scan_status
+                poll["scan_body_sha256"] = hashlib.sha256(scan_body).hexdigest()
+                poll["scan_body_bytes"] = len(scan_body)
+                scan = scan_body
+                match = re.search(rb'data-scan-state="([^"]+)"', scan_body)
+                scan_state = match.group(1).decode("utf-8", errors="replace") if match else "unknown"
+                poll["scan_state"] = scan_state
+                if scan_state != last_scan_state:
+                    safe_state = re.sub(r"[^a-zA-Z0-9_-]", "_", scan_state)
+                    filename = f"scan-{len(scan_observations):02d}-{safe_state}.html"
+                    (output / filename).write_bytes(scan_body)
+                    scan_observations.append({
+                        "at_ms": poll["at_ms"],
+                        "scan_state": scan_state,
+                        "scan_http_status": scan_status,
+                        "health_http_status": health_status,
+                        "body": filename,
+                        "body_sha256": hashlib.sha256(scan_body).hexdigest(),
+                        "body_bytes": len(scan_body),
+                    })
+                    last_scan_state = scan_state
+                scan_done = scan_status == 200 and scan_state == "completed"
+            except request_errors as error:
+                poll["scan_error"] = str(error)
+                last_error = str(error)
+        if poll["scan_error"] is None and poll["scan_http_status"] is not None:
+            try:
+                status_code, _, status_body = local_get(args.base_url, "/api/up-next/status", timeout=5)
+                poll["up_next_http_status"] = status_code
+                current_status = json.loads(status_body)
+                status = current_status
+                if status_code == 200 and current_status.get("state") == "failed":
+                    poll["up_next_error"] = f"prepared Up Next failed: {current_status}"
+                    raise RuntimeError(poll["up_next_error"])
+            except request_errors as error:
+                poll["up_next_error"] = str(error)
+                last_error = str(error)
+        if (
+            poll["health_http_status"] == 200
+            and scan_done
+            and poll["up_next_http_status"] == 200
+            and current_status is not None
+            and current_status.get("state") == "completed"
+        ):
+            break
         time.sleep(args.poll_interval)
     else:
         write_json(output / "wait-ready.json", {
@@ -865,6 +912,7 @@ def command_wait_ready_impl(args: argparse.Namespace) -> int:
             "error": last_error,
             "transitions": transitions,
             "scan_observations": scan_observations,
+            "poll_observations": poll_observations,
         })
         raise TimeoutError(f"disposable Instance did not become ready; last error: {last_error}")
 
@@ -891,6 +939,7 @@ def command_wait_ready_impl(args: argparse.Namespace) -> int:
         "duration_ms": round((time.monotonic() - started) * 1000, 3),
         "transitions": transitions,
         "scan_observations": scan_observations,
+        "poll_observations": poll_observations,
         "require_scanning_health": getattr(args, "require_scanning_health", False),
         "expected_tracks": args.expected_tracks,
         "expected_media_files": args.expected_media_files,
@@ -904,16 +953,33 @@ def command_wait_ready_impl(args: argparse.Namespace) -> int:
     try:
         if library_status != 200:
             raise RuntimeError(f"Library page returned HTTP {library_status}")
-        if getattr(args, "require_scanning_health", False):
-            scanning = [row for row in scan_observations if row["scan_state"] == "scanning"]
-            if not scanning:
-                raise ValueError("no scanning state was observed; scanning-time HTTP availability is unproven")
-            unhealthy = [
-                row for row in scanning
-                if row["health_http_status"] != 200 or row["scan_http_status"] != 200
+        scanning = [row for row in scan_observations if row["scan_state"] == "scanning"]
+        if getattr(args, "require_scanning_health", False) and not scanning:
+            raise ValueError("no scanning state was observed; scanning-time HTTP availability is unproven")
+        if scanning:
+            interval_start = scanning[0]["at_ms"]
+            completed = next(
+                (row for row in reversed(scan_observations)
+                 if row["scan_state"] == "completed" and row["at_ms"] >= interval_start),
+                None,
+            )
+            interval_end = completed["at_ms"] if completed else float("inf")
+            interval = [
+                row for row in poll_observations
+                if interval_start <= row["at_ms"] <= interval_end
             ]
-            if unhealthy:
-                raise ValueError(f"HTTP was not healthy during scanning: {unhealthy}")
+            unhealthy = [
+                row for row in interval
+                if row["health_http_status"] != 200
+                or row["scan_http_status"] != 200
+                or row["health_error"]
+                or row["scan_error"]
+                or row["up_next_http_status"] != 200
+                or row["up_next_error"]
+                or row["scan_state"] not in {"scanning", "completed"}
+            ]
+            if not interval or unhealthy:
+                raise ValueError(f"HTTP was not healthy throughout scanning: {unhealthy or interval}")
         if args.expected_tracks is not None:
             for field in ("total_tracks", "scored_tracks", "completed_tracks"):
                 if status.get(field) != args.expected_tracks:
@@ -955,6 +1021,9 @@ def command_wait_ready(args: argparse.Namespace) -> int:
                         "status": "FAIL",
                         "error": str(error),
                         "error_type": type(error).__name__,
+                        "transitions": getattr(args, "_transitions", []),
+                        "scan_observations": getattr(args, "_scan_observations", []),
+                        "poll_observations": getattr(args, "_poll_observations", []),
                     })
                 marker.unlink(missing_ok=True)
         raise
@@ -1010,20 +1079,36 @@ def command_capture(args: argparse.Namespace) -> int:
     loopback_base_url(args.base_url)
     output = new_output_dir(args.output_dir)
     captures = []
-    for index, path in enumerate(args.path):
-        started = time.monotonic()
-        status, headers, body = local_get(args.base_url, path, timeout=args.timeout)
-        filename = f"{index:02d}.body"
-        (output / filename).write_bytes(body)
-        captures.append({
-            "path": path,
-            "http_status": status,
-            "duration_ms": round((time.monotonic() - started) * 1000, 3),
-            "content_type": headers.get("content-type"),
-            "body": filename,
-            "body_sha256": hashlib.sha256(body).hexdigest(),
-            "body_bytes": len(body),
+    current_path = None
+    try:
+        for index, path in enumerate(args.path):
+            current_path = path
+            started = time.monotonic()
+            status, headers, body = local_get(args.base_url, path, timeout=args.timeout)
+            filename = f"{index:02d}.body"
+            (output / filename).write_bytes(body)
+            captures.append({
+                "path": path,
+                "http_status": status,
+                "duration_ms": round((time.monotonic() - started) * 1000, 3),
+                "content_type": headers.get("content-type"),
+                "body": filename,
+                "body_sha256": hashlib.sha256(body).hexdigest(),
+                "body_bytes": len(body),
+            })
+    except Exception as error:
+        write_json(output / "capture.json", {
+            "kind": "issue24.http-capture.v1",
+            "captured_at": utc_now(),
+            "base_url": args.base_url,
+            "captures": captures,
+            "status": "FAIL",
+            "failed_path": current_path,
+            "error": str(error),
+            "error_type": type(error).__name__,
         })
+        print(output)
+        raise
     document = {
         "kind": "issue24.http-capture.v1",
         "captured_at": utc_now(),
@@ -1053,10 +1138,16 @@ def command_compare_captures(args: argparse.Namespace) -> int:
     if set(required) & set(allowed):
         raise ValueError("a path cannot be both required unchanged and allowed to change")
 
+    source_failures: list[str] = []
+
     def rows_by_path(directory: Path, document: dict[str, Any]) -> dict[str, dict[str, Any]]:
         rows = {}
+        if document.get("status") != "PASS":
+            source_failures.append(f"{directory}: source capture status is {document.get('status')}")
         for row in document["captures"]:
             path = row["path"]
+            if row.get("http_status") != 200:
+                source_failures.append(f"{directory}: {path} returned HTTP {row.get('http_status')}")
             if path in rows:
                 raise ValueError(f"duplicate captured path in {directory}: {path}")
             body_path = (directory / row["body"]).resolve()
@@ -1083,7 +1174,7 @@ def command_compare_captures(args: argparse.Namespace) -> int:
     changed_paths = {row["path"] for row in changed}
     unexpected = sorted(changed_paths - set(allowed))
     policy_explicit = bool(required or allowed)
-    failures = []
+    failures = source_failures
     for path in required:
         if path not in before_rows or path not in after_rows:
             failures.append(f"{path}: missing from one capture")

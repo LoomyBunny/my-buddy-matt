@@ -50,7 +50,7 @@ class Issue24AcceptanceTest(unittest.TestCase):
     def path(self, name):
         return str(self.workspace / name)
 
-    def capture(self, name, rows):
+    def capture(self, name, rows, http_status=200, document_status="PASS"):
         directory = self.workspace / name
         directory.mkdir()
         captures = []
@@ -60,7 +60,7 @@ class Issue24AcceptanceTest(unittest.TestCase):
             (directory / filename).write_bytes(body)
             captures.append({
                 "path": path,
-                "http_status": 200,
+                "http_status": http_status,
                 "content_type": "application/json",
                 "duration_ms": index + 1,
                 "body": filename,
@@ -72,7 +72,7 @@ class Issue24AcceptanceTest(unittest.TestCase):
             "captured_at": issue24.utc_now(),
             "base_url": "http://127.0.0.1:18080",
             "captures": captures,
-            "status": "PASS",
+            "status": document_status,
         }
         (directory / "capture.json").write_text(json.dumps(document))
         return directory
@@ -289,6 +289,42 @@ class Issue24AcceptanceTest(unittest.TestCase):
         self.assertEqual(result, 0, errors)
         self.assertEqual(json.loads(allowed.read_text())["status"], "PASS")
 
+    def test_capture_disconnect_writes_failed_manifest_with_partial_results(self):
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/disconnect":
+                    self.connection.close()
+                    return
+                body = b"ok"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            output = self.workspace / "capture-disconnect"
+            result, _, _ = self.run_cli(
+                "capture", "--base-url", f"http://127.0.0.1:{server.server_port}",
+                "--output-dir", str(output), "--path", "/ok", "--path", "/disconnect",
+            )
+            self.assertEqual(result, 2)
+            document = json.loads((output / "capture.json").read_text())
+            self.assertEqual(document["status"], "FAIL")
+            self.assertEqual(document["failed_path"], "/disconnect")
+            self.assertEqual(len(document["captures"]), 1)
+            self.assertEqual(document["captures"][0]["path"], "/ok")
+            self.assertTrue((output / "00.body").is_file())
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
     def test_http_comparison_proves_prepared_body_and_allowlists_status(self):
         prepared = "/api/tracks/1/up-next"
         status = "/api/up-next/status"
@@ -310,6 +346,22 @@ class Issue24AcceptanceTest(unittest.TestCase):
         )
         self.assertEqual(result, 2)
         self.assertEqual(json.loads(rejected_output.read_text())["status"], "FAIL")
+
+    def test_http_comparison_rejects_identical_failed_captures(self):
+        path = "/api/tracks/1/up-next"
+        before = self.capture("failed-http-before", [(path, "error")], 500, "FAIL")
+        after = self.capture("failed-http-after", [(path, "error")], 500, "FAIL")
+        for name, policy in (("required", "--require-unchanged"), ("allowed", "--allow-changed")):
+            with self.subTest(policy=policy):
+                output = self.workspace / f"failed-http-{name}.json"
+                result, _, _ = self.run_cli(
+                    "compare-captures", "--before", str(before), "--after", str(after),
+                    "--output", str(output), policy, path,
+                )
+                self.assertEqual(result, 2)
+                document = json.loads(output.read_text())
+                self.assertEqual(document["status"], "FAIL")
+                self.assertTrue(any("HTTP 500" in failure for failure in document["failures"]))
 
     def test_comparison_rejects_integrity_failure_even_without_policy(self):
         database = self.create_database()
@@ -466,7 +518,47 @@ class Issue24AcceptanceTest(unittest.TestCase):
             document = json.loads((output / "wait-ready.json").read_text())
             self.assertEqual(document["status"], "FAIL")
             self.assertIn("prepared Up Next failed", document["error"])
+            self.assertTrue(document["poll_observations"])
+            self.assertEqual(document["poll_observations"][0]["health_http_status"], 200)
             self.assertFalse((output / ".issue24-active").exists())
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+    def test_wait_ready_preserves_polls_when_final_library_disconnects(self):
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/library":
+                    self.connection.close()
+                    return
+                bodies = {
+                    "/healthz": b"ok",
+                    "/library/fragment": b'<div data-scan-state="completed"></div>',
+                    "/api/up-next/status": b'{"state":"completed"}',
+                }
+                body = bodies.get(self.path, b"missing")
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            output = self.workspace / "library-disconnect"
+            result, _, _ = self.run_cli(
+                "wait-ready", "--base-url", f"http://127.0.0.1:{server.server_port}",
+                "--output-dir", str(output), "--timeout", "2", "--poll-interval", "0.01",
+            )
+            self.assertEqual(result, 2)
+            document = json.loads((output / "wait-ready.json").read_text())
+            self.assertEqual(document["status"], "FAIL")
+            self.assertTrue(document["poll_observations"])
         finally:
             server.shutdown()
             server.server_close()
@@ -547,6 +639,177 @@ class Issue24AcceptanceTest(unittest.TestCase):
             document = json.loads((output / "wait-ready.json").read_text())
             self.assertEqual(document["status"], "FAIL")
             self.assertIn("no scanning state was observed", document["error"])
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+    def test_scanning_health_rejects_failures_within_unchanged_state(self):
+        class Handler(BaseHTTPRequestHandler):
+            mode = "http500"
+            health_requests = 0
+
+            def do_GET(self):
+                if self.path == "/healthz":
+                    type(self).health_requests += 1
+                    if type(self).health_requests == 2:
+                        if self.mode == "disconnect":
+                            self.connection.close()
+                            return
+                        body = b"unhealthy"
+                        self.send_response(500)
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                        return
+                    body = b"ok"
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if self.path == "/library/fragment":
+                    state = "scanning" if type(self).health_requests < 3 else "completed"
+                    body = f'<div data-scan-state="{state}"></div>'.encode()
+                elif self.path == "/api/up-next/status":
+                    body = b'{"state":"completed","total_tracks":2,"scored_tracks":2,"completed_tracks":2}'
+                elif self.path == "/library":
+                    body = b"2 Tracks; 3 Media Files indexed; 3 Media Files discovered"
+                else:
+                    body = b"missing"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        for mode in ("http500", "disconnect"):
+            with self.subTest(mode=mode):
+                Handler.mode = mode
+                Handler.health_requests = 0
+                server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+                thread = threading.Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                try:
+                    output = self.workspace / f"scan-failure-{mode}"
+                    result, _, _ = self.run_cli(
+                        "wait-ready", "--base-url", f"http://127.0.0.1:{server.server_port}",
+                        "--output-dir", str(output), "--timeout", "2", "--poll-interval", "0.01",
+                        "--expected-tracks", "2", "--expected-media-files", "3",
+                        "--require-scanning-health",
+                    )
+                    self.assertEqual(result, 2)
+                    document = json.loads((output / "wait-ready.json").read_text())
+                    self.assertEqual(document["status"], "FAIL")
+                    self.assertIn("throughout scanning", document["error"])
+                    self.assertTrue(any(
+                        row["health_http_status"] == 500 or row["health_error"]
+                        for row in document["poll_observations"]
+                    ))
+
+                    Handler.health_requests = 0
+                    unflagged_output = self.workspace / f"scan-failure-unflagged-{mode}"
+                    result, _, _ = self.run_cli(
+                        "wait-ready", "--base-url", f"http://127.0.0.1:{server.server_port}",
+                        "--output-dir", str(unflagged_output), "--timeout", "2", "--poll-interval", "0.01",
+                        "--expected-tracks", "2", "--expected-media-files", "3",
+                    )
+                    self.assertEqual(result, 2)
+                    unflagged = json.loads((unflagged_output / "wait-ready.json").read_text())
+                    self.assertEqual(unflagged["status"], "FAIL")
+                    self.assertIn("throughout scanning", unflagged["error"])
+                finally:
+                    server.shutdown()
+                    server.server_close()
+                    thread.join(timeout=2)
+
+    def test_scanning_interval_rejects_interim_up_next_failure(self):
+        class Handler(BaseHTTPRequestHandler):
+            up_next_requests = 0
+
+            def do_GET(self):
+                if self.path == "/healthz":
+                    body = b"ok"
+                    status = 200
+                elif self.path == "/library/fragment":
+                    state = "scanning" if type(self).up_next_requests < 3 else "completed"
+                    body = f'<div data-scan-state="{state}"></div>'.encode()
+                    status = 200
+                elif self.path == "/api/up-next/status":
+                    type(self).up_next_requests += 1
+                    if type(self).up_next_requests == 2:
+                        body = b"temporary failure"
+                        status = 500
+                    else:
+                        body = b'{"state":"completed","total_tracks":2,"scored_tracks":2,"completed_tracks":2}'
+                        status = 200
+                elif self.path == "/library":
+                    body = b"2 Tracks; 3 Media Files indexed; 3 Media Files discovered"
+                    status = 200
+                else:
+                    body = b"missing"
+                    status = 404
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            output = self.workspace / "up-next-interval-failure"
+            result, _, _ = self.run_cli(
+                "wait-ready", "--base-url", f"http://127.0.0.1:{server.server_port}",
+                "--output-dir", str(output), "--timeout", "2", "--poll-interval", "0.01",
+                "--expected-tracks", "2", "--expected-media-files", "3",
+                "--require-scanning-health",
+            )
+            self.assertEqual(result, 2)
+            document = json.loads((output / "wait-ready.json").read_text())
+            self.assertEqual(document["status"], "FAIL")
+            self.assertIn("throughout scanning", document["error"])
+            self.assertTrue(any(
+                row["up_next_http_status"] == 500 for row in document["poll_observations"]
+            ))
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+    def test_wait_ready_rejects_final_health_failure(self):
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                bodies = {
+                    "/healthz": b"unhealthy",
+                    "/library/fragment": b'<div data-scan-state="completed"></div>',
+                    "/api/up-next/status": b'{"state":"completed"}',
+                }
+                body = bodies.get(self.path, b"missing")
+                self.send_response(500 if self.path == "/healthz" else 200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            output = self.workspace / "final-health-failure"
+            result, _, _ = self.run_cli(
+                "wait-ready", "--base-url", f"http://127.0.0.1:{server.server_port}",
+                "--output-dir", str(output), "--timeout", "0.1", "--poll-interval", "0.01",
+            )
+            self.assertEqual(result, 2)
+            self.assertEqual(json.loads((output / "wait-ready.json").read_text())["status"], "FAIL")
         finally:
             server.shutdown()
             server.server_close()

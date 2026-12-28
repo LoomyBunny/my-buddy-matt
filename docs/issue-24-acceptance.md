@@ -7,7 +7,7 @@
 - **G/#22 refill and B/#23 persistence are not integrated. Their interfaces are not final.**
 - **The final #24 acceptance gate has NOT been run. No production-scale result, independent review result, backup result, or deployment result is claimed here.**
 - **Deployment is BLOCKED** until A+G+B are integrated, B's persistence gate passes, focused independent **pre-deployment-scoped** Standards and Spec reviews are clean, and the maintainer explicitly authorizes deployment. Independent post-deployment Spec verification is then required before issue closure.
-- The helpers in this branch refuse the live review port `8888`, remote or hostname-based HTTP targets/redirects (only literal `127.0.0.1` is accepted), output-parent symlink escapes, and paths outside `/tmp/opencode`. Do not weaken those guards on this planning branch. Authorized live-deployment evidence must use the eventual B/deployment procedure, not this disposable harness.
+- The helpers in this branch refuse the live review port `8888`, remote or hostname-based HTTP targets/redirects (only literal `127.0.0.1` is accepted), non-local/multi-slash/backslash navigation paths, output-parent symlink escapes, and paths outside `/tmp/opencode`. Do not weaken those guards on this planning branch. Authorized live-deployment evidence must use the eventual B/deployment procedure, not this disposable harness.
 
 No live container, live DB/volume, or real Music Library is needed to develop or smoke-test this harness. Do not run a whole-Library Essentia job, download models, or generate automatic provider traffic.
 
@@ -28,7 +28,7 @@ The new harness adds integrated measurement and evidence; it does not replace th
 ## Files added by I-plan
 
 - `scripts/issue24_acceptance.py`: unique synthetic fixtures, loopback-only readiness/rescan/page captures, content-hash Music verification, disposable SQLite consistent copies, logical DB snapshots, comparisons, and PENDING evidence templates.
-- `scripts/issue-24-browser-scenario.mjs`: real Firefox/WebDriver click timing against an already prepared disposable Instance. Valid and stale/held fallback samples are separate. It checks real audio progress and media state, synchronous selected `src`/`load`/`play`, raw prepared candidates/provenance, Queue order, Session/audio continuity, request counts, unchanged preparation status/provenance, and per-document browser-origin outbound resources.
+- `scripts/issue-24-browser-scenario.mjs`: real Firefox/WebDriver click timing against an already prepared disposable Instance. Valid and stale/held fallback samples are separate. It checks real audio progress and media state, synchronous selected `src`/`load`/`play`, raw prepared candidates/provenance, Queue order, Session/audio continuity, request counts, unchanged preparation status/provenance, per-document browser-origin outbound resources, and a separate `DECODE_ONLY=1` full-candidate decode mode that skips all click loops.
 - `scripts/issue24_browser_utils.mjs`: pure large-count, prepared-list/provenance, and Queue validators shared with Node tests.
 - `tests/test_issue24_acceptance.py`: disposable unit/smoke tests for the Python helper.
 - `tests/test_issue24_browser_scenario.mjs`: Node tests for large counts, raw prepared-list rejection, live-port/symlink/redirect guards, and validator behavior.
@@ -43,7 +43,7 @@ Every row starts **PENDING** for the final gate. A small functional smoke is not
 
 | ID | Required procedure and pass evidence | Current boundary |
 |---|---|---|
-| LIB-01 | On a disposable synthetic Library of exactly 58,566 Tracks / 118,478 Media Files, record real Tag scan and preparation status: `completed`, all total/scored/completed counts equal 58,566, `order_ready=true`, candidate limit 25, batch size 256. Sample first/middle/last anchors; each ready list has 25 unique, playable candidates, excludes its anchor, and has current provenance. Save `wait-ready.json`, Library HTML, status, and prepared responses. | Harness ready; large run PENDING. The separate ignored Rust test must also pass. |
+| LIB-01 | On a disposable synthetic Library of exactly 58,566 Tracks / 118,478 Media Files, record real Tag scan and preparation status: `completed`, all total/scored/completed counts equal 58,566, `order_ready=true`, candidate limit 25, batch size 256. Sample first/middle/last anchors; each large ready list has exactly 25 unique candidates, excludes its anchor, has current provenance including `input_fingerprint`, and every candidate is fetched and fully decoded in Firefox with duration/sample-rate/channel evidence. Save `wait-ready.json`, Library HTML, status, and prepared responses. | Harness ready; large run PENDING. The separate ignored Rust test must also pass. |
 | CLICK-V | Measure real Track-detail and dedicated-Album clicks with valid prepared data. Selected audio starts synchronously before the one prepared read; context order is preserved; candidates append stably without duplicates or current-Track restart. Record per-sample click→`playing` and click→second distinct advancing `timeupdate`, median/p95/max, raw requests, Queue/Session IDs, and prepared responses. Repeat for first/middle/last anchors with at least three samples per scenario. | Browser scenario ready; large measurements and maintainer thresholds PENDING. Candidate, saved-Mix Track, dedicated Mix, Replay, and other controls remain covered by A's suite. |
 | CLICK-Z | For CLICK-V prove zero ranking/recommendation work using all three evidence layers: (1) no `POST /api/recommendations/local`, no raw Play Event request, no pre-exhaustion refill/preparation API, and exactly one prepared GET after selected play; (2) `/api/up-next/status`, cursors, input revision, and prepared responses remain unchanged, with an immediate pre/post-click full logical DB/schema comparison before any rescan/restart; (3) independent Spec review traces the prepared-read call graph and confirms it performs stored-row SELECTs and no ranker/recommendation construction. The DB comparison cannot exclude transient work later discarded, so the call-graph trace remains essential. | Network/status checks implemented. Call-graph review and large DB comparisons PENDING. Browser network logs alone are not sufficient proof. |
 | CLICK-F | Measure immediate fallback separately from valid clicks. Inject stale responses without delay and hold one stale response per context to prove audio/context starts while the read is outstanding. After release, only the original Track or Album context remains; Session, current audio, and order do not change. Record response-to-fallback and click-to-fallback separately, including any intentional hold. | Stale/held Track and Album scenario ready; large measurements PENDING. A's existing suite covers missing/stale Track, Album, and Mix fallback. |
@@ -61,10 +61,10 @@ Every row starts **PENDING** for the final gate. A small functional smoke is not
 
 1. Use synthetic, uniquely named workspaces under `/tmp/opencode`; never the real Music Library. The new fixture generator creates real tagged 8-second FLAC Media Files and alternate encodings using the same fixed-width FLAC-metadata approach as the existing Rust acceptance test (no Ogg page bytes are patched without a CRC update). It records SHA-256 for every file and makes Music read-only. Tests run `ffprobe` over every tiny fixture and fully decode a primary file; final acceptance additionally requires the real scanner to parse every Media File and Firefox to decode the selected audio. The separate Rust production-scale test retains its own production-shaped FLAC fixture.
 2. “Comparable” means the documented 58,566 logical Tracks / 118,478 Media Files shape and default preparation limits, not a claim about the real collection's codec distribution, history, Enrichment, or audio content.
-3. A WebDriver poll is not the latency measurement. The browser records `performance.now()` at the real click, native `play` call, `playing`, second distinct advancing `timeupdate`, and observed prepared/fallback state. At those media events it also records and asserts both positive time deltas plus actual previous/current positions, duration, playback/default rate, volume, and mute state. **Click-to-audio is click→second distinct advancing `timeupdate`; click→`playing` is reported separately.** Audio is silent but really decoded and advancing.
+3. A WebDriver poll is not the latency measurement. The browser records `performance.now()` at the real click, native `play` call, `playing`, second distinct advancing `timeupdate`, and observed prepared/fallback state. At those media events it also records and asserts both positive time deltas plus actual previous/current positions, media identity, duration, playback/default rate, volume, and mute state. Seek events are recorded, reset delta tracking, and invalidate the sample; native `play` and both deltas must use the selected audio URL, start at position zero, and remain at seek generation zero. **Click-to-audio is click→second distinct advancing `timeupdate`; click→`playing` is reported separately.** Audio is silent but really decoded and advancing.
 4. The scenario explicitly sets the player volume control and audio element to zero/muted and uses playback rate 0.25 so short fixtures do not earn a Full Listen during automation. It asserts that no Full Listen callback occurs in timing samples. Record this condition alongside the measurements. `TIMEOUT_MS` can raise the functional timeout without changing the measured timestamps or the maintainer's latency threshold. The profile disables safe-browsing, telemetry, update, and DNS-over-HTTPS background features, but those preferences are not a substitute for the external server/network sandbox.
-5. Direct harness GETs used to capture expected prepared responses and large-run candidate audio ranges are observation reads, not click-path requests. Prepared responses are recorded separately as `initialPrepared`, per-sample `preparedResponse`, and `finalPrepared`; candidate audio checks are recorded in `candidateAudioChecks`. The proxy request count starts immediately before the real click.
-6. Valid and fallback distributions are never pooled. Intentional response holds are identified and response-to-fallback is reported separately from click-to-fallback.
+5. Direct harness GETs used to capture expected prepared responses and full candidate audio decodes are observation reads, not click-path requests. Prepared responses are recorded separately as `initialPrepared`, per-sample `preparedResponse`, and `finalPrepared`; candidate HTTP/decode duration/sample-rate/channel results are recorded in `candidateAudioChecks`, with duplicate decodes cached. Candidate decoding runs only in a fresh `DECODE_ONLY=1` process after timing and the immediate DB comparison, never in the timing process. The proxy request count starts immediately before the real click.
+6. Valid and fallback distributions are never pooled. Intentional response holds are identified and response-to-fallback is reported separately from click-to-fallback. A ready empty list is valid in the general contract and retains context in `ready`; the large scenario separately requires exactly 25 raw candidates and actual Queue growth for **every** Track and Album selection, so a context-only large PASS is rejected.
 7. **No numeric latency threshold is invented.** Before the final large run, the maintainer must record `MAX_VALID_CLICK_TO_AUDIO_MS` and `MAX_FALLBACK_CLICK_TO_AUDIO_MS`. `REQUIRE_LARGE=1` refuses to run without both, at least three samples, explicit Track/Album anchors, Album coverage, and the exact expected Library shape.
 8. Run timing-sensitive acceptance sequentially, without Docker builds, other browser suites, or production-scale Rust tests contending for CPU/disk/network.
 
@@ -108,6 +108,20 @@ OUTPUT_DIR="$WORKSPACE/evidence/browser" \
 SAMPLES=1 INCLUDE_ALBUM=1 EXPECTED_TRACKS=4 EXPECTED_MEDIA_FILES=6 \
   node scripts/issue-24-browser-scenario.mjs
 
+python3 scripts/issue24_acceptance.py consistent-copy \
+  --database "$WORKSPACE/data/app.db" --output "$WORKSPACE/evidence/after-click.db" \
+  --evidence "$WORKSPACE/evidence/after-click-copy.json"
+python3 scripts/issue24_acceptance.py snapshot \
+  --database "$WORKSPACE/evidence/after-click.db" --output "$WORKSPACE/evidence/after-click.json"
+python3 scripts/issue24_acceptance.py compare \
+  --before "$WORKSPACE/evidence/before-click.json" --after "$WORKSPACE/evidence/after-click.json" \
+  --output "$WORKSPACE/evidence/click-db-comparison.json" --require-schema-unchanged
+
+APP_URL="http://127.0.0.1:$PORT" \
+OUTPUT_DIR="$WORKSPACE/evidence/candidate-decode" \
+DECODE_ONLY=1 SAMPLES=1 INCLUDE_ALBUM=1 EXPECTED_TRACKS=4 EXPECTED_MEDIA_FILES=6 \
+  node scripts/issue-24-browser-scenario.mjs
+
 python3 scripts/issue24_acceptance.py verify-music \
   --workspace "$WORKSPACE" --output "$WORKSPACE/evidence/music-after-browser.json"
 
@@ -121,16 +135,16 @@ wait "$APP_PID" || true
 APP_PID=""
 
 python3 scripts/issue24_acceptance.py consistent-copy \
-  --database "$WORKSPACE/data/app.db" --output "$WORKSPACE/evidence/after-click.db" \
-  --evidence "$WORKSPACE/evidence/after-click-copy.json"
+  --database "$WORKSPACE/data/app.db" --output "$WORKSPACE/evidence/after-decode.db" \
+  --evidence "$WORKSPACE/evidence/after-decode-copy.json"
 python3 scripts/issue24_acceptance.py snapshot \
-  --database "$WORKSPACE/evidence/after-click.db" --output "$WORKSPACE/evidence/after-click.json"
+  --database "$WORKSPACE/evidence/after-decode.db" --output "$WORKSPACE/evidence/after-decode.json"
 python3 scripts/issue24_acceptance.py compare \
-  --before "$WORKSPACE/evidence/before-click.json" --after "$WORKSPACE/evidence/after-click.json" \
-  --output "$WORKSPACE/evidence/click-db-comparison.json" --require-schema-unchanged
+  --before "$WORKSPACE/evidence/after-click.json" --after "$WORKSPACE/evidence/after-decode.json" \
+  --output "$WORKSPACE/evidence/decode-db-comparison.json" --require-schema-unchanged
 ```
 
-If a step fails, the EXIT trap stops only `$APP_PID`; retain the unique workspace and logs, and mark the evidence FAILED. Do not delete or reuse the workspace to make a failure disappear. The browser's `PASS_FUNCTIONAL_SCENARIO` is deliberately not final #24 acceptance.
+If a step fails, the EXIT trap stops only `$APP_PID`; retain the unique workspace and logs, and mark the evidence FAILED. Do not delete or reuse the workspace to make a failure disappear. The browser's `PASS_FUNCTIONAL_SCENARIO` and `PASS_CANDIDATE_DECODE` are deliberately not final #24 acceptance.
 
 To create only blank evidence templates:
 
@@ -196,6 +210,19 @@ After the main integrator confirms A+G+B and supplies the missing contracts:
      --require-schema-unchanged
    ```
 
+   Only after that comparison, run candidate playability in a **fresh** browser process/profile so decoding cannot warm the timing path:
+
+   ```bash
+   APP_URL="http://127.0.0.1:$PORT" \
+   OUTPUT_DIR="$WORKSPACE/evidence/candidate-decode-$ANCHOR_LABEL" \
+   DECODE_ONLY=1 INCLUDE_ALBUM=1 REQUIRE_LARGE=1 \
+   EXPECTED_TRACKS=58566 EXPECTED_MEDIA_FILES=118478 \
+   TRACK_PATH="/tracks/$TRACK_ID" ALBUM_PATH="/albums/$ALBUM_ID" \
+     node scripts/issue-24-browser-scenario.mjs
+   ```
+
+   Decode-only mode skips every click loop, fully decodes each unique candidate, and rechecks status/provenance afterward. Timing mode performs no candidate decoding and records `candidateAudioDecode: PENDING_SEPARATE_DECODE_ONLY_RUN` until this separate evidence exists.
+
 6. Run `verify-music` and the unchanged rescan with exact pre/post prepared-response evidence:
 
    ```bash
@@ -215,7 +242,7 @@ After the main integrator confirms A+G+B and supplies the missing contracts:
      --require-unchanged "$PREPARED_PATH" --allow-changed /api/up-next/status
    ```
 
-   The prepared body comparison includes `prepared_at` and provenance. Status changes such as reuse counters are allowed explicitly, not ignored. `rescan/ready/wait-ready.json` retains timestamped scan-state/health pairs. Then run completed-restart and the gated scoring/order/anchor restart procedures. After every stopped/checkpointed state, use `consistent-copy` and `snapshot`; use an explicit `compare` allowlist for every permitted difference. No policy produces `COMPARED`, not acceptance.
+   The prepared body comparison includes `prepared_at` and provenance. Status changes such as reuse counters are allowed explicitly, not ignored. `rescan/ready/wait-ready.json` retains every poll attempt, including errors and non-200 responses, and every observed scanning interval is validated; `--require-scanning-health` additionally requires an observation, while current health is always required at completion. `compare-captures` rejects failed source captures and every non-200 response, even when identical or allowlisted. Then run completed-restart and the gated scoring/order/anchor restart procedures. After every stopped/checkpointed state, use `consistent-copy` and `snapshot`; use an explicit `compare` allowlist for every permitted difference. No policy produces `COMPARED`, not acceptance.
 7. Add and run the G refill adapter only after its merged contract arrives. Add and run B's container recreation/backup/rollback commands only after B's persistence gate is available.
 8. Run all suites and independent **pre-deployment** reviews. Only then request separate deployment authorization. After authorized deployment, collect the post-deployment evidence and complete independent post-deployment Spec verification before closing #24.
 
@@ -266,7 +293,8 @@ node scripts/player-full-listen-browser-test.mjs
 python3 scripts/recent-browser-test.py
 python3 scripts/artist-browser-test.py
 python3 scripts/browser-smoke-test.py
-node scripts/issue-24-browser-scenario.mjs  # only with the required disposable APP_URL/OUTPUT_DIR environment
+node scripts/issue-24-browser-scenario.mjs  # timing only, with disposable APP_URL/OUTPUT_DIR
+DECODE_ONLY=1 node scripts/issue-24-browser-scenario.mjs  # separate fresh decode-only evidence, same required target environment
 ```
 
 For the already reviewed unique image, run the existing empty-Library container regression with its temporary directory redirected into a unique `/tmp/opencode` location:

@@ -8,7 +8,10 @@
 
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { expectedQueue, mediaFileCounts, validatePrepared } from "./issue24_browser_utils.mjs";
+import {
+  assertCandidateAppend, expectedQueue, localUrl, mediaFileCounts,
+  validateLargePrepared, validatePrepared,
+} from "./issue24_browser_utils.mjs";
 import { once } from "node:events";
 import { mkdir, realpath, writeFile } from "node:fs/promises";
 import http from "node:http";
@@ -24,6 +27,7 @@ const SAMPLES = Number(process.env.SAMPLES || "2");
 const TIMEOUT_MS = Number(process.env.TIMEOUT_MS || "15000");
 const INCLUDE_ALBUM = process.env.INCLUDE_ALBUM === "1";
 const REQUIRE_LARGE = process.env.REQUIRE_LARGE === "1";
+const DECODE_ONLY = process.env.DECODE_ONLY === "1";
 const EXPECTED_TRACKS = Number(process.env.EXPECTED_TRACKS || "0");
 const EXPECTED_MEDIA_FILES = Number(process.env.EXPECTED_MEDIA_FILES || "0");
 const ELEMENT_KEY = "element-6066-11e4-a52e-4f735466cecf";
@@ -33,11 +37,13 @@ let driverPort;
 let sessionId;
 let proxyServer;
 let browserUrl;
+let browserOrigin;
 let mode = "passthrough";
 const heldResponses = [];
 const requests = [];
 const evidence = {
   kind: "issue24.browser-scenario.v1",
+  mode: DECODE_ONLY ? "candidate-decode" : "click-timing",
   status: "RUNNING",
   createdAt: new Date().toISOString(),
   appUrl: APP_URL,
@@ -95,9 +101,12 @@ function appTarget() {
   if (url.username || url.password || url.search || url.hash) {
     throw new Error("APP_URL cannot contain credentials, a query, or a fragment");
   }
+  if (url.pathname !== "" && url.pathname !== "/") {
+    throw new Error("APP_URL must be a root origin without a path prefix");
+  }
   const port = Number(url.port || "80");
   if (port === 8888) throw new Error("live review port 8888 is forbidden");
-  return { hostname: url.hostname, port, prefix: url.pathname.replace(/\/$/, "") };
+  return { hostname: url.hostname, port, prefix: "" };
 }
 
 async function freePort() {
@@ -116,20 +125,26 @@ function launch(command, args, env = {}) {
     stdio: ["ignore", "ignore", "pipe"],
   });
   child.stderr.on("data", (chunk) => process.stderr.write(chunk));
+  child.launchError = null;
+  child.on("error", (error) => { child.launchError = error; });
   return child;
 }
 
 async function stop(child) {
-  if (!child || child.exitCode !== null || child.signalCode !== null) return;
+  if (!child || !child.pid || child.exitCode !== null || child.signalCode !== null) return;
   child.kill("SIGTERM");
   await Promise.race([once(child, "exit"), delay(2000)]);
   if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
 }
 
-async function waitForHttp(url, predicate, description, timeoutMs = 15000) {
+async function waitForHttp(url, predicate, description, timeoutMs = 15000, child = null) {
   const deadline = Date.now() + timeoutMs;
   let lastError;
   while (Date.now() < deadline) {
+    if (child?.launchError) throw child.launchError;
+    if (child && child.exitCode !== null) {
+      throw new Error(`${description}: process exited with code ${child.exitCode}`);
+    }
     try {
       const response = await fetch(url, { redirect: "manual" });
       const body = await response.text();
@@ -161,6 +176,10 @@ async function driver(method, route, body) {
 
 async function execute(script) {
   return driver("POST", `/session/${sessionId}/execute/sync`, { script, args: [] });
+}
+
+async function executeAsync(script, args = []) {
+  return driver("POST", `/session/${sessionId}/execute/async`, { script, args });
 }
 
 async function element(selector) {
@@ -203,20 +222,28 @@ async function recordBrowserDocument() {
   const observation = await execute(`
     if (location.protocol !== "http:" || window.__issue24OutboundRecorded) return null;
     window.__issue24OutboundRecorded = true;
+    const expectedOrigin = ${JSON.stringify(browserOrigin)};
     return {
       url: location.href,
-      outbound: performance.getEntriesByType("resource").map((entry) => entry.name)
-        .filter((url) => new URL(url).origin !== location.origin)
+      origin: location.origin,
+      expectedOrigin,
+      originMismatch: location.origin !== expectedOrigin,
+      outbound: location.origin === expectedOrigin
+        ? performance.getEntriesByType("resource").map((entry) => entry.name)
+          .filter((url) => new URL(url).origin !== location.origin)
+        : [location.href]
     };
   `);
   if (observation) evidence.browserDocuments.push(observation);
 }
 
 async function navigate(pathname) {
+  const destination = localUrl(pathname, browserUrl);
   await recordBrowserDocument();
-  await driver("POST", `/session/${sessionId}/url`, { url: `${browserUrl}${pathname}` });
+  await driver("POST", `/session/${sessionId}/url`, { url: destination });
   await waitForScript(
-    `return document.readyState === "complete" && Boolean(document.getElementById("player"));`,
+    `return location.origin === ${JSON.stringify(browserOrigin)} &&
+      document.readyState === "complete" && Boolean(document.getElementById("player"));`,
     `page ${pathname}`,
   );
 }
@@ -252,14 +279,14 @@ async function playerState() {
 }
 
 async function appText(pathname) {
-  const response = await fetch(`${APP_URL}${pathname}`, { redirect: "manual" });
+  const response = await fetch(localUrl(pathname, APP_URL), { redirect: "manual" });
   const body = await response.text();
   assert.equal(response.status, 200, `${pathname}: HTTP ${response.status}: ${body.slice(0, 500)}`);
   return body;
 }
 
 async function api(pathname, expectedStatus = 200) {
-  const response = await fetch(`${APP_URL}${pathname}`, { redirect: "manual" });
+  const response = await fetch(localUrl(pathname, APP_URL), { redirect: "manual" });
   const body = await response.text();
   assert.equal(response.status, expectedStatus, `${pathname}: ${body.slice(0, 500)}`);
   return body ? JSON.parse(body) : null;
@@ -403,8 +430,9 @@ function installProbe(selector, anchorId) {
     const probe = window.__issue24Probe = {
       armed: false, clickAt: null, dispatchEndAt: null, playCallAt: null,
       playingAt: null, progressAt: null, readyAt: null, fallbackAt: null,
-      playingMedia: null, progressMedia: null, lastMediaTime: 0,
+      playingMedia: null, playMedia: null, progressMedia: null, lastMediaTime: 0,
       advancingSamples: 0, firstAdvance: null,
+      seekEvents: [], seekGeneration: 0, seekInProgress: false,
       releaseAt: null, operations: [], synchronousOperations: [], anchorId
     };
     const mediaState = () => ({
@@ -415,7 +443,10 @@ function installProbe(selector, anchorId) {
       defaultPlaybackRate: audio.defaultPlaybackRate,
       volume: audio.volume,
       muted: audio.muted,
-      paused: audio.paused
+      paused: audio.paused,
+      seeking: audio.seeking,
+      src: audio.src,
+      currentSrc: audio.currentSrc
     });
     const pathFor = (value) => {
       if (!value) return "";
@@ -454,6 +485,7 @@ function installProbe(selector, anchorId) {
       audio[method] = function (...args) {
         if (method === "play" && probe.armed && probe.playCallAt === null) {
           probe.playCallAt = performance.now();
+          probe.playMedia = mediaState();
         }
         record(method, audio.src);
         return original(...args);
@@ -465,6 +497,32 @@ function installProbe(selector, anchorId) {
       record("fetch", typeof input === "string" ? input : input?.url);
       return originalFetch(...args);
     };
+    const recordSeek = (type) => {
+      if (!probe.armed) return;
+      probe.seekEvents.push({
+        type,
+        atMs: probe.clickAt === null ? null : performance.now() - probe.clickAt,
+        seekGeneration: probe.seekGeneration,
+        media: mediaState()
+      });
+      // Never combine deltas from opposite sides of a seek. Any seek also
+      // invalidates this timing sample through the assertions below.
+      probe.advancingSamples = 0;
+      probe.firstAdvance = null;
+      probe.progressAt = null;
+      probe.progressMedia = null;
+      probe.lastMediaTime = audio.currentTime;
+    };
+    audio.addEventListener("seeking", () => {
+      probe.seekGeneration += 1;
+      probe.seekInProgress = true;
+      recordSeek("seeking");
+    });
+    audio.addEventListener("seeked", () => {
+      probe.seekInProgress = false;
+      recordSeek("seeked");
+      probe.lastMediaTime = audio.currentTime;
+    });
     audio.addEventListener("playing", () => {
       if (probe.armed && probe.playingAt === null) {
         probe.playingAt = performance.now();
@@ -474,14 +532,21 @@ function installProbe(selector, anchorId) {
     audio.addEventListener("timeupdate", () => {
       const currentTime = audio.currentTime;
       const previousTime = probe.lastMediaTime;
-      if (probe.armed && !audio.paused && currentTime > 0 && currentTime > previousTime) {
+      if (probe.armed && !probe.seekInProgress && !audio.seeking && !audio.paused &&
+          currentTime > 0 && currentTime > previousTime) {
         probe.advancingSamples += 1;
-        const advancement = { previousTime, currentTime };
+        const advancement = {
+          previousTime, currentTime,
+          seekGeneration: probe.seekGeneration,
+          src: audio.src,
+          currentSrc: audio.currentSrc
+        };
         if (probe.advancingSamples === 1) probe.firstAdvance = advancement;
         if (probe.advancingSamples >= 2 && probe.progressAt === null) {
           probe.progressAt = performance.now();
           probe.progressMedia = {
             ...mediaState(), previousTime, advancingSamples: probe.advancingSamples,
+            seekGeneration: probe.seekGeneration,
             firstAdvance: probe.firstAdvance
           };
         }
@@ -511,24 +576,61 @@ async function pauseAfterMeasurement() {
   await waitForScript(`return document.getElementById("player-audio").paused;`, "pause after measured click");
 }
 
-async function validateLargeCandidates(prepared, anchorId, status) {
-  const ids = validatePrepared(prepared, anchorId, status);
-  assert.equal(ids.length, 25, "large prepared list must contain exactly 25 raw candidates");
+const candidateDecodeCache = new Map();
+
+async function decodeCandidate(candidate) {
+  const candidateId = Number(candidate.id);
+  const cacheKey = `${candidateId}:${candidate.audio_url}`;
+  if (candidateDecodeCache.has(cacheKey)) {
+    return { ...candidateDecodeCache.get(cacheKey), cacheHit: true };
+  }
+  const url = localUrl(candidate.audio_url, browserUrl);
+  const result = await executeAsync(`
+    const url = arguments[0];
+    const done = arguments[arguments.length - 1];
+    (async () => {
+      const response = await fetch(url, { redirect: "manual" });
+      const contentType = response.headers.get("content-type");
+      if (response.status !== 200) {
+        done({ error: "candidate audio HTTP " + response.status, httpStatus: response.status, contentType });
+        return;
+      }
+      const bytes = await response.arrayBuffer();
+      const context = new OfflineAudioContext(1, 1, 44100);
+      const decoded = await context.decodeAudioData(bytes);
+      done({
+        httpStatus: response.status,
+        contentType,
+        durationSeconds: decoded.duration,
+        sampleRate: decoded.sampleRate,
+        channelCount: decoded.numberOfChannels
+      });
+    })().catch((error) => done({ error: String(error) }));
+  `, [url]);
+  assert.ok(!result.error, `candidate ${candidateId} decode failed: ${JSON.stringify(result)}`);
+  assert.equal(result.httpStatus, 200);
+  assert.ok(Number.isFinite(result.durationSeconds) && result.durationSeconds > 0, JSON.stringify(result));
+  assert.ok(Number.isFinite(result.sampleRate) && result.sampleRate > 0, JSON.stringify(result));
+  assert.ok(Number.isInteger(result.channelCount) && result.channelCount > 0, JSON.stringify(result));
+  const decoded = {
+    candidateId,
+    path: candidate.audio_url,
+    httpStatus: result.httpStatus,
+    contentType: result.contentType,
+    durationSeconds: result.durationSeconds,
+    sampleRate: result.sampleRate,
+    channelCount: result.channelCount,
+  };
+  candidateDecodeCache.set(cacheKey, decoded);
+  return { ...decoded, cacheHit: false };
+}
+
+async function validateCandidateAudio(prepared, anchorId, status, large) {
+  if (large) validateLargePrepared(prepared, anchorId, status);
+  else validatePrepared(prepared, anchorId, status);
   for (const candidate of prepared.candidates) {
-    const response = await fetch(`${APP_URL}${candidate.audio_url}`, {
-      redirect: "manual",
-      headers: { Range: "bytes=0-1023" },
-    });
-    assert.ok([200, 206].includes(response.status),
-      `candidate ${candidate.id} audio returned HTTP ${response.status}`);
-    evidence.candidateAudioChecks.push({
-      anchorId,
-      candidateId: Number(candidate.id),
-      path: candidate.audio_url,
-      httpStatus: response.status,
-      contentType: response.headers.get("content-type"),
-    });
-    if (response.body) await response.body.cancel();
+    const decoded = await decodeCandidate(candidate);
+    evidence.candidateAudioChecks.push({ anchorId, ...decoded });
   }
 }
 
@@ -576,7 +678,9 @@ function timing(sample) {
     clickToFallbackMs: probe.fallbackAt === null ? null : probe.fallbackAt - probe.clickAt,
     releaseToFallbackMs: probe.releaseAt === null || probe.fallbackAt === null ? null : probe.fallbackAt - probe.releaseAt,
     playingMedia: probe.playingMedia,
+    playMedia: probe.playMedia,
     progressMedia: probe.progressMedia,
+    seekEvents: probe.seekEvents,
   };
 }
 
@@ -602,7 +706,9 @@ async function selectionContext(kind, pathname) {
 
 async function runSample(selection, fallback, sampleIndex) {
   const prepared = await api(`/api/tracks/${selection.anchorId}/up-next`);
-  validatePrepared(prepared, selection.anchorId, evidence.initialStatus);
+  if (REQUIRE_LARGE) validateLargePrepared(prepared, selection.anchorId, evidence.initialStatus);
+  else validatePrepared(prepared, selection.anchorId, evidence.initialStatus);
+  if (REQUIRE_LARGE && !fallback) assertCandidateAppend(prepared, selection.context);
   await navigate(selection.pathname);
   await installProbe(selection.selector, selection.anchorId);
   const requestStart = requests.length;
@@ -639,6 +745,16 @@ async function runSample(selection, fallback, sampleIndex) {
   assert.ok(progressMedia.advancingSamples >= 2 && progressMedia.firstAdvance &&
     progressMedia.firstAdvance.currentTime > progressMedia.firstAdvance.previousTime,
     `fewer than two distinct positive media-time deltas: ${JSON.stringify(progressMedia)}`);
+  assert.equal(rawProbe.seekEvents.length, 0, `seek invalidated timing sample: ${JSON.stringify(rawProbe.seekEvents)}`);
+  assert.equal(progressMedia.seekGeneration, 0);
+  assert.equal(progressMedia.firstAdvance.seekGeneration, 0);
+  assert.equal(progressMedia.seeking, false);
+  assert.ok(rawProbe.playMedia, "missing media state at native play call");
+  assert.equal(rawProbe.playMedia.currentTime, 0, "selected Track did not start at position zero");
+  assert.equal(rawProbe.playMedia.seeking, false);
+  assert.ok(rawProbe.playMedia.src.endsWith(`/tracks/${selection.anchorId}/audio`));
+  assert.ok(progressMedia.src.endsWith(`/tracks/${selection.anchorId}/audio`));
+  assert.equal(progressMedia.firstAdvance.src, progressMedia.src, "media identity changed between deltas");
   assert.equal(progressMedia.playbackRate, 0.25);
   assert.equal(progressMedia.defaultPlaybackRate, 0.25);
   assert.ok(progressMedia.volume === 0 || progressMedia.muted === true,
@@ -727,9 +843,10 @@ try {
     if (EXPECTED_TRACKS !== 58566 || EXPECTED_MEDIA_FILES !== 118478) {
       throw new Error("REQUIRE_LARGE=1 requires EXPECTED_TRACKS=58566 and EXPECTED_MEDIA_FILES=118478");
     }
-    if (SAMPLES < 3 || !INCLUDE_ALBUM) throw new Error("final large gate requires SAMPLES>=3 and INCLUDE_ALBUM=1");
-    if (!process.env.MAX_VALID_CLICK_TO_AUDIO_MS || !process.env.MAX_FALLBACK_CLICK_TO_AUDIO_MS) {
-      throw new Error("final large gate requires maintainer-set valid and fallback latency thresholds");
+    if (!INCLUDE_ALBUM) throw new Error("final large gate requires INCLUDE_ALBUM=1");
+    if (!DECODE_ONLY && SAMPLES < 3) throw new Error("final large timing gate requires SAMPLES>=3");
+    if (!DECODE_ONLY && (!process.env.MAX_VALID_CLICK_TO_AUDIO_MS || !process.env.MAX_FALLBACK_CLICK_TO_AUDIO_MS)) {
+      throw new Error("final large timing gate requires maintainer-set valid and fallback latency thresholds");
     }
     if (!process.env.TRACK_PATH || !process.env.ALBUM_PATH) {
       throw new Error("final large gate requires explicit TRACK_PATH and ALBUM_PATH anchors");
@@ -761,12 +878,15 @@ try {
 
   proxyServer = await startProxy(target);
   browserUrl = `http://127.0.0.1:${proxyServer.address().port}`;
+  browserOrigin = new URL(browserUrl).origin;
   driverPort = await freePort();
   driverProcess = launch(GECKODRIVER, ["--host", "127.0.0.1", "--port", String(driverPort)], { TMPDIR: temporaryDir });
   const driverStatus = await waitForHttp(
     `http://127.0.0.1:${driverPort}/status`,
     (response) => response.status === 200,
     "geckodriver readiness",
+    TIMEOUT_MS,
+    driverProcess,
   );
   evidence.geckodriverStatus = JSON.parse(driverStatus);
   const session = await driver("POST", "/session", {
@@ -809,46 +929,66 @@ try {
   for (const selection of selections) {
     const key = `${selection.kind}:${selection.anchorId}`;
     const prepared = await api(`/api/tracks/${selection.anchorId}/up-next`);
-    if (REQUIRE_LARGE) await validateLargeCandidates(prepared, selection.anchorId, evidence.initialStatus);
+    if (REQUIRE_LARGE) validateLargePrepared(prepared, selection.anchorId, evidence.initialStatus);
     else validatePrepared(prepared, selection.anchorId, evidence.initialStatus);
     evidence.initialPrepared[key] = prepared;
-    if (REQUIRE_LARGE && selection.kind === "track") {
-      assert.ok(expectedQueue(prepared, selection.context).length > selection.context.length,
-        "large valid Track scenario did not append a prepared candidate");
-    }
+    if (REQUIRE_LARGE) assertCandidateAppend(prepared, selection.context);
   }
 
-  for (const selection of selections) {
-    for (let index = 0; index < SAMPLES; index += 1) {
-      await runSample(selection, false, index);
+  if (DECODE_ONLY) {
+    for (const selection of selections) {
+      const key = `${selection.kind}:${selection.anchorId}`;
+      await validateCandidateAudio(
+        evidence.initialPrepared[key], selection.anchorId, evidence.initialStatus, REQUIRE_LARGE,
+      );
     }
-    for (let index = 0; index < SAMPLES; index += 1) {
-      await runSample(selection, true, index);
+    assert.ok(evidence.candidateAudioChecks.length > 0,
+      "decode-only mode requires at least one candidate audio decode");
+  } else {
+    for (const selection of selections) {
+      for (let index = 0; index < SAMPLES; index += 1) {
+        await runSample(selection, false, index);
+      }
+      for (let index = 0; index < SAMPLES; index += 1) {
+        await runSample(selection, true, index);
+      }
     }
   }
 
   evidence.finalStatus = await api("/api/up-next/status");
-  assert.deepEqual(evidence.finalStatus, evidence.initialStatus, "click paths changed preparation status/cursors/provenance");
+  assert.deepEqual(evidence.finalStatus, evidence.initialStatus, "scenario requests changed preparation status/cursors/provenance");
   for (const selection of selections) {
     const key = `${selection.kind}:${selection.anchorId}`;
     evidence.finalPrepared[key] = await api(`/api/tracks/${selection.anchorId}/up-next`);
-    assert.deepEqual(evidence.finalPrepared[key], evidence.initialPrepared[key], "prepared response changed during click paths");
+    assert.deepEqual(evidence.finalPrepared[key], evidence.initialPrepared[key], "prepared response changed during scenario requests");
   }
   await recordBrowserDocument();
+  const originMismatches = evidence.browserDocuments.filter((document) => document.originMismatch);
+  assert.deepEqual(originMismatches, [], "browser left the disposable proxy origin");
   const outbound = evidence.browserDocuments.flatMap((document) => document.outbound);
   assert.deepEqual(outbound, [], "an observed browser document made an outbound resource request");
-  evidence.checks = {
-    realAudioProgress: "PASS",
-    actualMediaRateVolumeAndAdvance: "PASS",
-    synchronousSelectedAudioBeforePreparedRead: "PASS",
-    validAndFallbackMeasuredSeparately: "PASS",
+  const sharedChecks = {
     rawPreparedCandidatesAndProvenance: "PASS",
-    noStatelessRecommendationOrPreExhaustionApi: "PASS",
     preparedStatusAndResponsesUnchanged: "PASS",
     browserDocumentResourceTiming: "PASS_OBSERVED_DOCUMENTS_ONLY",
+    browserOriginConfinement: "PASS_OBSERVED_DOCUMENTS_ONLY",
     browserDocumentCount: evidence.browserDocuments.length,
   };
-  evidence.status = "PASS_FUNCTIONAL_SCENARIO";
+  if (DECODE_ONLY) {
+    evidence.checks = { candidateAudioDecode: "PASS", ...sharedChecks };
+    evidence.status = "PASS_CANDIDATE_DECODE";
+  } else {
+    evidence.checks = {
+      realAudioProgress: "PASS",
+      actualMediaRateVolumeAndAdvance: "PASS",
+      synchronousSelectedAudioBeforePreparedRead: "PASS",
+      validAndFallbackMeasuredSeparately: "PASS",
+      noStatelessRecommendationOrPreExhaustionApi: "PASS",
+      candidateAudioDecode: "PENDING_SEPARATE_DECODE_ONLY_RUN",
+      ...sharedChecks,
+    };
+    evidence.status = "PASS_FUNCTIONAL_SCENARIO";
+  }
   updateSummaries();
   console.log(JSON.stringify({ status: evidence.status, summaries: evidence.summaries, outputDir }, null, 2));
 } catch (error) {

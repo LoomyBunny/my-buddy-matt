@@ -13,7 +13,6 @@
 | B persistence-gate evidence | **PENDING** |
 | Pre-deployment Standards review commit/scoped result | **PENDING** |
 | Pre-deployment Spec review commit/scoped result | **PENDING** |
-| Post-deployment Spec verification (required for later issue closure, not this authorization) | **PENDING** |
 | Valid/fallback thresholds fixed before measurement | **PENDING** |
 | Complete large-Library evidence manifest SHA-256 | **PENDING** |
 | Approved maintenance window and rollback owner | **PENDING** |
