@@ -381,9 +381,10 @@ def copy_backup_database(backup: Path, destination: Path) -> Path:
 
 
 class Drill:
-    def __init__(self, work: Path, cleanup: bool):
+    def __init__(self, work: Path, cleanup: bool, environment: dict[str, str] | None = None):
         self.work = work
         self.cleanup = cleanup
+        self.environment = environment or {}
         self.token = uuid.uuid4().hex[:12]
         self.containers: set[str] = set()
         self.volumes: set[str] = set()
@@ -418,7 +419,7 @@ class Drill:
             raise RehearsalError("start requires exactly one data directory or named volume")
         name = self.name(role)
         mount = f"{volume}:/data" if volume else f"{data.resolve()}:/data"
-        docker(
+        command = [
             "run",
             "--pull=never",
             "-d",
@@ -430,8 +431,11 @@ class Drill:
             f"{music.resolve()}:/music:ro",
             "-v",
             mount,
-            image,
-        )
+        ]
+        for key, value in sorted(self.environment.items()):
+            command.extend(["-e", f"{key}={value}"])
+        command.append(image)
+        docker(*command)
         self.containers.add(name)
         endpoint = docker("port", name, "8080/tcp").splitlines()[0]
         port = endpoint.rsplit(":", 1)[1]
@@ -516,11 +520,135 @@ class Drill:
             raise RehearsalError("cleanup failures: " + "\n".join(errors))
 
 
+def seed_metadata_correction(database: Path, track_id: int) -> dict:
+    """Seed one valid Host correction and its ranking revision without HTTP."""
+    connection = sqlite3.connect(database)
+    try:
+        connection.execute("PRAGMA foreign_keys=ON")
+        host_id = connection.execute("SELECT id FROM users WHERE role='host'").fetchone()[0]
+        before = connection.execute(
+            "SELECT input_revision FROM up_next_state WHERE id=1"
+        ).fetchone()[0]
+        cursor = connection.execute(
+            "INSERT INTO metadata_corrections ("
+            "track_id, user_id, field, value_key, operation, source, raw_value, "
+            "normalized_value, display_value, idempotency_key, supersedes_id, created_at"
+            ") VALUES (?, ?, 'title', '', 'set', ?, ?, ?, ?, ?, NULL, ?)",
+            (
+                track_id,
+                host_id,
+                "disposable-persistence-fixture",
+                "  Persistence Corrected Title  ",
+                "persistence corrected title",
+                "Persistence Corrected Title",
+                "fixture-correction-0001",
+                "2026-01-02T00:00:00.000Z",
+            ),
+        )
+        connection.execute(
+            "UPDATE up_next_state SET input_revision=input_revision+1 WHERE id=1"
+        )
+        after = connection.execute(
+            "SELECT input_revision FROM up_next_state WHERE id=1"
+        ).fetchone()[0]
+        connection.commit()
+        return {
+            "correction_id": cursor.lastrowid,
+            "track_id": track_id,
+            "user_id": host_id,
+            "field": "title",
+            "raw_value": "  Persistence Corrected Title  ",
+            "normalized_value": "persistence corrected title",
+            "display_value": "Persistence Corrected Title",
+            "idempotency_key": "fixture-correction-0001",
+            "input_revision_before": before,
+            "input_revision_after": after,
+            "http_route_used": False,
+        }
+    finally:
+        connection.close()
+
+
+def refill_storage_view(response: dict) -> dict:
+    return {key: value for key, value in response.items() if key != "current_provenance"}
+
+
+def validate_refill_retry(first: dict, retry: dict) -> None:
+    expected = refill_storage_view(first)
+    expected["prepared_count"] = 0
+    expected["reused_count"] = first.get("reused_count", 0) + first.get("prepared_count", 0)
+    if refill_storage_view(retry) != expected:
+        raise RehearsalError(
+            "identical refill retry changed stored response fields: "
+            f"expected {expected}, got {refill_storage_view(retry)}"
+        )
+
+
+def exercise_refill(base_url: str, session_id: str, anchor_track_id: int) -> dict:
+    prepared = request_json(base_url, f"/api/tracks/{anchor_track_id}/up-next")
+    if prepared.get("status") != "ready":
+        raise RehearsalError(f"refill anchor is not ready: {prepared}")
+    initial_ids = [track["id"] for track in prepared["candidates"]]
+    if len(initial_ids) != 2:
+        raise RehearsalError(f"expected two initial candidates with the fixture limit: {prepared}")
+    if prepared.get("refill_run_id") is None or prepared.get("refill_after_position") is None:
+        raise RehearsalError(f"prepared read omitted refill credentials: {prepared}")
+    session_tracks = [anchor_track_id, *initial_ids]
+    body = {
+        "anchor_track_id": anchor_track_id,
+        "run_id": prepared["refill_run_id"],
+        "after_position": prepared["refill_after_position"],
+        "exclude_track_ids": session_tracks,
+        "queue_index": len(session_tracks) - 1,
+        "final_track_playback_id": "fixture-refill-final-playback",
+    }
+    path = f"/api/playback-sessions/{session_id}/up-next/refill"
+    first = request_json(base_url, path, "POST", body)
+    continuation_ids = [track["id"] for track in first["candidates"]]
+    if not continuation_ids:
+        raise RehearsalError(f"fixture refill continuation was empty: {first}")
+    if set(continuation_ids) & set(session_tracks):
+        raise RehearsalError(f"refill repeated Session Tracks: {first}")
+    if first.get("prepared_count") != len(continuation_ids) or first.get("reused_count") != 0:
+        raise RehearsalError(f"unexpected first refill write counts: {first}")
+    if first.get("next_position") <= body["after_position"]:
+        raise RehearsalError(f"refill cursor did not advance: {first}")
+
+    retry = request_json(base_url, path, "POST", body)
+    validate_refill_retry(first, retry)
+
+    appended = request_json(base_url, f"/api/tracks/{anchor_track_id}/up-next")
+    appended_ids = [track["id"] for track in appended["candidates"]]
+    if appended_ids != [*initial_ids, *continuation_ids]:
+        raise RehearsalError(f"appended prepared read differs: {appended}")
+    if appended.get("refill_run_id") != first.get("run_id"):
+        raise RehearsalError("appended prepared read changed the pinned run")
+    if appended.get("refill_after_position") != first.get("next_position"):
+        raise RehearsalError("appended prepared read has the wrong refill cursor")
+    if appended.get("provenance", {}).get("prepared_at") != retry.get("provenance", {}).get("prepared_at"):
+        raise RehearsalError("appended prepared read has the wrong prepared timestamp")
+    return {
+        "request": body,
+        "first": first,
+        "retry": retry,
+        "initial_candidate_ids": initial_ids,
+        "continuation_ids": continuation_ids,
+        "session_tracks": session_tracks,
+    }
+
+
+def retry_refill(base_url: str, session_id: str, exercise: dict) -> dict:
+    path = f"/api/playback-sessions/{session_id}/up-next/refill"
+    response = request_json(base_url, path, "POST", exercise["request"])
+    validate_refill_retry(exercise["first"], response)
+    return response
+
+
 def generate_music(work: Path) -> Path:
     music = work / "music"
     music.mkdir()
     fixture = ROOT / "tests" / "fixtures" / "track.flac"
-    for index, genre in enumerate(("Rock", "Jazz", "Electronic"), 1):
+    for index, genre in enumerate(("Rock", "Jazz", "Electronic", "Rock", "Jazz", "Electronic", "Rock"), 1):
         destination = music / f"track-{index}.flac"
         run(
             [
@@ -580,6 +708,10 @@ def history_api_state(base_url: str, allow_missing_metadata: bool = False) -> di
 
 
 def fixture_drill(args: argparse.Namespace, drill: Drill) -> None:
+    drill.environment = {
+        "MY_BUDDY_MATT_TEST_UP_NEXT_BATCH_SIZE": "2",
+        "MY_BUDDY_MATT_TEST_UP_NEXT_CANDIDATE_LIMIT": "2",
+    }
     old_image = image_id(args.old_image)
     new_image = image_id(args.new_image)
     music = generate_music(drill.work)
@@ -592,8 +724,8 @@ def fixture_drill(args: argparse.Namespace, drill: Drill) -> None:
     first, base = drill.start("fixture-old", args.old_image, music, volume=volume)
     wait_ready(base, args.timeout)
     buttons = play_buttons(page(base, "/mixes"))
-    if len(buttons) < 3:
-        raise RehearsalError(f"expected at least three playable fixture Tracks: {buttons}")
+    if len(buttons) < 7:
+        raise RehearsalError(f"expected seven playable fixture Tracks: {buttons}")
     track_ids = sorted({int(button["data-track-id"]) for button in buttons})
     first_button = next(button for button in buttons if int(button["data-track-id"]) == track_ids[0])
     track_id = int(first_button["data-track-id"])
@@ -689,18 +821,30 @@ def fixture_drill(args: argparse.Namespace, drill: Drill) -> None:
     wait_ready(base, args.timeout)
     drill.stop(first)
     baseline_copy = copy_container_database(first, drill.work / "copies" / "baseline")
+    correction_fixture = seed_metadata_correction(baseline_copy, track_id)
     cache_fixture = seed_cached_provider_metadata(baseline_copy, track_id)
-    baseline_backup = drill.work / "backups" / "pre-recreate"
-    persistence.backup_database(
-        baseline_copy, baseline_backup, old_image, "fixture pre-recreate with local provider cache"
-    )
-    persistence.verify_backup(baseline_backup)
+
+    # The direct correction advances the ranking revision. The real source app
+    # prepares a corrected run before we create the baseline and refill it.
     source_container, source_base = drill.start(
         "fixture-source", args.old_image, music, data=baseline_copy.parent
     )
-    wait_ready(source_base, args.timeout)
+    source_status = wait_ready(source_base, args.timeout)
+    refill_anchor = track_ids[len(track_ids) // 2]
+    refill_session = "fixture-refill-session"
+    refill = exercise_refill(source_base, refill_session, refill_anchor)
+    source_retry = retry_refill(source_base, refill_session, refill)
     source_api = api_state(source_base, track_ids, mix_id, prepared=True)
     drill.stop(source_container)
+    prepared_copy = copy_container_database(source_container, drill.work / "copies" / "prepared")
+    baseline_backup = drill.work / "backups" / "pre-recreate"
+    persistence.backup_database(
+        prepared_copy,
+        baseline_backup,
+        old_image,
+        "fixture baseline with correction, provider cache, and refill continuation",
+    )
+    persistence.verify_backup(baseline_backup)
     drill.remove(source_container)
     drill.seed_volume_from_backup(volume, args.old_image, baseline_backup)
     drill.remove(first)
@@ -710,6 +854,7 @@ def fixture_drill(args: argparse.Namespace, drill: Drill) -> None:
     upgrade_status = wait_ready(base, args.timeout)
     assert_full_reuse(upgrade_status)
     candidate_api = api_state(base, track_ids, mix_id, prepared=True)
+    upgrade_retry = retry_refill(base, refill_session, refill)
     drill.stop(second)
     upgrade_copy = copy_container_database(second, drill.work / "copies" / "upgrade")
     upgrade_comparison = persistence.compare_databases(
@@ -729,6 +874,7 @@ def fixture_drill(args: argparse.Namespace, drill: Drill) -> None:
     recreated_api = api_state(base, track_ids, mix_id, prepared=True)
     if recreated_api != candidate_api:
         raise RehearsalError("API-visible application/processing state changed across named-volume recreation")
+    recreated_retry = retry_refill(base, refill_session, refill)
     drill.stop(third)
     recreated_copy = copy_container_database(third, drill.work / "copies" / "recreated")
     comparison = persistence.compare_databases(
@@ -757,10 +903,37 @@ def fixture_drill(args: argparse.Namespace, drill: Drill) -> None:
     rollback_api = api_state(rollback[1], track_ids, mix_id, prepared=True)
     if rollback_api != source_api:
         raise RehearsalError("old binary did not recover the source API state after restore")
+    rollback_retry = retry_refill(rollback[1], refill_session, refill)
     drill.stop(rollback[0])
     drill.report["checks"].update(
         {
             "fixture_tracks": len(track_ids),
+            "metadata_correction": correction_fixture,
+            "correction_prepared_revision": {
+                "source": source_status["input_revision"],
+                "upgrade": upgrade_status["input_revision"],
+                "recreated": recreated_status["input_revision"],
+                "rollback": rollback_status["input_revision"],
+            },
+            "refill": {
+                "route": f"/api/playback-sessions/{refill_session}/up-next/refill",
+                "anchor_track_id": refill_anchor,
+                "run_id": refill["first"]["run_id"],
+                "initial_candidate_ids": refill["initial_candidate_ids"],
+                "continuation_ids": refill["continuation_ids"],
+                "after_position": refill["request"]["after_position"],
+                "next_position": refill["first"]["next_position"],
+                "prepared_at": refill["first"]["provenance"]["prepared_at"],
+                "first_prepared_count": refill["first"]["prepared_count"],
+                "retry_counts": {
+                    "immediate": [refill["retry"]["prepared_count"], refill["retry"]["reused_count"]],
+                    "source": [source_retry["prepared_count"], source_retry["reused_count"]],
+                    "upgrade": [upgrade_retry["prepared_count"], upgrade_retry["reused_count"]],
+                    "recreated": [recreated_retry["prepared_count"], recreated_retry["reused_count"]],
+                    "rollback": [rollback_retry["prepared_count"], rollback_retry["reused_count"]],
+                },
+                "stored_response_identical_across_restarts": True,
+            },
             "full_listen_retry": "HTTP 200 without a duplicate",
             "mix_save_retry": "HTTP 200 with the same Mix ID",
             "mix_play_count": stats["mix_play_count"],

@@ -1,6 +1,7 @@
 -- Representative populated state through migration 0015.
--- recommendation_feedback is seeded separately after migration 0016 so this
--- same fixture can prove the 0015 -> 0016 upgrade preserves every old table.
+-- Feedback and Metadata Corrections are seeded separately after the current
+-- migrations so this fixture can prove the 0015 -> current upgrade preserves
+-- every old table and row before adding only the reviewed current-state tables.
 
 INSERT INTO users (id, display_name, role, created_at)
 VALUES (1, 'Persistence Host', 'host', '2026-01-01T00:00:00.000Z');
