@@ -361,6 +361,11 @@ function upNextRequests() {
   return requests.filter((request) => /^\/api\/tracks\/\d+\/up-next$/.test(request.path));
 }
 
+function refillRequests() {
+  return requests.filter((request) => request.method === "POST" &&
+    /^\/api\/playback-sessions\/[^/]+\/up-next\/refill$/.test(request.path));
+}
+
 function fullListenRequests() {
   return requests.filter((request) => request.path.includes("/full-listen"));
 }
@@ -759,6 +764,7 @@ try {
   await driver("POST", `/session/${sessionId}/url`, { url: `${browserUrl}${albumPath}` });
   await waitForScript(`return document.readyState === "complete" && Boolean(document.querySelector("[data-play-album]"));`, "Album reload");
   const readsBeforeAlbum = upNextRequests().length;
+  const refillsBeforeAlbum = refillRequests().length;
   await click("[data-play-album]");
   state = await waitForPlaying("dedicated Play Album fallback");
   await waitForScript(`return document.getElementById("player").getAttribute("data-up-next-state") === "fallback";`, "stale Album prepared read");
@@ -804,7 +810,12 @@ try {
   assert.match(state.status, /Playback Queue exhausted/);
   assert.equal(new Set(albumQueue).size, 2);
   assert.equal(matchingRequests("/api/recommendations/local").length, 0);
-  assert.equal(upNextRequests().length, readsBeforeAlbum + 1, "exhaustion must not refill");
+  assert.equal(upNextRequests().length, readsBeforeAlbum + 1, "fallback must not re-read");
+  assert.equal(
+    refillRequests().length,
+    refillsBeforeAlbum,
+    "stale fallback exhaustion must not refill",
+  );
   assert.equal((await api("/api/full-listens?limit=100")).full_listens.length, 1);
 
   // Candidate Track buttons are Track-only but independently save the Mix.

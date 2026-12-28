@@ -474,6 +474,10 @@
       ? "true"
       : "false");
     setPlayerData("up-next-state", activeSession ? activeSession.upNextState : "");
+    setPlayerData("up-next-refill-state", activeSession ? activeSession.refillState : "idle");
+    setPlayerData("up-next-refill-run-id", activeSession && activeSession.refillRunId !== null
+      ? String(activeSession.refillRunId)
+      : "");
     setPlayerData("listened-ms", currentTrackPlayback
       ? String(currentTrackPlayback.listenedMs)
       : "0");
@@ -909,7 +913,8 @@
     }
     var replayAvailable = Boolean(selected && playbackState === "ended" &&
       activeSession && !activeSession.active && activeSession.queueState === "exhausted");
-    toggle.disabled = !selected || (!currentTrackPlayback && !replayAvailable);
+    toggle.disabled = !selected || (!currentTrackPlayback && !replayAvailable) ||
+      Boolean(activeSession && activeSession.active && activeSession.queueState === "refilling");
     toggle.textContent = action;
     toggle.setAttribute(
       "aria-label",
@@ -1113,6 +1118,9 @@
     if (!session || !session.active) {
       return;
     }
+    if (session.queueState === "refilling") {
+      return session.refillPromise;
+    }
     finishContentSample();
     var nextIndex = session.index + 1;
     if (nextIndex < session.queue.length) {
@@ -1124,6 +1132,14 @@
       return;
     }
 
+    if (session.upNextState === "ready" && session.refillState === "idle" &&
+        session.refillRunId !== null && session.refillAfterPosition !== null) {
+      refillExhaustedQueue(session, session.generation);
+      return;
+    }
+
+    // Pending/failed initial reads retain A's immediate context-only fallback.
+    // They never turn into ranking requests or an exhaustion refill loop.
     finishSession("exhausted");
     setPlaybackState("ended", "Playback Queue exhausted — Ended " +
       (currentTrack ? currentTrack.title : "Track"));
@@ -1168,6 +1184,13 @@
       queued[track.id] = true;
       session.queue.push(track);
     });
+    session.refillRunId = Number.isInteger(response.refill_run_id) && response.refill_run_id > 0
+      ? response.refill_run_id
+      : null;
+    session.refillAfterPosition = Number.isInteger(response.refill_after_position) &&
+      response.refill_after_position >= -1
+      ? response.refill_after_position
+      : null;
     session.upNextState = "ready";
     syncSessionData();
   }
@@ -1193,6 +1216,164 @@
     });
   }
 
+  function cancelRefill(session) {
+    if (!session) {
+      return;
+    }
+    if (session.refillState === "pending") {
+      session.refillState = "cancelled";
+    }
+    if (session.refillController) {
+      session.refillController.abort();
+      session.refillController = null;
+    }
+  }
+
+  function refillFailed(session, generation) {
+    if (!isCurrentSession(session, generation) || !session.active ||
+        session.queueState !== "refilling") {
+      return;
+    }
+    session.refillState = "failed";
+    session.refillController = null;
+    var title = currentTrack ? currentTrack.title : "Track";
+    // The final content sample was captured before exhaustion. End cleanly and
+    // leave Replay available; most importantly, do not schedule another request.
+    finishSession("exhausted");
+    session.upNextState = "failed";
+    if (errorLabel) {
+      errorLabel.textContent =
+        "Could not prepare more Up Next candidates. Listening history was preserved.";
+      errorLabel.hidden = false;
+    }
+    setPlaybackState("ended", "Up Next refill failed — Ended " + title);
+    syncControls();
+  }
+
+  function finishRefill(session, generation, response) {
+    if (!isCurrentSession(session, generation) || !session.active ||
+        session.queueState !== "refilling") {
+      return;
+    }
+    if (!response || response.status !== "ready" ||
+        response.session_id !== session.id ||
+        Number(response.anchor_track_id) !== session.startingTrackId ||
+        Number(response.run_id) !== session.refillRunId ||
+        Number(response.after_position) !== session.refillAfterPosition ||
+        !Number.isInteger(response.next_position) ||
+        response.next_position < session.refillAfterPosition ||
+        !response.provenance || !response.current_provenance ||
+        !Array.isArray(response.candidates)) {
+      refillFailed(session, generation);
+      return;
+    }
+
+    var candidates;
+    try {
+      // As with the initial prepared read, validate the complete response before
+      // changing the Queue so malformed data cannot cause a partial append.
+      candidates = response.candidates.map(trackFromPreparedCandidate);
+    } catch (error) {
+      refillFailed(session, generation);
+      return;
+    }
+
+    var queued = Object.create(null);
+    session.queue.forEach(function (track) {
+      queued[track.id] = true;
+    });
+    queued[session.startingTrackId] = true;
+    var appended = [];
+    candidates.forEach(function (track) {
+      if (!validTrack(track) || queued[track.id]) {
+        return;
+      }
+      queued[track.id] = true;
+      appended.push(track);
+    });
+
+    session.refillController = null;
+    session.refillProvenance = response.provenance;
+    if (appended.length === 0) {
+      session.refillState = "exhausted";
+      finishSession("exhausted");
+      setPlaybackState("ended", "Playback Queue exhausted — no more Up Next Tracks — Ended " +
+        (currentTrack ? currentTrack.title : "Track"));
+      syncControls();
+      return;
+    }
+
+    // Prepared order is authoritative. Existing entries and the current index
+    // are untouched; only previously unseen Tracks append in response order.
+    appended.forEach(function (track) {
+      session.queue.push(track);
+    });
+    session.queueState = "ready";
+    session.upNextState = "ready";
+    session.refillState = "ready";
+    syncSessionData();
+    loadQueueTrack(session.index + 1, createPlaybackId("playback"), {});
+  }
+
+  function refillExhaustedQueue(session, generation) {
+    if (!isCurrentSession(session, generation) || !session.active) {
+      return session.refillPromise;
+    }
+    if (session.refillState !== "idle") {
+      return session.refillPromise;
+    }
+    if (session.queueState !== "ready" || session.upNextState !== "ready" ||
+        session.refillRunId === null || session.refillAfterPosition === null) {
+      return session.refillPromise;
+    }
+
+    // This state and one stored promise are the Session-wide idempotency boundary.
+    // Natural ended events, explicit skips, and retries all share this one fetch.
+    session.queueState = "refilling";
+    session.refillState = "pending";
+    var controller = typeof AbortController === "function" ? new AbortController() : null;
+    session.refillController = controller;
+    var payload = {
+      anchor_track_id: session.startingTrackId,
+      run_id: session.refillRunId,
+      after_position: session.refillAfterPosition,
+      exclude_track_ids: session.queue.map(function (track) { return track.id; }),
+    };
+    var path = "/api/playback-sessions/" + encodeURIComponent(session.id) + "/up-next/refill";
+    var options = {
+      method: "POST",
+      headers: { "Accept": "application/json", "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    };
+    if (controller) {
+      options.signal = controller.signal;
+    }
+
+    if (!audio.paused) {
+      ignoreNextPause = true;
+      audio.pause();
+    }
+    clearError();
+    setPlaybackState(audio.ended ? "ended" : "paused",
+      "Preparing more Up Next — " + (currentTrack ? currentTrack.title : "Track"));
+    syncControls();
+
+    var promise = fetch(path, options).then(function (response) {
+      if (!response.ok) {
+        throw new Error("Up Next refill returned HTTP " + response.status);
+      }
+      return response.json();
+    }).then(function (response) {
+      finishRefill(session, generation, response);
+    }).catch(function () {
+      // Abort/new Selection/reload and every late result are invalidated by the
+      // Session identity checks. Failure has no retry or polling path.
+      refillFailed(session, generation);
+    });
+    session.refillPromise = promise;
+    return promise;
+  }
+
   function beginManualSession(selection, context, options) {
     context = uniqueTracks(context);
     if (context.length === 0) {
@@ -1204,6 +1385,7 @@
     finishContentSample();
     if (activeSession) {
       activeSession.active = false;
+      cancelRefill(activeSession);
       activeSession.queue = [];
     }
     if (!audio.paused) {
@@ -1222,6 +1404,12 @@
       index: 0,
       queueState: "ready",
       upNextState: "loading",
+      refillState: "idle",
+      refillPromise: null,
+      refillController: null,
+      refillRunId: null,
+      refillAfterPosition: null,
+      refillProvenance: null,
       active: true,
       generation: generation,
     };
@@ -1501,6 +1689,7 @@
     playbackGeneration += 1;
     if (activeSession) {
       activeSession.active = false;
+      cancelRefill(activeSession);
       activeSession.queue = [];
     }
   }

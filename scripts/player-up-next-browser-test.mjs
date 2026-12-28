@@ -322,6 +322,11 @@ function upNextRequests() {
   return requests.filter((request) => /^\/api\/tracks\/\d+\/up-next$/.test(request.path));
 }
 
+function refillRequests() {
+  return requests.filter((request) => request.method === "POST" &&
+    /^\/api\/playback-sessions\/[^/]+\/up-next\/refill$/.test(request.path));
+}
+
 function assertNoClickPathRanking() {
   assert.equal(matchingRequests("/api/recommendations/local").length, 0);
 }
@@ -786,8 +791,8 @@ try {
   assert.equal(state.queueIndex, 0);
   assertNoClickPathRanking();
 
-  // Track detail and Replay both consume prepared data. Skips and exhaustion
-  // perform no additional reads; Replay is a fresh Session, not a resumed Queue.
+  // Track detail and Replay both consume prepared data. Skips perform no reads;
+  // ready exhaustion makes one refill request. Replay starts a fresh Session.
   await navigate(`/tracks/${a1}`);
   await waitForScript(`return Boolean(document.querySelector(".track-detail [data-play-track]"));`, "Track detail control");
   const detailExpected = await preparedQueue(a1);
@@ -797,6 +802,7 @@ try {
   state = await waitForReadyQueue(detailExpected, "Track detail prepared Queue");
   const detailSession = state.sessionId;
   const readsBeforeExhaustion = upNextRequests().length;
+  const refillsBeforeExhaustion = refillRequests().length;
   for (;;) {
     state = await playerState();
     if (state.queueExhausted) break;
@@ -814,7 +820,12 @@ try {
   state = await playerState();
   assert.equal(state.queueState, "exhausted");
   assert.deepEqual(state.queueIds, []);
-  assert.equal(upNextRequests().length, readsBeforeExhaustion, "exhaustion must not refill");
+  assert.equal(upNextRequests().length, readsBeforeExhaustion, "exhaustion must not re-read");
+  assert.equal(
+    refillRequests().length,
+    refillsBeforeExhaustion + 1,
+    "a ready Session makes exactly one exhaustion refill request",
+  );
   const replayTrack = Number(state.src.match(/\/tracks\/(\d+)\/audio/)[1]);
   assert.equal(replayTrack, detailExpected.at(-1));
   const replayExpected = await preparedQueue(replayTrack);
@@ -949,7 +960,7 @@ try {
   assert.deepEqual(await musicSnapshot(musicDir), snapshotBefore, "Media Files changed");
 
   console.log(
-    "Prepared Up Next browser verification passed: synchronous selected audio; real prepared Track/Candidate/saved-Mix Track/Track-detail/Replay/Album/Mix Queues; stable duplicate/context filtering; immediate missing/stale fallback; no ranking/refill; unchanged Full Listen/Recent; read-only Media Files.",
+    "Prepared Up Next browser verification passed: synchronous selected audio; real prepared Track/Candidate/saved-Mix Track/Track-detail/Replay/Album/Mix Queues; stable duplicate/context filtering; immediate missing/stale fallback; no click-path ranking; one exhaustion refill attempt; unchanged Full Listen/Recent; read-only Media Files.",
   );
 } catch (error) {
   console.error(error.stack || error);
