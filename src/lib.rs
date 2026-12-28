@@ -2,6 +2,7 @@ pub mod config;
 pub mod db;
 pub mod enrichment;
 pub mod library;
+pub mod metadata_coverage;
 pub mod metadata_tags;
 pub mod mixes;
 pub mod musicbrainz;

@@ -77,6 +77,10 @@ pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/", get(dashboard_page))
         .route("/library", get(library_page))
+        .route(
+            "/metadata",
+            get(crate::metadata_coverage::page).layer(axum::Extension(state.pool.clone())),
+        )
         .route("/artists", get(artists_page))
         .route("/albums", get(albums_page))
         .route("/library/fragment", get(library_fragment))

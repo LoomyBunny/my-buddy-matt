@@ -489,6 +489,18 @@ fn serves_empty_library_shell_and_creates_database() {
     assert!(page.body.contains("role=\"alert\""));
     assert!(page.body.contains("/static/htmx.min.js"));
     assert!(page.body.contains("/static/app.js"));
+    assert!(page.body.contains("href=\"/metadata\""));
+
+    let metadata = app.get("/metadata");
+    assert_eq!(metadata.status, 200);
+    assert!(metadata.body.contains("Metadata Coverage"));
+    assert!(
+        metadata
+            .body
+            .contains("No available logical Tracks are present")
+    );
+    assert!(metadata.body.contains("performs no network requests"));
+    assert_eq!(app.get("/metadata?issue=unknown").status, 400);
     assert!(
         !page.body.contains("http://") && !page.body.contains("https://"),
         "page must not reference outbound network resources"
