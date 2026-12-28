@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 // Focused issue #15 acceptance coverage using Firefox, the real binary, and
-// fixture-derived Ogg audio. No npm packages are required.
+// fixture-derived Ogg audio. Prepared reads are forced stale so this suite
+// isolates Full Listen behavior on the immediate context-only fallback.
+// Issue #21's companion suite covers ready prepared Queues. No npm packages.
 
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -171,6 +173,7 @@ async function playerState() {
       selectionKind: player.getAttribute("data-selection-kind"),
       selectionId: Number(player.getAttribute("data-selection-id")),
       queueState: player.getAttribute("data-queue-state"),
+      upNextState: player.getAttribute("data-up-next-state"),
       queueIds: player.getAttribute("data-queue-track-ids")
         .split(",").filter(Boolean).map(Number),
       queueIndex: Number(player.getAttribute("data-queue-index")),
@@ -354,6 +357,10 @@ function matchingRequests(prefix) {
   return requests.filter((request) => request.path.startsWith(prefix));
 }
 
+function upNextRequests() {
+  return requests.filter((request) => /^\/api\/tracks\/\d+\/up-next$/.test(request.path));
+}
+
 function fullListenRequests() {
   return requests.filter((request) => request.path.includes("/full-listen"));
 }
@@ -413,6 +420,27 @@ async function startProxy(appPort) {
           const responseBody = Buffer.concat(responseChunks);
           record.upstreamStatus = response.statusCode;
           record.responseBody = responseBody.toString();
+          const upNextMatch = req.url.match(/^\/api\/tracks\/(\d+)\/up-next$/);
+          if (upNextMatch) {
+            // Keep this Full Listen suite deterministic and focused on the
+            // immediate fallback. The dedicated Up Next suite exercises real
+            // ready responses, ordering, filtering, and every player control.
+            const stale = Buffer.from(JSON.stringify({
+              status: "stale",
+              anchor_track_id: Number(upNextMatch[1]),
+              candidates: [],
+              provenance: null,
+              current_provenance: null,
+            }));
+            record.responseBody = stale.toString();
+            res.writeHead(200, {
+              "Content-Type": "application/json",
+              "Content-Length": String(stale.length),
+              Connection: "close",
+            });
+            res.end(stale);
+            return;
+          }
           if (req.url.includes("/full-listen") && dropFullListenResponses > 0) {
             dropFullListenResponses -= 1;
             const injected = Buffer.from(JSON.stringify({ error: "injected retry" }));
@@ -613,8 +641,10 @@ try {
   assert.equal(fullListenRequests().length, 2, "one Track Playback earns at most one Full Listen");
   assert.equal((await api("/api/full-listens?limit=100")).full_listens.length, 1);
 
-  // Simulate a buffering boundary in the real media element. Position advances
-  // during the wall-clock wait, but none of that content is accumulated.
+  // Simulate a buffering boundary in the real media element. Start at a known
+  // position so natural end cannot reset the Playback during the wall-clock wait.
+  // Position advances during the wait, but none of that content is accumulated.
+  await seekTo(0);
   await execute(`document.getElementById("player-audio").playbackRate = 1; return true;`);
   await click("#player-toggle");
   await delay(200);
@@ -724,27 +754,25 @@ try {
   assert.equal(state.muted, true);
   await setVolume(100);
 
-  // Dedicated Play Album starts at the first Album Track, preserves Album
-  // order, and appends the complete non-Album recommendation ordering.
+  // Dedicated Play Album immediately preserves Album order. A stale prepared
+  // read leaves exactly that context and never invokes click-path ranking.
   await driver("POST", `/session/${sessionId}/url`, { url: `${browserUrl}${albumPath}` });
   await waitForScript(`return document.readyState === "complete" && Boolean(document.querySelector("[data-play-album]"));`, "Album reload");
+  const readsBeforeAlbum = upNextRequests().length;
   await click("[data-play-album]");
-  state = await waitForPlaying("dedicated Play Album");
+  state = await waitForPlaying("dedicated Play Album fallback");
+  await waitForScript(`return document.getElementById("player").getAttribute("data-up-next-state") === "fallback";`, "stale Album prepared read");
+  state = await playerState();
   assert.equal(state.selectionKind, "album");
   assert.equal(state.selectionId, albumId);
   assert.equal(state.title, "Album A One");
-  assert.deepEqual(state.queueIds.slice(0, 2), [a1, a2]);
-  const albumRecommendation = matchingRequests("/api/recommendations/local")[0];
-  const albumRecommendationBody = jsonBody(albumRecommendation);
-  const albumRecommendationResponse = jsonBody(albumRecommendation, "responseBody");
-  assert.equal(albumRecommendationBody.selection.kind, "album");
-  assert.equal(albumRecommendationBody.selection.id, albumId);
-  assert.deepEqual(albumRecommendationBody.exclude_track_ids, [a1, a2]);
-  assert.equal(albumRecommendationBody.limit, null);
-  assert.equal(albumRecommendationResponse.exhausted, true);
-  assert.equal(albumRecommendationResponse.returned_count, 2);
-  const albumQueue = [a1, a2, ...albumRecommendationResponse.tracks.map((track) => track.id)];
+  const albumQueue = [a1, a2];
   assert.deepEqual(state.queueIds, albumQueue);
+  assert.equal(upNextRequests().length, readsBeforeAlbum + 1);
+  const albumUpNext = upNextRequests().at(-1);
+  assert.equal(albumUpNext.path, `/api/tracks/${a1}/up-next`);
+  assert.equal(jsonBody(albumUpNext, "responseBody").status, "stale");
+  assert.equal(matchingRequests("/api/recommendations/local").length, 0);
   const albumSession = state.sessionId;
   const albumPlayback = state.playbackId;
 
@@ -756,41 +784,27 @@ try {
   assert.notEqual(state.playbackId, albumPlayback);
   assert.equal((await api("/api/full-listens?limit=100")).full_listens.length, 1);
 
-  // Natural end also advances within the Session. Seeking near the end does
-  // not manufacture a Full Listen, and no lazy recommendation call occurs.
+  // Natural end exhausts the context-only fallback. Seeking near the end does
+  // not manufacture a Full Listen or lazily request recommendations/refill.
   await execute(`
     const audio = document.getElementById("player-audio");
     audio.currentTime = Math.max(0, audio.duration - 0.15);
     return true;
   `);
-  await waitForScript(`
-    return document.getElementById("player").getAttribute("data-queue-index") === "2" &&
-      document.getElementById("player").getAttribute("data-playback-state") === "playing";
-  `, "Album natural-end advancement");
-  state = await playerState();
-  assert.equal(state.sessionId, albumSession);
-  assert.equal(state.queueIndex, 2);
-  assert.deepEqual(state.queueIds, albumQueue);
-  assert.equal(matchingRequests("/api/recommendations/local").length, 1);
-  assert.equal((await api("/api/full-listens?limit=100")).full_listens.length, 1);
-
-  await click("#player-skip");
-  state = await waitForPlaying("penultimate Queue Track");
-  assert.equal(state.queueIndex, 3);
-  await click("#player-skip");
-  await waitForScript(`return document.getElementById("player").getAttribute("data-queue-exhausted") === "true";`, "Queue exhaustion");
+  await waitForScript(`return document.getElementById("player").getAttribute("data-queue-exhausted") === "true";`, "Album fallback Queue exhaustion");
   state = await playerState();
   assert.equal(state.queueState, "exhausted");
   assert.equal(state.sessionId, "");
   assert.deepEqual(state.queueIds, []);
   assert.equal(state.skipDisabled, true);
-  assert.equal(state.seekDisabled, true, "explicit-skip exhaustion must disable seeking");
-  assert.equal(state.paused, true, "skipping the final Track must pause audio");
+  assert.equal(state.seekDisabled, true, "exhaustion must disable seeking");
+  assert.equal(state.paused, true);
   assert.equal(state.toggle, "Replay");
   assert.equal(state.toggleDisabled, false, "Replay may start a new Session");
   assert.match(state.status, /Playback Queue exhausted/);
-  assert.equal(new Set(albumQueue).size, 4);
-  assert.equal(matchingRequests("/api/recommendations/local").length, 1, "exhaustion must not fetch replacements");
+  assert.equal(new Set(albumQueue).size, 2);
+  assert.equal(matchingRequests("/api/recommendations/local").length, 0);
+  assert.equal(upNextRequests().length, readsBeforeAlbum + 1, "exhaustion must not refill");
   assert.equal((await api("/api/full-listens?limit=100")).full_listens.length, 1);
 
   // Candidate Track buttons are Track-only but independently save the Mix.
@@ -854,10 +868,10 @@ try {
   const mixId = firstSaveResponse.mix_id;
   assert.equal(firstSaveResponse.created, true);
   assert.equal((await api("/api/full-listens?limit=100")).full_listens.length, 1, "Candidate saving is independent of Full Listens");
-  assert.equal(matchingRequests("/api/recommendations/local").length, 1);
+  assert.equal(matchingRequests("/api/recommendations/local").length, 0);
 
-  // Saved Mix Track buttons are also Track-only; dedicated Play Mix restores
-  // the immutable saved order rather than inferring context from the button.
+  // Saved Mix Track buttons use the immediate Track fallback; dedicated Play
+  // Mix preserves the immutable saved order rather than inferring context.
   await driver("POST", `/session/${sessionId}/url`, { url: `${browserUrl}/mixes/${mixId}` });
   await waitForScript(`return document.readyState === "complete" && Boolean(document.querySelector(".mix-detail [data-play-mix]"));`, "saved Mix detail");
   const savedIds = await execute(`
@@ -870,21 +884,22 @@ try {
     savedIds[0],
     "saved Mix Track click",
   );
-  state = await waitForPlaying("saved Mix Track-only button");
+  state = await waitForPlaying("saved Mix Track fallback button");
   assert.equal(state.selectionKind, "track");
   assert.equal(state.selectionId, savedIds[0]);
   assert.deepEqual(state.queueIds, [savedIds[0]]);
-  assert.equal(matchingRequests("/api/recommendations/local").length, 1);
+  assert.equal(matchingRequests("/api/recommendations/local").length, 0);
   await click(".mix-detail [data-play-mix]");
-  state = await waitForPlaying("dedicated saved Play Mix");
+  state = await waitForPlaying("dedicated saved Play Mix fallback");
+  await waitForScript(`return document.getElementById("player").getAttribute("data-up-next-state") === "fallback";`, "stale Mix prepared read");
+  state = await playerState();
   assert.equal(state.selectionKind, "mix");
   assert.equal(state.selectionId, mixId);
-  assert.deepEqual(state.queueIds.slice(0, savedIds.length), savedIds);
+  assert.deepEqual(state.queueIds, savedIds);
   assert.equal(state.queueIndex, 0);
-  const mixRecommendation = matchingRequests("/api/recommendations/local")[1];
-  assert.equal(jsonBody(mixRecommendation).selection.kind, "mix");
-  assert.equal(jsonBody(mixRecommendation).selection.id, mixId);
-  assert.equal(matchingRequests("/api/recommendations/local").length, 2);
+  const mixUpNext = upNextRequests().at(-1);
+  assert.equal(mixUpNext.path, `/api/tracks/${savedIds[0]}/up-next`);
+  assert.equal(matchingRequests("/api/recommendations/local").length, 0);
 
   // A fresh page's Candidate save is an idempotent retry of the same immutable
   // Mix, not another Mix or a raw started event.
@@ -903,7 +918,7 @@ try {
   const secondSaveResponse = jsonBody(secondSave, "responseBody");
   assert.equal(secondSaveResponse.mix_id, mixId);
   assert.equal(secondSaveResponse.created, false);
-  assert.equal(matchingRequests("/api/recommendations/local").length, 2);
+  assert.equal(matchingRequests("/api/recommendations/local").length, 0);
 
   // The Track detail surface is Track-only too. At 0.5x, wall time grows faster
   // than accumulated media content, confirming rate-independent measurement.
@@ -914,7 +929,7 @@ try {
   assert.equal(state.selectionKind, "track");
   assert.equal(state.selectionId, a1);
   assert.deepEqual(state.queueIds, [a1]);
-  assert.equal(matchingRequests("/api/recommendations/local").length, 2);
+  assert.equal(matchingRequests("/api/recommendations/local").length, 0);
   const slowStart = await playerState();
   await execute(`
     window.__slowWallStart = performance.now();
@@ -937,7 +952,7 @@ try {
   const sessions = await api("/api/playback-sessions?limit=100");
   assert.equal(sessions.sessions.length, 1);
   assert.equal(sessions.sessions[0].full_listen_count, 1);
-  assert.equal(matchingRequests("/api/recommendations/local").length, 2, "only dedicated Album/Mix Session starts may rank a Queue");
+  assert.equal(matchingRequests("/api/recommendations/local").length, 0, "no player control may rank a Queue");
   assert.equal(matchingRequests("/api/play-events").length, 0);
   await api("/api/play-events", 404);
   const outbound = await execute(`
@@ -975,7 +990,7 @@ try {
   assert.equal(state.selectionKind, "track");
   assert.equal(state.selectionId, explicitTrack);
   assert.deepEqual(state.queueIds, [explicitTrack]);
-  assert.equal(matchingRequests("/api/recommendations/local").length, 2);
+  assert.equal(matchingRequests("/api/recommendations/local").length, 0);
   assert.ok(state.currentTime < 1, "Replay must not resume the skipped Track Playback");
   await pausePlayback();
 
@@ -1078,7 +1093,7 @@ try {
   assert.ok(unloadPayload.listened_ms >= 4000, JSON.stringify(unloadPayload));
   assert.ok(unloadPayload.position_ms >= Math.round(unloadBoundary.position * 1000) - 100, JSON.stringify(unloadPayload));
   assert.equal((await api("/api/full-listens?limit=100")).full_listens.length, 3);
-  assert.equal(matchingRequests("/api/recommendations/local").length, 2);
+  assert.equal(matchingRequests("/api/recommendations/local").length, 0);
   assert.equal(matchingRequests("/api/play-events").length, 0);
 
   console.log("Focused Full Listen browser verification passed: accumulation, threshold seek/unload boundaries, retry idempotency, synchronous selected-Track dispatch, Track-only fallback, dedicated Album/Mix Queues, skips, exhaustion, HTMX/reload, Candidate saving, and exact-zero volume.");

@@ -320,6 +320,28 @@ try {
     "player page load",
   );
 
+  // This status/layout suite intentionally isolates the immediate stale-data
+  // fallback. The dedicated Up Next browser suite covers real ready responses.
+  await execute(`
+    const originalFetch = window.fetch.bind(window);
+    window.fetch = function (input, options) {
+      const raw = typeof input === "string" ? input : input.url;
+      const pathname = new URL(raw, location.origin).pathname;
+      const parts = pathname.split("/");
+      if (parts.length === 5 && parts[1] === "api" && parts[2] === "tracks" && parts[4] === "up-next") {
+        return Promise.resolve(new Response(JSON.stringify({
+          status: "stale",
+          anchor_track_id: Number(parts[3]),
+          candidates: [],
+          provenance: null,
+          current_provenance: null
+        }), { status: 200, headers: { "Content-Type": "application/json" } }));
+      }
+      return originalFetch(input, options);
+    };
+    return true;
+  `);
+
   let state = await snapshotPlayer();
   assert.equal(state.state, "idle");
   assert.equal(state.title, "No Track selected");
@@ -658,7 +680,7 @@ try {
   `);
   assert.ok(!browserApiRequests.some((url) => url.includes("/api/play-events")));
 
-  console.log("Player status browser verification passed (Firefox + real binary + fixture-derived Ogg audio, immediate Track-only playback and exhaustion).");
+  console.log("Player status browser verification passed (Firefox + real binary + fixture-derived Ogg audio, immediate stale-data Track fallback and exhaustion).");
 } catch (error) {
   console.error(error.stack || error);
   if (appLog) console.error(`App output:\n${appLog}`);

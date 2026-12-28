@@ -113,13 +113,18 @@ fixture-derived Ogg audio. It uses no npm packages:
 
 ```sh
 cargo build --locked
+node scripts/player-up-next-browser-test.mjs
 node scripts/player-status-browser-test.mjs
 node scripts/player-full-listen-browser-test.mjs
 ```
 
-The focused Full Listen suite also uses a local observing proxy to verify
-accumulated listening, identical-retry idempotency, fixed Album/Mix/Track
-Queues, explicit skips, exhaustion, and Session lifetime boundaries.
+The prepared-Up-Next suite uses a local observing proxy to prove synchronous
+selected-Track playback, real prepared Queue ordering/filtering for every
+player control, immediate missing/stale fallback, no click-path ranking or
+refill, and unchanged Full Listen/Recent behavior. The focused Full Listen
+suite explicitly forces stale prepared reads to verify accumulated listening,
+identical-retry idempotency, context-only Album/Mix/Track fallback Queues,
+explicit skips, exhaustion, and Session lifetime boundaries.
 
 Set `BIN`, `FIREFOX` (an absolute executable path), `GECKODRIVER`, or `FFMPEG`
 to override the default tool locations.
