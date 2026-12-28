@@ -768,7 +768,6 @@ class EssentiaAnalyzer:
     def __init__(self, models_dir: Path, ffmpeg: str = "ffmpeg"):
         try:
             import essentia
-            import essentia_tensorflow  # noqa: F401  # registers TensorFlow algorithms
             import essentia.standard as es
             import numpy as np
 

@@ -40,7 +40,7 @@ python3.12 -m venv "$SETUP_ROOT/venv"
   'PyYAML==6.0.2' \
   'six==1.17.0'
 "$SETUP_ROOT/venv/bin/python" -c \
-  'import essentia, essentia_tensorflow; from essentia.standard import TensorflowPredict2D, TensorflowPredictEffnetDiscogs; print(essentia.__version__)'
+  'import essentia; from essentia.standard import TensorflowPredict2D, TensorflowPredictEffnetDiscogs; print(essentia.__version__)'
 ```
 
 Download exactly the two model graphs and their two metadata files as a separate explicit action:
