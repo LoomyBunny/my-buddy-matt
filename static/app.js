@@ -1133,7 +1133,8 @@
     }
 
     if (session.upNextState === "ready" && session.refillState === "idle" &&
-        session.refillRunId !== null && session.refillAfterPosition !== null) {
+        session.refillRunId !== null && session.refillAfterPosition !== null &&
+        currentTrackPlayback !== null) {
       refillExhaustedQueue(session, session.generation);
       return;
     }
@@ -1338,6 +1339,8 @@
       run_id: session.refillRunId,
       after_position: session.refillAfterPosition,
       exclude_track_ids: session.queue.map(function (track) { return track.id; }),
+      queue_index: session.index,
+      final_track_playback_id: currentTrackPlayback.id,
     };
     var path = "/api/playback-sessions/" + encodeURIComponent(session.id) + "/up-next/refill";
     var options = {

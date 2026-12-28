@@ -223,13 +223,17 @@ Content-Type: application/json
   "anchor_track_id": 100,
   "run_id": 7,
   "after_position": 24,
-  "exclude_track_ids": [100, 101, 102]
+  "exclude_track_ids": [100, 101, 102],
+  "queue_index": 2,
+  "final_track_playback_id": "01JYZ7M4E6M4F8Y3N7Y6Z6Q7XK"
 }
 ```
 
-The player sends this request once, only after every entry in its ready Queue has played or been skipped. `run_id` and `after_position` must come from that Session's initial ready read. `exclude_track_ids` contains every Track already in the Session, including selected context and skipped Tracks; IDs must be positive and the anchor must be included. The Session ID follows the same 1–128 character rule as Full Listen requests. Sessions without Full Listens need not exist in `playback_sessions`, because the active Queue remains client-held.
+The player sends this request once, only after every entry in its ready Queue has played or been skipped. `run_id` and `after_position` must come from that Session's initial ready read. `exclude_track_ids` is the duplicate-free Session Queue in order, including selected context and skipped Tracks; IDs must be positive and the anchor must be first. `queue_index` must identify its final zero-based entry, and `final_track_playback_id` identifies that entry's Track Playback. The Session ID and Track Playback ID follow the same 1–128 character rule as Full Listen requests. Sessions without Full Listens need not exist in `playback_sessions`, because the active Queue remains client-held.
 
-The service uses only the existing local SQLite run and materialized base order. It performs no stateless recommendation request, production re-ranking, provider request, or Media File write. Before writing, it verifies that the original run/list is still current and that every stored candidate through `after_position` is in the exclusion set. Thus a premature request returns `409` with code `up_next_not_exhausted` and prepares nothing. Candidates after the cursor are ignored for this proof so another Session may share later work without invalidating an identical retry. A missing anchor returns `404`; an old run, unavailable list, or otherwise incompatible snapshot returns `409` with code `up_next_not_ready`; malformed IDs/cursors return `400`.
+The service uses only the existing local SQLite run and materialized base order. It performs no stateless recommendation request, production re-ranking, provider request, or Media File write. Before writing, it verifies that the original run/list is still current, the attested index is the final Queue entry, and every stored candidate through `after_position` is in the ordered exclusion set. A non-final index—including a fully populated Queue at index zero—or an inconsistent prefix returns `409` with code `up_next_not_exhausted` and prepares nothing. Candidates after the cursor are ignored for this consistency check so another Session may share later work without invalidating an identical retry. A missing anchor returns `404`; an old run, unavailable list, or otherwise incompatible snapshot returns `409` with code `up_next_not_ready`; malformed IDs/cursors return `400`.
+
+The final index and Track Playback ID are structured **client exhaustion attestation**, analogous to player-reported Full Listen evidence. Queue membership alone is not consumption evidence, and the server does not independently verify media playback or Track Skips: those remain client-held under ADR-0007. The player's exhaustion transition is therefore the authority for when this endpoint is called; the server validates the attestation's shape and exclusion consistency rather than claiming independent proof of listening.
 
 A successful response is:
 

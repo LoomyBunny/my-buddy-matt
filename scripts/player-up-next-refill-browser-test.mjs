@@ -187,6 +187,7 @@ async function playerState() {
       errorHidden: document.getElementById("player-error").hidden,
       title: document.getElementById("player-track").textContent,
       sessionId: player.getAttribute("data-session-id"),
+      playbackId: player.getAttribute("data-track-playback-id"),
       queueState: player.getAttribute("data-queue-state"),
       upNextState: player.getAttribute("data-up-next-state"),
       refillState: player.getAttribute("data-up-next-refill-state"),
@@ -597,6 +598,8 @@ try {
   const pendingRequest = JSON.parse(refillRequests()[0].body);
   assert.deepEqual(new Set(pendingRequest.exclude_track_ids), new Set(initialQueue));
   assert.equal(pendingRequest.run_id, Number(pending.refillRunId));
+  assert.equal(pendingRequest.queue_index, initialQueue.length - 1);
+  assert.equal(pendingRequest.final_track_playback_id, pending.playbackId);
 
   const normalRefill = await heldRefills.shift().release((payload) => {
     const first = payload.candidates[0];

@@ -147,11 +147,15 @@ fn ids(tracks: &[my_buddy_matt::mixes::PlayableTrack]) -> Vec<i64> {
 }
 
 fn request_for(prepared: &PreparedUpNext, excluded: Vec<i64>) -> RefillRequest {
+    assert!(!excluded.is_empty());
+    let queue_index = excluded.len() as i64 - 1;
     RefillRequest {
         anchor_track_id: prepared.anchor_track_id,
         run_id: prepared.refill_run_id.unwrap(),
         after_position: prepared.refill_after_position.unwrap(),
         exclude_track_ids: excluded,
+        queue_index,
+        final_track_playback_id: "final-playback".to_string(),
     }
 }
 
@@ -229,9 +233,14 @@ async fn refill_requires_exhaustion_and_shared_retries_are_append_only() {
     let count_before = candidate_count(&pool).await;
     let protected_before = protected_counts(&pool).await;
 
+    let mut session_tracks = vec![anchor];
+    session_tracks.extend(ids(&initial.candidates));
+
+    // Regression: a fully populated Queue at index zero is not exhaustion,
+    // even though its exclusion set contains every initial candidate.
     let premature = RefillRequest {
-        exclude_track_ids: vec![anchor],
-        ..request_for(&initial, vec![])
+        queue_index: 0,
+        ..request_for(&initial, session_tracks.clone())
     };
     let error = prepare_refill(&pool, host_id, "session-a", premature, &weights)
         .await
@@ -239,8 +248,19 @@ async fn refill_requires_exhaustion_and_shared_retries_are_append_only() {
     assert!(matches!(error, RefillError::NotExhausted(_)));
     assert_eq!(candidate_count(&pool).await, count_before);
 
-    let mut session_tracks = vec![anchor];
-    session_tracks.extend(ids(&initial.candidates));
+    // A final-index attestation still needs a consistent exclusion prefix.
+    let incomplete = RefillRequest {
+        exclude_track_ids: vec![anchor],
+        queue_index: 0,
+        final_track_playback_id: "final-playback".to_string(),
+        ..request_for(&initial, session_tracks.clone())
+    };
+    let error = prepare_refill(&pool, host_id, "session-a", incomplete, &weights)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, RefillError::NotExhausted(_)));
+    assert_eq!(candidate_count(&pool).await, count_before);
+
     let request = request_for(&initial, session_tracks.clone());
     let first = prepare_refill(&pool, host_id, "session-a", request.clone(), &weights)
         .await

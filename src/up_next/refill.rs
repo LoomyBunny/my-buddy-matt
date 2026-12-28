@@ -46,9 +46,13 @@ pub struct RefillRequest {
     pub run_id: i64,
     /// Exclusive global base-order position captured by that same read.
     pub after_position: i64,
-    /// Every Track already in the client-held Session, including skipped Tracks.
+    /// Every Track already in the client-held Session, in Queue order.
     #[serde(default)]
     pub exclude_track_ids: Vec<i64>,
+    /// Client attestation that this is the final Queue entry (zero-based).
+    pub queue_index: i64,
+    /// Track Playback ID for that final entry; skips remain client-held evidence.
+    pub final_track_playback_id: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -105,16 +109,16 @@ impl From<sqlx::Error> for RefillError {
     }
 }
 
-fn validate_client_id(value: &str) -> Result<(), RefillError> {
+fn validate_client_id(value: &str, field: &str) -> Result<(), RefillError> {
     if value.is_empty()
         || value.len() > 128
         || !value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':'))
     {
-        return Err(RefillError::BadRequest(
-            "session_id must be 1-128 ASCII letters, digits, '-', '_', '.', or ':'".to_string(),
-        ));
+        return Err(RefillError::BadRequest(format!(
+            "{field} must be 1-128 ASCII letters, digits, '-', '_', '.', or ':'"
+        )));
     }
     Ok(())
 }
@@ -135,7 +139,35 @@ fn validate_request(request: &RefillRequest) -> Result<BTreeSet<i64>, RefillErro
             "exclude_track_ids must contain positive Track IDs".to_string(),
         ));
     }
-    Ok(request.exclude_track_ids.iter().copied().collect())
+    if request.exclude_track_ids.is_empty() {
+        return Err(RefillError::BadRequest(
+            "exclude_track_ids must contain the Session Queue".to_string(),
+        ));
+    }
+    let excluded = request
+        .exclude_track_ids
+        .iter()
+        .copied()
+        .collect::<BTreeSet<_>>();
+    if excluded.len() != request.exclude_track_ids.len() {
+        return Err(RefillError::BadRequest(
+            "exclude_track_ids must be a duplicate-free Queue in order".to_string(),
+        ));
+    }
+    validate_client_id(&request.final_track_playback_id, "final_track_playback_id")?;
+    if request.queue_index < 0 {
+        return Err(RefillError::BadRequest(
+            "queue_index must be non-negative".to_string(),
+        ));
+    }
+    let queue_len = i64::try_from(request.exclude_track_ids.len())
+        .map_err(|_| RefillError::BadRequest("exclude_track_ids is too large".to_string()))?;
+    if request.queue_index != queue_len - 1 {
+        return Err(RefillError::NotExhausted(
+            "refill requires the client-attested final Queue index".to_string(),
+        ));
+    }
+    Ok(excluded)
 }
 
 async fn validate_exhaustion_tx(
@@ -144,9 +176,9 @@ async fn validate_exhaustion_tx(
     request: &RefillRequest,
     excluded: &BTreeSet<i64>,
 ) -> Result<(), RefillError> {
-    if !excluded.contains(&request.anchor_track_id) {
+    if request.exclude_track_ids.first() != Some(&request.anchor_track_id) {
         return Err(RefillError::NotExhausted(
-            "the Session must contain its anchor Track before refill".to_string(),
+            "the Session Queue must start with its anchor Track".to_string(),
         ));
     }
 
@@ -188,8 +220,9 @@ async fn validate_exhaustion_tx(
     }
 
     // Candidates after the cursor may have been shared by another Session.
-    // Only the prefix this Session actually consumed proves exhaustion, which
-    // also keeps an identical retry valid after another Session appends work.
+    // Check exclusion consistency only through the attested final-Queue cursor;
+    // this also keeps an identical retry valid after another Session appends work.
+    // Queue membership itself is not independent evidence of media consumption.
     let consumed = sqlx::query_as::<_, (i64,)>(
         "SELECT c.candidate_track_id FROM up_next_candidates c \
          JOIN up_next_base_order o \
@@ -208,7 +241,7 @@ async fn validate_exhaustion_tx(
         .any(|candidate| !excluded.contains(&candidate.0))
     {
         return Err(RefillError::NotExhausted(
-            "every prepared candidate through the refill cursor must already be in the Session"
+            "every prepared candidate through the refill cursor must be included in the Session exclusions"
                 .to_string(),
         ));
     }
@@ -218,10 +251,12 @@ async fn validate_exhaustion_tx(
 /// Prepare one bounded continuation of an existing local prepared list.
 ///
 /// This function performs only local SQLite reads/writes. The caller supplies
-/// the original run/cursor and every Session Track, allowing the database to
-/// reject premature work and making an identical retry idempotent. Full Listen,
-/// feedback, and Enrichment revisions do not re-rank an active Session: its
-/// refill remains pinned to the original run. A newer scan/run rejects it.
+/// the original run/cursor, final-Queue attestation, and every Session Track.
+/// The database rejects a non-final index or inconsistent exclusion prefix and
+/// makes an identical retry idempotent. As with player-reported Full Listen
+/// evidence, the attestation is not independent verification of media consumption.
+/// Full Listen, feedback, and Enrichment revisions do not re-rank an active
+/// Session: its refill remains pinned to the original run. A newer scan/run rejects it.
 pub async fn prepare_refill(
     pool: &SqlitePool,
     user_id: i64,
@@ -229,7 +264,7 @@ pub async fn prepare_refill(
     request: RefillRequest,
     weights: &MixWeights,
 ) -> Result<RefillResponse, RefillError> {
-    validate_client_id(session_id)?;
+    validate_client_id(session_id, "session_id")?;
     let excluded = validate_request(&request)?;
     let mut tx = crate::db::begin_immediate(pool).await?;
 
