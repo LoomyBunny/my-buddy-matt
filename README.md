@@ -66,7 +66,7 @@ docker compose up -d
 
 The app generates four daily Mix candidates from local listening history and embedded genres: Popular 30, Popular 90, Deep Cuts, and Discovery. Candidates are ephemeral — nothing is saved until you play a Track, which saves an immutable Mix snapshot.
 
-Optional sonic Enrichment (BPM, key, energy, loudness, genre scores) can be imported from an external Essentia sidecar via `POST /api/enrichment/import`. The sidecar runs outside the container; only pinned model hashes are accepted. See `docs/adr/0006-mix-candidates-optional-essentia-sidecar.md` for the design.
+Optional sonic Enrichment (BPM, key, energy, loudness, genre scores) can be imported from an external Essentia sidecar via `POST /api/enrichment/import`. The sidecar runs outside the container; only pinned model hashes are accepted. See `docs/adr/0006-mix-candidates-optional-essentia-sidecar.md` for the design and `docs/essentia-batch.md` for the explicit, resumable local Album/Track batch pilot. The offline `/metadata` page reports real Library coverage and missing or conflicting metadata without making network requests.
 
 ### Playback and recommendation contracts
 
@@ -82,6 +82,12 @@ Requires Rust (the container build uses `rust:1.88-bookworm`).
 
 ```sh
 cargo test
+```
+
+The optional Essentia batch runner’s tests use a fake analyzer and do not require Essentia or model downloads:
+
+```sh
+python3 -m unittest discover -s tests -p 'test_*.py' -v
 ```
 
 Integration tests in `tests/app_shell.rs` boot the real binary against temporary
