@@ -64,7 +64,7 @@ test("navigation URLs cannot change the disposable origin", () => {
 test("prepared validation handles ready-empty and rejects invalid large appends", () => {
   const status = {
     scanner_generation: "generation",
-    ranker_version: "local-up-next-v2",
+    ranker_version: "local-up-next-v3",
     ranking_date: "2026-12-27",
     input_revision: 4,
   };

@@ -458,7 +458,9 @@ async fn refill_requires_exhaustion_and_shared_retries_are_append_only() {
     );
     assert_eq!(first.prepared_count, 3);
     assert_eq!(first.reused_count, 0);
-    assert_eq!(first.next_position, 6);
+    // v3 cursors are prepared-list positions: the initial list holds
+    // positions 0..=2 and the refill appends positions 3..=5.
+    assert_eq!(first.next_position, 5);
     assert!(first.exhausted);
     assert_eq!(candidate_count(&pool).await, count_before + 3);
 
@@ -777,13 +779,13 @@ async fn refill_suffix_survives_invalidated_reprepare_when_new_run_validates_it(
         old_order
     );
 
+    // v3 cursors are prepared-list positions: the reprepared read's cursor is
+    // the last stored list position, which the validated suffix keeps
+    // identical to the original refill's next position.
     let new_cursor = sqlx::query_scalar::<_, Option<i64>>(
-        "SELECT MAX(o.position) FROM up_next_candidates c \
-         JOIN up_next_base_order o \
-           ON o.run_id = ? AND o.track_id = c.candidate_track_id \
-         WHERE c.user_id = ? AND c.anchor_track_id = ?",
+        "SELECT MAX(position) FROM up_next_candidates \
+         WHERE user_id = ? AND anchor_track_id = ?",
     )
-    .bind(new_run)
     .bind(host_id)
     .bind(anchor)
     .fetch_one(&pool)
@@ -880,16 +882,26 @@ async fn correction_stales_new_reads_but_preserves_original_run_refill_order() {
     let initial_run = initial.refill_run_id.unwrap();
     let initial_revision = initial.provenance.as_ref().unwrap().input_revision;
     let initial_target = initial.candidates[0].id;
-    let expected = sqlx::query_as::<_, (i64, f64)>(
-        "SELECT track_id, base_score FROM up_next_base_order \
-         WHERE run_id = ? AND position > ? AND track_id <> ? ORDER BY position LIMIT 3",
-    )
-    .bind(initial_run)
-    .bind(initial.refill_after_position.unwrap())
-    .bind(anchor)
-    .fetch_all(&pool)
-    .await
-    .unwrap();
+    // Every fixture Track shares one genre, so the anchor's v3 total order is
+    // the global base order minus the anchor; the refill continues after the
+    // initial list's rows. Compute the expectation from that definition
+    // rather than from cursor arithmetic.
+    let initial_ids = ids(&initial.candidates);
+    let expected = {
+        let rows = sqlx::query_as::<_, (i64, f64)>(
+            "SELECT track_id, base_score FROM up_next_base_order \
+             WHERE run_id = ? AND track_id <> ? ORDER BY position",
+        )
+        .bind(initial_run)
+        .bind(anchor)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        rows.into_iter()
+            .filter(|(track_id, _)| !initial_ids.contains(track_id))
+            .take(3)
+            .collect::<Vec<_>>()
+    };
     assert_eq!(expected.len(), 3);
     let refill_target = expected[0].0;
     let mut session_tracks = vec![anchor];

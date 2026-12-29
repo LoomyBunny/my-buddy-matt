@@ -5,7 +5,12 @@ use std::path::Path;
 use sqlx::{Row, SqlitePool};
 use tempfile::tempdir;
 
-const CURRENT_MIGRATION_VERSION: i64 = 17;
+/// Reviewed migration ledger. Version 18 is deliberately absent: that number
+/// is reserved for the enrichment-queue workstream (HANDOFF.md workstream H),
+/// and 0019 is the reviewed anchor-aware Up Next migration (#31).
+const EXPECTED_MIGRATION_VERSIONS: &[i64] = &[
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 19,
+];
 const CURRENT_APPLICATION_TABLES: &[&str] = &[
     "albums",
     "artists",
@@ -34,13 +39,22 @@ const CURRENT_APPLICATION_TABLES: &[&str] = &[
     "up_next_base_order",
     "up_next_base_scores",
     "up_next_candidates",
+    "up_next_genre_order",
     "up_next_genre_profile",
+    "up_next_genre_state",
     "up_next_lists",
     "up_next_runs",
     "up_next_state",
+    "up_next_track_genres",
     "users",
 ];
-const POST_0015_TABLES: &[&str] = &["metadata_corrections", "recommendation_feedback"];
+const POST_0015_TABLES: &[&str] = &[
+    "metadata_corrections",
+    "recommendation_feedback",
+    "up_next_genre_order",
+    "up_next_genre_state",
+    "up_next_track_genres",
+];
 const POST_0015_SCHEMA_KEYS: &[(&str, &str, &str)] = &[
     (
         "index",
@@ -72,12 +86,20 @@ const POST_0015_SCHEMA_KEYS: &[(&str, &str, &str)] = &[
         "recommendation_feedback_user_track",
         "recommendation_feedback",
     ),
+    (
+        "index",
+        "up_next_track_genres_value",
+        "up_next_track_genres",
+    ),
     ("table", "metadata_corrections", "metadata_corrections"),
     (
         "table",
         "recommendation_feedback",
         "recommendation_feedback",
     ),
+    ("table", "up_next_genre_order", "up_next_genre_order"),
+    ("table", "up_next_genre_state", "up_next_genre_state"),
+    ("table", "up_next_track_genres", "up_next_track_genres"),
 ];
 
 #[derive(Debug, PartialEq)]
@@ -176,6 +198,30 @@ fn assert_current_schema_sql(snapshot: &Snapshot) {
     ] {
         assert_schema_fragment(snapshot, "index", name, "recommendation_feedback", fragment);
     }
+    // Reviewed anchor-aware Up Next objects (#31, migration 0019).
+    for (name, fragment) in [
+        (
+            "up_next_track_genres",
+            "PRIMARY KEY (run_id, track_id, normalized_value)",
+        ),
+        (
+            "up_next_genre_order",
+            "UNIQUE (run_id, normalized_value, track_id)",
+        ),
+        (
+            "up_next_genre_state",
+            "ready INTEGER NOT NULL CHECK (ready IN (0, 1))",
+        ),
+    ] {
+        assert_schema_fragment(snapshot, "table", name, name, fragment);
+    }
+    assert_schema_fragment(
+        snapshot,
+        "index",
+        "up_next_track_genres_value",
+        "up_next_track_genres",
+        "ON up_next_track_genres (run_id, normalized_value, track_id)",
+    );
 }
 
 fn quote_identifier(identifier: &str) -> String {
@@ -294,8 +340,8 @@ async fn migration_versions(pool: &SqlitePool) -> Vec<i64> {
 
 async fn assert_current_schema(pool: &SqlitePool, snapshot: &Snapshot) {
     assert_eq!(
-        migration_versions(pool).await,
-        (1..=CURRENT_MIGRATION_VERSION).collect::<Vec<_>>(),
+        migration_versions(pool).await.as_slice(),
+        EXPECTED_MIGRATION_VERSIONS,
         "an unreviewed migration changed the current schema expectation"
     );
     let actual_tables = snapshot
@@ -522,7 +568,8 @@ async fn upgrade_0015_to_current_preserves_all_existing_rows_then_is_idempotent(
     }
     let before_ledger = &before.tables["_sqlx_migrations"];
     let upgraded_ledger = &upgraded.tables["_sqlx_migrations"];
-    assert_eq!(upgraded_ledger.len(), before_ledger.len() + 2);
+    // 0016, 0017, and 0019 follow the 0015 baseline; 0018 remains reserved.
+    assert_eq!(upgraded_ledger.len(), before_ledger.len() + 3);
     assert_eq!(
         &upgraded_ledger[..before_ledger.len()],
         before_ledger.as_slice(),

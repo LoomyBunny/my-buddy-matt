@@ -1460,6 +1460,13 @@ fn history_score(track: &MixTrack, kind: MixKind, now: DateTime<Utc>) -> f64 {
 }
 
 fn local_history_score(track: &MixTrack, now: DateTime<Utc>) -> f64 {
+    // An unplayed Track has no Full Listen, so it earns neither a count nor a
+    // recency component. Without this guard a missing last_full_listen would
+    // default to zero days and award the maximum recency boost for a listen
+    // that never happened (#31).
+    if track.all_full_listens == 0 {
+        return 0.0;
+    }
     let count_score = (track.all_full_listens as f64 / 5.0).clamp(0.0, 1.0);
     let days = track
         .last_full_listen
@@ -2335,6 +2342,25 @@ mod tests {
         );
         let score = local_history_score(&heard, now);
         let expected = 0.7 + 0.3 / 11.0;
+        assert!((score - expected).abs() < 0.000_001);
+    }
+
+    #[test]
+    fn local_history_gives_unplayed_tracks_no_recency_credit() {
+        let now = chrono::Utc::now();
+        let unplayed = track(1, 1, vec![1]);
+        assert_eq!(unplayed.all_full_listens, 0);
+        assert_eq!(unplayed.last_full_listen, None);
+        assert_eq!(local_history_score(&unplayed, now), 0.0);
+
+        // A played Track keeps the established count and recency behavior.
+        let mut heard_once = track(2, 2, vec![2]);
+        heard_once.all_full_listens = 1;
+        heard_once.last_full_listen = Some(
+            (now - chrono::Duration::days(1)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        );
+        let score = local_history_score(&heard_once, now);
+        let expected = 0.7 * 0.2 + 0.3 / 2.0;
         assert!((score - expected).abs() < 0.000_001);
     }
 
