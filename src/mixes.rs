@@ -620,6 +620,12 @@ struct ScoredTrack {
     base: f64,
 }
 
+#[derive(Clone, Debug)]
+pub struct DailyGenerationTime {
+    pub day: String,
+    pub now: DateTime<Utc>,
+}
+
 pub async fn daily_candidates(
     pool: &SqlitePool,
     cache: &MixCache,
@@ -628,11 +634,39 @@ pub async fn daily_candidates(
     genre_enabled: bool,
     refresh: bool,
 ) -> Result<Vec<MixCandidate>, MixError> {
+    let generation = DailyGenerationTime {
+        day: Local::now().date_naive().to_string(),
+        now: Utc::now(),
+    };
+    daily_candidates_at(
+        pool,
+        cache,
+        user_id,
+        weights,
+        genre_enabled,
+        refresh,
+        &generation,
+    )
+    .await
+}
+
+/// Evaluate one daily generation at an explicit day and timestamp so callers
+/// can compare identical inputs without wall-clock drift between candidates.
+pub async fn daily_candidates_at(
+    pool: &SqlitePool,
+    cache: &MixCache,
+    user_id: i64,
+    weights: &MixWeights,
+    genre_enabled: bool,
+    refresh: bool,
+    generation: &DailyGenerationTime,
+) -> Result<Vec<MixCandidate>, MixError> {
+    let day = generation.day.as_str();
+    let now = &generation.now;
     // Serialize generators per User so an older same-revision attempt cannot
     // overwrite a newer one. Other Users retain independent generation lanes.
     let generation_guard = cache.generation_guard(user_id).await;
     let _generation_guard = generation_guard.lock().await;
-    let day = Local::now().date_naive().to_string();
     let weights_key = weights_cache_key(weights);
 
     // A correction, Full Listen, feedback change, or Enrichment import advances
@@ -651,7 +685,7 @@ pub async fn daily_candidates(
 
         if !refresh
             && let Some(candidates) = cache.valid(
-                &day,
+                day,
                 user_id,
                 genre_enabled,
                 &weights_key,
@@ -674,7 +708,8 @@ pub async fn daily_candidates(
                 user_id,
                 weights,
                 genre_enabled,
-                &day,
+                day,
+                now,
                 kind,
                 &correction,
                 &feedback,
@@ -690,7 +725,7 @@ pub async fn daily_candidates(
             continue;
         }
         if cache.replace(
-            day.clone(),
+            day.to_string(),
             user_id,
             genre_enabled,
             weights_key.clone(),
@@ -721,11 +756,12 @@ async fn generate_candidate(
     weights: &MixWeights,
     genre_enabled: bool,
     day: &str,
+    now: &DateTime<Utc>,
     kind: MixKind,
     correction: &CorrectionCacheKey,
     feedback: &FeedbackProfile,
 ) -> Result<MixCandidate, MixError> {
-    let now = Utc::now();
+    let now = now.to_owned();
     let cutoff_30 = (now - Duration::days(30)).to_rfc3339_opts(SecondsFormat::Millis, true);
     let cutoff_90 = (now - Duration::days(90)).to_rfc3339_opts(SecondsFormat::Millis, true);
 

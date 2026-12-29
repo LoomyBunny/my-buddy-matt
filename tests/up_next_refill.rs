@@ -7,6 +7,7 @@ use std::time::{Duration, SystemTime};
 use axum::Json;
 use axum::extract::{FromRef, Path as AxumPath, State};
 use axum::http::StatusCode;
+use chrono::{SecondsFormat, Utc};
 use my_buddy_matt::library::{ScanCoordinator, ScanOptions};
 use my_buddy_matt::metadata_coverage::corrections::{
     CorrectionField, CorrectionInput, CorrectionOperation, store_correction,
@@ -263,18 +264,19 @@ async fn record_full_listen_for_track(
         .fetch_one(pool)
         .await
         .unwrap();
+    let crossed_at = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
     let full_listen: FullListenRequest = serde_json::from_value(serde_json::json!({
         "session": {
             "selection": { "kind": "track", "id": anchor },
             "starting_track_id": anchor,
             "starting_track_playback_id": "start-playback",
-            "started_at": "2026-12-27T09:00:00Z"
+            "started_at": crossed_at.clone()
         },
         "track_id": track_id,
         "duration_ms": duration_ms,
         "listened_ms": duration_ms,
         "position_ms": duration_ms,
-        "crossed_at": "2026-12-27T09:00:01Z"
+        "crossed_at": crossed_at
     }))
     .unwrap();
     my_buddy_matt::playback::record_full_listen(
