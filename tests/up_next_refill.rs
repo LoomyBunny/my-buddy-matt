@@ -365,7 +365,7 @@ async fn public_refill_handler_makes_zero_provider_transport_calls() {
             up_next::UpNextOptions::default(),
             weights.clone(),
             Arc::new(ScanCoordinator::new(false)),
-            Duration::ZERO,
+            scan_lifecycle::ScanSchedule::default(),
         ),
         mix_cache: Arc::new(MixCache::new()),
         daily_artists_cache: Arc::new(DailyArtistsCache::new()),
