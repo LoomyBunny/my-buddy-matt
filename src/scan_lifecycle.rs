@@ -237,11 +237,14 @@ enum WatchState {
     Parent(PathBuf),
 }
 
-/// Watch the Library recursively, or watch its parent until a missing Library
-/// folder is created. The initial watch is installed before the initial scan so
-/// changes during that scan are queued rather than lost.
-pub fn watch_library(music_dir: &Path, scheduler: ScanScheduler) -> Result<ScannerBackgroundTask> {
-    let (sender, mut receiver) = mpsc::unbounded_channel::<notify::Result<Event>>();
+type WatcherSetup = (
+    notify::RecommendedWatcher,
+    WatchState,
+    mpsc::UnboundedReceiver<notify::Result<Event>>,
+);
+
+fn create_library_watcher(music_dir: &Path) -> Result<WatcherSetup> {
+    let (sender, receiver) = mpsc::unbounded_channel::<notify::Result<Event>>();
     let mut watcher = notify::recommended_watcher(move |event| {
         let _ = sender.send(event);
     })
@@ -268,6 +271,22 @@ pub fn watch_library(music_dir: &Path, scheduler: ScanScheduler) -> Result<Scann
             })?;
         WatchState::Parent(parent)
     };
+    Ok((watcher, state, receiver))
+}
+
+/// Watch the Library recursively, or watch its parent until a missing Library
+/// folder is created. The initial watch is installed before the initial scan so
+/// changes during that scan are queued rather than lost. Recursive setup runs on
+/// the blocking pool so a large network Library cannot stall HTTP worker tasks.
+pub async fn watch_library(
+    music_dir: &Path,
+    scheduler: ScanScheduler,
+) -> Result<ScannerBackgroundTask> {
+    let setup_dir = music_dir.to_path_buf();
+    let (watcher, state, mut receiver) =
+        tokio::task::spawn_blocking(move || create_library_watcher(&setup_dir))
+            .await
+            .context("Library watcher setup task failed")??;
 
     let music_dir = music_dir.to_path_buf();
     let task = tokio::spawn(async move {

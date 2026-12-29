@@ -68,6 +68,7 @@ async fn main() -> Result<()> {
         let _periodic_reconciliation = scan_scheduler.spawn_periodic_reconciliation();
         let _library_watcher =
             scan_lifecycle::watch_library(&scanner_music_dir, scan_scheduler.clone())
+                .await
                 .context("failed to initialize the persistent Library watcher")?;
         scan_scheduler
             .request()
