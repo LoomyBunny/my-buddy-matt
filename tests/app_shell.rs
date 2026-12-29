@@ -128,6 +128,23 @@ impl TestApp {
         self.wait_until_scan_state("completed");
     }
 
+    fn wait_until_library_text(&self, text: &str, present: bool) -> String {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut last = String::new();
+        while Instant::now() < deadline {
+            if let Ok(response) = http_get(self.port, "/library")
+                && response.status == 200
+            {
+                last = response.body;
+                if last.contains(text) == present {
+                    return last;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("Library text {text:?} did not reach presence={present}; last page:\n{last}");
+    }
+
     fn wait_until_up_next_completed(&self) {
         self.wait_until_up_next_completed_within(Duration::from_secs(30));
     }
@@ -1403,6 +1420,97 @@ fn rescan_keeps_existing_library_browsable_and_reconciles_changes() {
     let keep_album_page = second_app.get(&keep_album_href);
     assert!(keep_album_page.body.contains("Keep Updated"));
     assert_eq!(music_snapshot(&fixture.music_dir), snapshot_before);
+}
+
+#[test]
+fn filesystem_events_ingest_update_and_remove_media_without_manual_rescan() {
+    let fixture = TestFixture::new();
+    let updated_path = fixture.music_dir.join("updated.flac");
+    let ingested_path = fixture.music_dir.join("nested/ingested.flac");
+    write_tagged_flac(
+        &updated_path,
+        "Before Title",
+        &["Before Artist"],
+        Some("Before Album"),
+        None,
+        Some(1),
+        Some(1),
+        Some(2024),
+        Some("Test"),
+    );
+
+    let envs = [("SCAN_EVENT_DEBOUNCE_MS", "20")];
+    let app = TestApp::start_with_env(&fixture.data_dir, &fixture.music_dir, &envs);
+    app.wait_until_scan_completed();
+    assert!(
+        app.get("/library").body.contains(">Before Artist</a>"),
+        "the initial scan must reconcile existing Media Files"
+    );
+
+    write_tagged_flac(
+        &updated_path,
+        "After Title",
+        &["After Artist"],
+        Some("After Album"),
+        None,
+        Some(1),
+        Some(1),
+        Some(2024),
+        Some("Test"),
+    );
+    app.wait_until_library_text(">After Artist</a>", true);
+    app.wait_until_scan_completed();
+    let updated = app.get("/library");
+    assert!(updated.body.contains(">After Artist</a>"));
+    assert!(!updated.body.contains(">Before Artist</a>"));
+
+    fs::create_dir_all(ingested_path.parent().unwrap()).unwrap();
+    write_tagged_flac(
+        &ingested_path,
+        "Ingested Title",
+        &["Ingested Artist"],
+        Some("Ingested Album"),
+        None,
+        Some(1),
+        Some(1),
+        Some(2024),
+        Some("Test"),
+    );
+    app.wait_until_library_text(">Ingested Artist</a>", true);
+    app.wait_until_scan_completed();
+
+    fs::remove_file(&ingested_path).unwrap();
+    app.wait_until_library_text(">Ingested Artist</a>", false);
+    app.wait_until_scan_completed();
+    let final_page = app.get("/library");
+    assert!(!final_page.body.contains(">Ingested Artist</a>"));
+    assert!(final_page.body.contains(">After Artist</a>"));
+}
+
+#[test]
+fn filesystem_watcher_attaches_when_missing_library_folder_is_created() {
+    let fixture = TestFixture::new();
+    fs::remove_dir_all(&fixture.music_dir).unwrap();
+    let envs = [("SCAN_EVENT_DEBOUNCE_MS", "20")];
+    let app = TestApp::start_with_env(&fixture.data_dir, &fixture.music_dir, &envs);
+    app.wait_until_scan_completed();
+    assert!(app.get("/library").body.contains("Your Library is empty"));
+
+    fs::create_dir_all(&fixture.music_dir).unwrap();
+    write_tagged_flac(
+        &fixture.music_dir.join("later.flac"),
+        "Later Title",
+        &["Later Artist"],
+        Some("Later Album"),
+        None,
+        Some(1),
+        Some(1),
+        Some(2024),
+        Some("Test"),
+    );
+    app.wait_until_library_text(">Later Artist</a>", true);
+    app.wait_until_scan_completed();
+    assert!(app.get("/library").body.contains(">Later Artist</a>"));
 }
 
 #[test]

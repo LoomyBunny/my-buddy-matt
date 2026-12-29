@@ -20,14 +20,13 @@ use crate::db::HOST_ROLE;
 use crate::enrichment;
 use crate::feedback;
 use crate::genre_continuation;
-use crate::library::{ScanCoordinator, ScanOptions};
 use crate::metadata_coverage::corrections;
 use crate::mixes::{self, MixCache, MixKind, MixWeights};
 use crate::musicbrainz::{self, MusicBrainzService};
 use crate::placeholder::Placeholder;
 use crate::playback::{self, FullListenRequest};
 use crate::scan_lifecycle;
-use crate::up_next::{self, UpNextOptions};
+use crate::up_next;
 
 const HTMX_JS: &[u8] = include_bytes!("../static/htmx.min.js");
 const APP_JS: &[u8] = include_bytes!("../static/app.js");
@@ -36,9 +35,7 @@ const STYLES_CSS: &[u8] = include_bytes!("../static/styles.css");
 pub struct AppState {
     pub pool: SqlitePool,
     pub music_dir: PathBuf,
-    pub scan_options: ScanOptions,
-    pub up_next_options: UpNextOptions,
-    pub scan_coordinator: Arc<ScanCoordinator>,
+    pub scan_scheduler: scan_lifecycle::ScanScheduler,
     pub mix_cache: Arc<MixCache>,
     pub daily_artists_cache: Arc<DailyArtistsCache>,
     pub mix_weights: MixWeights,
@@ -614,34 +611,11 @@ async fn rescan(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Result<Response, Response> {
-    if state.scan_coordinator.try_start() {
-        let worker_token = match scan_lifecycle::begin_scan(&state.pool).await {
-            Ok(worker_token) => worker_token,
-            Err(error) => {
-                state.scan_coordinator.finish();
-                return Err(internal_error(error, "failed to start manual Library scan"));
-            }
-        };
-
-        let pool = state.pool.clone();
-        let music_dir = state.music_dir.clone();
-        let options = state.scan_options.clone();
-        let up_next_options = state.up_next_options.clone();
-        let weights = state.mix_weights.clone();
-        let coordinator = state.scan_coordinator.clone();
-        tokio::spawn(async move {
-            scan_lifecycle::run_scan(
-                pool,
-                music_dir,
-                options,
-                up_next_options,
-                weights,
-                coordinator,
-                worker_token,
-            )
-            .await;
-        });
-    }
+    state
+        .scan_scheduler
+        .request()
+        .await
+        .map_err(|error| internal_error(error, "failed to start manual Library scan"))?;
 
     if is_htmx(&headers) {
         let data = load_library_data(&state.pool).await?;

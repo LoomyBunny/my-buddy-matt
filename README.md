@@ -47,6 +47,7 @@ docker compose up -d
 | `MUSIC_DIR`          | `/music` | Read-only folder containing the Library's files |
 | `DATA_DIR`           | `/data`  | Writable folder for the SQLite database         |
 | `PORT`               | `8080`   | HTTP listen port (publish the same port on the host) |
+| `SCAN_EVENT_DEBOUNCE_MS` | `250` | Quiet period used to coalesce filesystem events before a Library reconciliation |
 | `MUSICBRAINZ_BASE_URL` | `https://musicbrainz.org/ws/2` | WS/2 root used only by explicit pilot actions |
 | `MUSICBRAINZ_CURL`   | `curl`   | curl executable used for production HTTPS transport |
 | `EXPECTED_AUTHORITIES` | loopback addresses with the configured `PORT` | Comma-separated `host[:port]` allowlist required on MusicBrainz POST Origin and Host; set your public Instance authority explicitly |
@@ -61,6 +62,22 @@ docker compose up -d
 | `MY_BUDDY_MATT_TEST_UP_NEXT_GATE_DIR` | unset | Test gate directory for restart/resume synchronization |
 | `ENRICHMENT_ALLOWED_EMBEDDING_SHA256` | pinned spike model | Override the accepted Essentia embedding extractor hash |
 | `ENRICHMENT_ALLOWED_CLASSIFIER_SHA256` | pinned spike model | Override the accepted Essentia genre classifier hash |
+
+### Library scanning
+
+The scanner reconciles all existing Media Files at startup and keeps a recursive
+filesystem watcher alive for as long as the HTTP server runs. Creates, content or
+Tag changes, renames, and removals trigger the same transactional scan lifecycle as
+the manual `/rescan` action. Event bursts are coalesced, and events arriving during
+a scan cause one follow-up reconciliation rather than overlapping Library scans.
+If the configured Music folder is absent at startup, its parent is watched until
+the folder appears.
+
+Scan completion covers Library discovery and Metadata only. It is **not** an
+Enrichment clean flag and never opts a User into sonic analysis. Any future
+Library-clean state belongs exclusively to the optional Enrichment backfill
+lifecycle; it must not gate or disable discovery and Metadata updates. Automatic
+sonic Enrichment remains separate and explicitly opt-in.
 
 ### Daily Mixes and Enrichment
 
