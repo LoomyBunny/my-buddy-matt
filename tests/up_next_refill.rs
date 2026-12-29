@@ -7,6 +7,7 @@ use std::time::{Duration, SystemTime};
 use axum::Json;
 use axum::extract::{FromRef, Path as AxumPath, State};
 use axum::http::StatusCode;
+use chrono::{SecondsFormat, Utc};
 use my_buddy_matt::library::{ScanCoordinator, ScanOptions};
 use my_buddy_matt::metadata_coverage::corrections::{
     CorrectionField, CorrectionInput, CorrectionOperation, store_correction,
@@ -207,6 +208,86 @@ async fn stored_candidate_ids(pool: &SqlitePool, anchor: i64) -> Vec<i64> {
     .into_iter()
     .map(|row| row.0)
     .collect()
+}
+
+async fn stored_candidate_rows(pool: &SqlitePool, anchor: i64) -> Vec<(i64, i64, f64)> {
+    sqlx::query_as::<_, (i64, i64, f64)>(
+        "SELECT position, candidate_track_id, score FROM up_next_candidates \
+         WHERE user_id = (SELECT id FROM users WHERE role = 'host') \
+           AND anchor_track_id = ? ORDER BY position",
+    )
+    .bind(anchor)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+async fn compacted_base_rows(
+    pool: &SqlitePool,
+    run_id: i64,
+    anchor: i64,
+    limit: usize,
+) -> Vec<(i64, i64, f64)> {
+    let limit = i64::try_from(limit).unwrap();
+    sqlx::query_as::<_, (i64, i64, f64)>(
+        "SELECT position, track_id, base_score FROM (\
+           SELECT CASE WHEN anchor.track_id IS NULL THEN candidate.position \
+              ELSE candidate.position - (candidate.position > anchor.position) END AS position, \
+              candidate.track_id, candidate.base_score \
+           FROM up_next_base_order candidate \
+           LEFT JOIN up_next_base_order anchor \
+             ON anchor.run_id = candidate.run_id AND anchor.track_id = ? \
+           WHERE candidate.run_id = ? AND candidate.track_id <> ?\
+         ) AS compacted \
+         WHERE position < ? ORDER BY position LIMIT ?",
+    )
+    .bind(anchor)
+    .bind(run_id)
+    .bind(anchor)
+    .bind(limit)
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+async fn record_full_listen_for_track(
+    pool: &SqlitePool,
+    host_id: i64,
+    session_id: &str,
+    playback_id: &str,
+    anchor: i64,
+    track_id: i64,
+) {
+    let duration_ms = sqlx::query_scalar::<_, i64>("SELECT duration_ms FROM tracks WHERE id = ?")
+        .bind(track_id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let crossed_at = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+    let full_listen: FullListenRequest = serde_json::from_value(serde_json::json!({
+        "session": {
+            "selection": { "kind": "track", "id": anchor },
+            "starting_track_id": anchor,
+            "starting_track_playback_id": "start-playback",
+            "started_at": crossed_at.clone()
+        },
+        "track_id": track_id,
+        "duration_ms": duration_ms,
+        "listened_ms": duration_ms,
+        "position_ms": duration_ms,
+        "crossed_at": crossed_at
+    }))
+    .unwrap();
+    my_buddy_matt::playback::record_full_listen(
+        pool,
+        host_id,
+        session_id,
+        playback_id,
+        full_listen,
+    )
+    .await
+    .unwrap();
 }
 
 async fn candidate_count(pool: &SqlitePool) -> i64 {
@@ -565,6 +646,227 @@ async fn refill_preserves_full_listen_history_and_new_reads_remain_stale() {
         1
     );
     assert_eq!(prepared(&pool, &weights, anchor).await.status, "stale");
+    pool.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refill_suffix_survives_invalidated_reprepare_when_new_run_validates_it() {
+    let fixture = Fixture::new(8, 2);
+    let (pool, weights) = fixture.scan().await;
+    let host_id = load_host_id(&pool).await;
+    let tracks = track_ids(&pool).await;
+    let anchor = tracks[0];
+    let initial = prepared(&pool, &weights, anchor).await;
+    assert_eq!(initial.status, "ready");
+    assert_eq!(initial.candidates.len(), 2);
+    let heard_track = initial.candidates[0].id;
+
+    record_full_listen_for_track(
+        &pool,
+        host_id,
+        "validated-restart-session",
+        "heard-playback",
+        anchor,
+        heard_track,
+    )
+    .await;
+    let stale = prepared(&pool, &weights, anchor).await;
+    assert_eq!(stale.status, "stale");
+    assert_eq!(stale.refill_run_id, None);
+    assert_eq!(stale.refill_after_position, None);
+
+    let mut session_tracks = vec![anchor];
+    session_tracks.extend(ids(&initial.candidates));
+    let request = request_for(&initial, session_tracks);
+    let old_run = initial.refill_run_id.unwrap();
+    let original_revision = initial.provenance.as_ref().unwrap().input_revision;
+    let refill = prepare_refill(
+        &pool,
+        host_id,
+        "validated-restart-session",
+        request.clone(),
+        &weights,
+    )
+    .await
+    .unwrap();
+    assert_eq!(refill.prepared_count, 2);
+
+    let before_rows = stored_candidate_rows(&pool, anchor).await;
+    assert_eq!(before_rows.len(), 4);
+    let before_ids = before_rows.iter().map(|row| row.1).collect::<Vec<_>>();
+    let old_suffix = before_rows[2..].to_vec();
+    assert_eq!(
+        old_suffix.iter().map(|row| row.1).collect::<Vec<_>>(),
+        ids(&refill.candidates)
+    );
+    let old_scores = sqlx::query_as::<_, (i64, f64)>(
+        "SELECT track_id, base_score FROM up_next_base_scores \
+         WHERE run_id = ? ORDER BY track_id",
+    )
+    .bind(old_run)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let old_order = sqlx::query_as::<_, (i64, i64, f64)>(
+        "SELECT position, track_id, base_score FROM up_next_base_order \
+         WHERE run_id = ? ORDER BY position",
+    )
+    .bind(old_run)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let old_heard_score = old_scores
+        .iter()
+        .find(|row| row.0 == heard_track)
+        .unwrap()
+        .1;
+    pool.close().await;
+
+    let (pool, weights) = fixture.scan().await;
+    let host_id = load_host_id(&pool).await;
+    let after = prepared(&pool, &weights, anchor).await;
+    assert_eq!(after.status, "ready");
+    let new_run = after.refill_run_id.unwrap();
+    assert_ne!(new_run, old_run);
+    assert_eq!(
+        after.provenance.as_ref().unwrap().input_revision,
+        original_revision + 1
+    );
+    assert_eq!(
+        after.current_provenance.as_ref().unwrap().input_revision,
+        original_revision + 1
+    );
+
+    let after_rows = stored_candidate_rows(&pool, anchor).await;
+    let expected_new_rows = compacted_base_rows(&pool, new_run, anchor, 4).await;
+    assert_eq!(after_rows, expected_new_rows);
+    assert_eq!(&after_rows[2..], old_suffix.as_slice());
+    assert_eq!(
+        after_rows.iter().map(|row| row.1).collect::<Vec<_>>(),
+        before_ids
+    );
+    assert_eq!(ids(&after.candidates), before_ids);
+
+    let new_heard_score = sqlx::query_scalar::<_, f64>(
+        "SELECT base_score FROM up_next_base_scores WHERE run_id = ? AND track_id = ?",
+    )
+    .bind(new_run)
+    .bind(heard_track)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_ne!(new_heard_score, old_heard_score);
+    assert_eq!(
+        sqlx::query_as::<_, (i64, f64)>(
+            "SELECT track_id, base_score FROM up_next_base_scores \
+             WHERE run_id = ? ORDER BY track_id",
+        )
+        .bind(old_run)
+        .fetch_all(&pool)
+        .await
+        .unwrap(),
+        old_scores
+    );
+    assert_eq!(
+        sqlx::query_as::<_, (i64, i64, f64)>(
+            "SELECT position, track_id, base_score FROM up_next_base_order \
+             WHERE run_id = ? ORDER BY position",
+        )
+        .bind(old_run)
+        .fetch_all(&pool)
+        .await
+        .unwrap(),
+        old_order
+    );
+
+    // v3 cursors are prepared-list positions: the reprepared read's cursor is
+    // the last stored list position, which the validated suffix keeps
+    // identical to the original refill's next position.
+    let new_cursor = sqlx::query_scalar::<_, Option<i64>>(
+        "SELECT MAX(position) FROM up_next_candidates \
+         WHERE user_id = ? AND anchor_track_id = ?",
+    )
+    .bind(host_id)
+    .bind(anchor)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(after.refill_after_position, new_cursor);
+    assert_eq!(new_cursor, Some(refill.next_position));
+
+    let count_before_retry = candidate_count(&pool).await;
+    let error = prepare_refill(
+        &pool,
+        host_id,
+        "validated-restart-session",
+        request,
+        &weights,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error, RefillError::NotReady(_)));
+    assert_eq!(candidate_count(&pool).await, count_before_retry);
+    pool.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refill_suffix_is_rebuilt_when_new_run_moves_suffix_track_into_prefix() {
+    let fixture = Fixture::new(8, 2);
+    let (pool, weights) = fixture.scan().await;
+    let host_id = load_host_id(&pool).await;
+    let tracks = track_ids(&pool).await;
+    let anchor = tracks[0];
+    let initial = prepared(&pool, &weights, anchor).await;
+    let future_suffix_track = tracks[4];
+
+    record_full_listen_for_track(
+        &pool,
+        host_id,
+        "invalidated-suffix-session",
+        "future-suffix-playback",
+        anchor,
+        future_suffix_track,
+    )
+    .await;
+    let mut session_tracks = vec![anchor];
+    session_tracks.extend(ids(&initial.candidates));
+    let request = request_for(&initial, session_tracks);
+    let refill = prepare_refill(
+        &pool,
+        host_id,
+        "invalidated-suffix-session",
+        request,
+        &weights,
+    )
+    .await
+    .unwrap();
+    assert_eq!(refill.prepared_count, 2);
+    let old_rows = stored_candidate_rows(&pool, anchor).await;
+    assert_eq!(old_rows.len(), 4);
+    assert!(old_rows[2..].iter().any(|row| row.1 == future_suffix_track));
+    pool.close().await;
+
+    let (pool, weights) = fixture.scan().await;
+    let after = prepared(&pool, &weights, anchor).await;
+    assert_eq!(after.status, "ready");
+    let new_run = after.refill_run_id.unwrap();
+    let expected_base = compacted_base_rows(&pool, new_run, anchor, 2).await;
+    assert_eq!(expected_base.len(), 2);
+    assert!(expected_base.iter().any(|row| row.1 == future_suffix_track));
+
+    let after_rows = stored_candidate_rows(&pool, anchor).await;
+    assert_eq!(after_rows, expected_base);
+    assert_eq!(
+        after_rows
+            .iter()
+            .filter(|row| row.1 == future_suffix_track)
+            .count(),
+        1
+    );
+    assert_eq!(
+        ids(&after.candidates),
+        expected_base.iter().map(|row| row.1).collect::<Vec<_>>()
+    );
     pool.close().await;
 }
 

@@ -674,6 +674,83 @@ async fn short_lists_and_empty_refills_stay_bounded() {
 }
 
 #[tokio::test]
+async fn reprepare_preserves_suffix_only_against_the_anchor_total_order() {
+    let fixture = Fixture::new().await;
+    let anchor = fixture.add_track("Anchor", &["rock"]).await;
+    let rock = fixture.add_track("Rock", &["rock"]).await;
+    let pop_a = fixture.add_track("Pop A", &["pop"]).await;
+    let pop_b = fixture.add_track("Pop B", &["pop"]).await;
+    let pop_c = fixture.add_track("Pop C", &["pop"]).await;
+    let weights = test_weights();
+    fixture.prepare(&weights, 1, "prepare-suffix-a").await;
+
+    // Library-count profile: pop 3 vs rock 2, so pop outscores rock globally
+    // (0.45 vs 0.3). The anchor's total order nevertheless leads with the
+    // genuine rock match, then backfills pop in global order.
+    let initial = fixture.prepared(&weights, anchor).await;
+    assert_eq!(ids(&initial.candidates), vec![rock]);
+    let request = request_for(&initial, vec![anchor, rock]);
+    let refill = prepare_refill(
+        &fixture.pool,
+        fixture.host_id,
+        "suffix-session",
+        request,
+        &weights,
+    )
+    .await
+    .unwrap();
+    assert_eq!(ids(&refill.candidates), vec![pop_a]);
+    assert_eq!(refill.next_position, 1);
+
+    // A title correction forces a new run without changing any score or
+    // genre, so the new total order is identical and the suffix must survive.
+    store_correction(
+        &fixture.pool,
+        &CorrectionInput {
+            track_id: pop_b,
+            user_id: fixture.host_id,
+            field: CorrectionField::Title,
+            value_key: None,
+            operation: CorrectionOperation::Set,
+            source: "anchor-aware-test".to_string(),
+            raw_value: "Pop B Renamed".to_string(),
+            idempotency_key: "suffix-title-correction".to_string(),
+            supersede: false,
+        },
+    )
+    .await
+    .unwrap();
+    fixture.prepare(&weights, 1, "prepare-suffix-b").await;
+
+    let after = fixture.prepared(&weights, anchor).await;
+    assert_eq!(after.status, "ready");
+    assert_ne!(after.refill_run_id, initial.refill_run_id);
+    let rows = sqlx::query_as::<_, (i64, i64, f64)>(
+        "SELECT position, candidate_track_id, score FROM up_next_candidates \
+         WHERE user_id = (SELECT id FROM users WHERE role = 'host') \
+           AND anchor_track_id = ? ORDER BY position",
+    )
+    .bind(anchor)
+    .fetch_all(&fixture.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        rows.len(),
+        2,
+        "the validated suffix survives reprepare; global-order validation \
+         would delete it because pop outranks rock globally"
+    );
+    assert_eq!(rows[0].0, 0);
+    assert_eq!(rows[0].1, rock);
+    assert_eq!(rows[1].0, 1);
+    assert_eq!(rows[1].1, pop_a);
+    assert_eq!(ids(&after.candidates), vec![rock, pop_a]);
+    assert_eq!(after.refill_after_position, Some(1));
+    let _ = pop_c;
+    fixture.pool.close().await;
+}
+
+#[tokio::test]
 async fn unchanged_restart_reuses_the_anchor_aware_run_byte_for_byte() {
     let fixture = Fixture::new().await;
     let anchor = fixture.add_track("Anchor", &["rock"]).await;

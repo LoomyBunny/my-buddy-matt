@@ -1,8 +1,8 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use chrono::Utc;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -525,6 +525,102 @@ fn build_candidates(rows: Vec<CandidateRow>) -> Vec<PlayableTrack> {
             }
         })
         .collect()
+}
+
+#[derive(Debug)]
+pub(super) struct TotalOrderRow {
+    pub(super) track_id: i64,
+    pub(super) score: f64,
+}
+
+/// Recompute the bounded prefix of the anchor's v3 total order (#31). The
+/// total order is genuine shared-genre matches first (base_score DESC,
+/// Track ID ASC), then neutral global-order backfill; stored list positions
+/// are indices into it, so recomputation is deterministic and identical
+/// retries append nothing. Shared by anchor preparation (refill-suffix
+/// validation) and Session refill.
+///
+/// Reads stay bounded by `needed` (stored list length + candidate limit):
+/// per-genre prefixes of length `needed + 1` are exact for the merged prefix
+/// — the anchor can occupy at most one prefix position per genre, and a Track
+/// beyond that position in every shared genre already has at least `needed`
+/// non-anchor genuine matches ahead of it. When the genuine set is shorter
+/// than `needed` it is complete, so the backfill scan skips only those Track
+/// IDs plus the anchor. An anchor with no known genre has an empty genuine
+/// set, which reproduces the documented global-prefix fallback.
+pub(super) async fn load_total_order_prefix_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    run_id: i64,
+    anchor_track_id: i64,
+    needed: usize,
+    scan_batch_size: usize,
+) -> Result<Vec<TotalOrderRow>> {
+    let genre_prefix = needed
+        .checked_add(1)
+        .ok_or_else(|| anyhow!("prepared Up Next refill cursor overflow"))?;
+    let genuine_rows = sqlx::query_as::<_, (i64, f64)>(
+        "SELECT g.track_id, g.base_score \
+         FROM up_next_track_genres ag \
+         JOIN up_next_genre_order g \
+           ON g.run_id = ag.run_id AND g.normalized_value = ag.normalized_value \
+          AND g.position < ? \
+         WHERE ag.run_id = ? AND ag.track_id = ? AND g.track_id <> ?",
+    )
+    .bind(genre_prefix as i64)
+    .bind(run_id)
+    .bind(anchor_track_id)
+    .bind(anchor_track_id)
+    .fetch_all(&mut **tx)
+    .await
+    .context("failed to load refill genuine matches")?;
+    let mut genuine: BTreeMap<i64, f64> = BTreeMap::new();
+    for (track_id, score) in genuine_rows {
+        genuine.insert(track_id, score);
+    }
+    let mut rows: Vec<TotalOrderRow> = genuine
+        .into_iter()
+        .map(|(track_id, score)| TotalOrderRow { track_id, score })
+        .collect();
+    rows.sort_by(|left, right| {
+        right
+            .score
+            .total_cmp(&left.score)
+            .then_with(|| left.track_id.cmp(&right.track_id))
+    });
+    rows.truncate(needed);
+
+    if rows.len() < needed {
+        let genuine_ids: BTreeSet<i64> = rows.iter().map(|row| row.track_id).collect();
+        let mut remaining = needed - rows.len();
+        let mut cursor = -1i64;
+        while remaining > 0 {
+            let batch = sqlx::query_as::<_, (i64, i64, f64)>(
+                "SELECT position, track_id, base_score FROM up_next_base_order \
+                 WHERE run_id = ? AND position > ? ORDER BY position LIMIT ?",
+            )
+            .bind(run_id)
+            .bind(cursor)
+            .bind(scan_batch_size as i64)
+            .fetch_all(&mut **tx)
+            .await
+            .context("failed to scan refill backfill order")?;
+            if batch.is_empty() {
+                break;
+            }
+            cursor = batch.last().expect("nonempty batch").0;
+            for (_, track_id, score) in batch {
+                if track_id == anchor_track_id || genuine_ids.contains(&track_id) {
+                    continue;
+                }
+                rows.push(TotalOrderRow { track_id, score });
+                remaining -= 1;
+                if remaining == 0 {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(rows)
 }
 
 pub(crate) async fn invalidate_ranking_inputs_tx(tx: &mut Transaction<'_, Sqlite>) -> Result<()> {

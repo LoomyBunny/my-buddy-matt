@@ -9,7 +9,7 @@ use sqlx::{QueryBuilder, Sqlite, SqlitePool, Transaction};
 use super::provenance::library_generation;
 use super::{
     RANKER_VERSION, RUN_COLUMNS, RunInput, RunRow, UpNextOptions, fingerprint, load_run,
-    load_state, load_state_tx, weights_fingerprint,
+    load_state, load_state_tx, load_total_order_prefix_tx, weights_fingerprint,
 };
 use crate::db::HOST_ROLE;
 use crate::feedback::{self, ELIGIBLE_TRACK_SQL, MAX_RANKING_INPUT_ATTEMPTS};
@@ -860,27 +860,40 @@ async fn process_anchor_batches(
         .fetch_one(&mut *tx)
         .await?;
 
-        // Preserve current lists and their candidates. Only lists being
-        // replaced by this run have their old candidate rows removed.
-        sqlx::query(
-            "WITH batch AS (\
-               SELECT id FROM tracks WHERE id > ? ORDER BY id LIMIT ?\
-             ) \
-             DELETE FROM up_next_candidates \
-             WHERE user_id = ? AND anchor_track_id IN (SELECT id FROM batch) \
-               AND EXISTS (\
-                 SELECT 1 FROM up_next_lists l \
-                 WHERE l.user_id = up_next_candidates.user_id \
-                   AND l.track_id = up_next_candidates.anchor_track_id \
-                   AND l.run_id <> ?\
-               )",
+        // Preserve current lists and their candidates (#27, re-expressed for
+        // the v3 total order in #31). When replacing a list, retain its
+        // refill suffix only if every row is also the exact continuation in
+        // the new run. Validation is all-or-nothing per anchor so a partial
+        // or reordered suffix can never survive under the new list's
+        // provenance. Rows are loaded before the list upsert below changes
+        // list ownership; deletion happens after validation.
+        let replaced_rows = sqlx::query_as::<_, (i64, i64, i64, f64, i64, i64)>(
+            "SELECT c.anchor_track_id, c.position, c.candidate_track_id, c.score, \
+               old_run.candidate_limit, \
+               EXISTS (\
+                 SELECT 1 FROM tracks t \
+                 JOIN media_files preferred \
+                   ON preferred.id = t.preferred_media_file_id \
+                  AND preferred.track_id = t.id \
+                 WHERE t.id = c.anchor_track_id\
+               ) \
+             FROM up_next_candidates c \
+             JOIN up_next_lists l \
+               ON l.user_id = c.user_id AND l.track_id = c.anchor_track_id \
+             JOIN up_next_runs old_run ON old_run.id = l.run_id \
+             WHERE c.user_id = ? AND l.run_id <> ? \
+               AND c.anchor_track_id IN ( \
+                 SELECT id FROM tracks WHERE id > ? ORDER BY id LIMIT ?\
+               ) \
+             ORDER BY c.anchor_track_id, c.position",
         )
-        .bind(run.last_track_id)
-        .bind(options.batch_size as i64)
         .bind(run.user_id)
         .bind(run_id)
-        .execute(&mut *tx)
-        .await?;
+        .bind(run.last_track_id)
+        .bind(options.batch_size as i64)
+        .fetch_all(&mut *tx)
+        .await
+        .context("failed to load replaced Up Next candidate rows")?;
         sqlx::query(
             "WITH batch AS (\
                SELECT id FROM tracks WHERE id > ? ORDER BY id LIMIT ?\
@@ -906,10 +919,94 @@ async fn process_anchor_batches(
         .execute(&mut *tx)
         .await?;
 
+        // Validate replaced lists' refill suffixes against the new run's
+        // anchor-aware total order and delete everything that must be
+        // rebuilt (#27 + #31). A suffix starts at the old run's candidate
+        // limit and must be contiguous; every row must match the new total
+        // order at the same list position (Track ID and score). The candidate
+        // limit is part of run identity, so a changed limit always rebuilds
+        // the whole list, and an anchor that is no longer playable never
+        // retains rows.
+        struct ReplacedList {
+            old_limit: i64,
+            playable: bool,
+            rows: Vec<(i64, i64, f64)>,
+        }
+        let mut replaced: BTreeMap<i64, ReplacedList> = BTreeMap::new();
+        for (anchor_track_id, position, candidate_track_id, score, old_limit, playable) in
+            replaced_rows
+        {
+            replaced
+                .entry(anchor_track_id)
+                .or_insert_with(|| ReplacedList {
+                    old_limit,
+                    playable: playable != 0,
+                    rows: Vec::new(),
+                })
+                .rows
+                .push((position, candidate_track_id, score));
+        }
+        for (anchor_track_id, replaced_list) in &replaced {
+            let ReplacedList {
+                old_limit,
+                playable,
+                rows,
+            } = replaced_list;
+            let suffix: Vec<&(i64, i64, f64)> =
+                rows.iter().filter(|row| row.0 >= *old_limit).collect();
+            let mut keep_suffix = *playable
+                && !suffix.is_empty()
+                && *old_limit == options.candidate_limit as i64
+                && suffix.first().is_some_and(|row| row.0 == *old_limit)
+                && suffix
+                    .iter()
+                    .enumerate()
+                    .all(|(index, row)| row.0 == *old_limit + index as i64);
+            if keep_suffix {
+                let needed = suffix.last().expect("nonempty suffix").0 + 1;
+                let total_prefix = load_total_order_prefix_tx(
+                    &mut tx,
+                    run_id,
+                    *anchor_track_id,
+                    needed as usize,
+                    options.batch_size,
+                )
+                .await?;
+                keep_suffix = suffix.iter().all(|row| {
+                    total_prefix
+                        .get(row.0 as usize)
+                        .is_some_and(|new_row| new_row.track_id == row.1 && new_row.score == row.2)
+                });
+            }
+            if keep_suffix {
+                // Retain the validated suffix; only the initial prefix is
+                // rebuilt below so changed scores take effect immediately.
+                sqlx::query(
+                    "DELETE FROM up_next_candidates \
+                     WHERE user_id = ? AND anchor_track_id = ? AND position < ?",
+                )
+                .bind(run.user_id)
+                .bind(anchor_track_id)
+                .bind(old_limit)
+                .execute(&mut *tx)
+                .await?;
+            } else {
+                sqlx::query(
+                    "DELETE FROM up_next_candidates \
+                     WHERE user_id = ? AND anchor_track_id = ?",
+                )
+                .bind(run.user_id)
+                .bind(anchor_track_id)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+
         // v3 anchor-aware assembly (#31): genuine shared-genre matches first,
         // then neutral global-order backfill. Anchors already prepared by
-        // this run keep their rows; lists replaced by this run had their old
-        // candidates deleted above, so they are assembled fresh.
+        // this run keep their rows; replaced lists were rebuilt or had only
+        // their prefix deleted above, so the position guard rebuilds exactly
+        // the missing prefix and never duplicates a retained suffix.
         let pending_anchors = sqlx::query_as::<_, (i64,)>(
             "WITH batch AS (\
                SELECT id FROM tracks WHERE id > ? ORDER BY id LIMIT ?\
@@ -920,7 +1017,8 @@ async fn process_anchor_batches(
                AND NOT EXISTS (\
                  SELECT 1 FROM up_next_candidates existing \
                  WHERE existing.user_id = al.user_id \
-                   AND existing.anchor_track_id = al.track_id\
+                   AND existing.anchor_track_id = al.track_id \
+                   AND existing.position < ?\
                ) \
              ORDER BY al.track_id",
         )
@@ -928,6 +1026,7 @@ async fn process_anchor_batches(
         .bind(options.batch_size as i64)
         .bind(run.user_id)
         .bind(run_id)
+        .bind(options.candidate_limit as i64)
         .fetch_all(&mut *tx)
         .await
         .context("failed to load pending Up Next anchors")?

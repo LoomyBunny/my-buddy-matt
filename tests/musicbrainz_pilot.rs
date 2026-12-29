@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use my_buddy_matt::mixes::{
-    MixCache, MixCandidate, MixTrack, MixWeights, SavedMix, daily_candidates, load_saved_mix,
-    save_candidate_for_playback,
+    DailyGenerationTime, MixCache, MixCandidate, MixTrack, MixWeights, SavedMix, daily_candidates,
+    daily_candidates_at, load_saved_mix, save_candidate_for_playback,
 };
 use my_buddy_matt::musicbrainz::{
     Clock, CurlTransport, MIN_REQUEST_INTERVAL, MusicBrainzError, MusicBrainzService,
@@ -3278,13 +3278,20 @@ async fn supplementary_is_unused_in_mix_candidates_explanations_and_saved_conten
     let mix_id = fixture.seed_mix_play().await;
     let weights = MixWeights::default();
     let cache = MixCache::new();
-    let before = daily_candidates(
+    let generation = DailyGenerationTime {
+        day: "2026-12-26".to_string(),
+        now: DateTime::parse_from_rfc3339("2026-12-26T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc),
+    };
+    let before = daily_candidates_at(
         &fixture.pool,
         &cache,
         fixture.host_id,
         &weights,
         true,
         false,
+        &generation,
     )
     .await
     .unwrap();
@@ -3317,13 +3324,14 @@ async fn supplementary_is_unused_in_mix_candidates_explanations_and_saved_conten
         .unwrap();
 
     // A fresh cache forces actual recalculation; this is not a cache-hit comparison.
-    let after = daily_candidates(
+    let after = daily_candidates_at(
         &fixture.pool,
         &MixCache::new(),
         fixture.host_id,
         &weights,
         true,
         false,
+        &generation,
     )
     .await
     .unwrap();
