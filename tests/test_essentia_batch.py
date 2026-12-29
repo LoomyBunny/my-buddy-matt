@@ -538,7 +538,7 @@ class EssentiaBatchTests(unittest.TestCase):
             )
         self.assertEqual(caught.exception.kind, "StateLibraryMismatch")
 
-    def test_auto_unscanned_skips_current_results_and_uses_only_preferred_files(self):
+    def test_auto_unscanned_skips_every_enriched_track(self):
         preferred_ids = {}
         alternate_ids = {}
         for track_id in range(1, 6):
@@ -546,18 +546,17 @@ class EssentiaBatchTests(unittest.TestCase):
             preferred_ids[track_id] = preferred
             alternate_ids[track_id] = alternate
 
-        # A current result is not selected at all.
+        # Current, stale, and scanner-hash-less results are all complete for
+        # automatic startup purposes. Only an explicit run may analyze them again.
         self.mark_enriched(1, preferred_ids[1], "1-preferred.flac")
-        # Stale results never make the runner substitute the alternate encoding.
         self.mark_enriched(2, alternate_ids[2], "2-alternate.flac")
-        # Track 3 has no Enrichment. Track 4 has a current result but a null
-        # scanner hash, so its actual source hash must be checked before skipping.
         self.mark_enriched(4, preferred_ids[4], "4-preferred.flac")
         self.connection.execute(
             "UPDATE media_files SET content_sha256 = NULL WHERE id = ?",
             (preferred_ids[4],),
         )
-        # A retained Track without a Preferred Media File is not eligible.
+        # Track 3 has no Enrichment. A retained Track without a Preferred Media
+        # File is not eligible even when it has no Enrichment.
         self.connection.execute(
             "UPDATE tracks SET preferred_media_file_id = NULL WHERE id = 5"
         )
@@ -567,24 +566,93 @@ class EssentiaBatchTests(unittest.TestCase):
 
         report = batch.run_batch(self.auto_options(), analyzer, importer)
 
-        self.assertEqual([call["track_id"] for call in analyzer.calls], [2, 3])
+        self.assertEqual([call["track_id"] for call in analyzer.calls], [3])
         self.assertEqual(
             [call["media_file_id"] for call in analyzer.calls],
-            [preferred_ids[2], preferred_ids[3]],
+            [preferred_ids[3]],
         )
         self.assertEqual(
             [call["media_file_id"] for call in importer.calls],
-            [preferred_ids[2], preferred_ids[3]],
+            [preferred_ids[3]],
         )
-        self.assertEqual(report["summary"]["selected"], 3)
-        self.assertEqual(report["summary"]["analyzed"], 2)
-        self.assertEqual(report["summary"]["already_scanned"], 1)
-        self.assertEqual(report["summary"]["imported"], 2)
+        self.assertEqual(report["summary"]["selected"], 1)
+        self.assertEqual(report["summary"]["analyzed"], 1)
+        self.assertEqual(report["summary"]["already_scanned"], 0)
+        self.assertEqual(report["summary"]["imported"], 1)
         self.assertEqual(report["summary"]["failed"], 0)
-        skipped = next(record for record in report["tracks"] if record["track_id"] == 4)
-        self.assertEqual(skipped["analysis"], "already-scanned")
-        self.assertEqual(skipped["import"], "not-required")
-        self.assertIsNone(skipped["sidecar_path"])
+        self.assertEqual([record["track_id"] for record in report["tracks"]], [3])
+
+    def test_auto_rechecks_enrichment_after_analysis_before_import(self):
+        preferred_id, _, _, _ = self.add_track(1)
+
+        def competing_import(_source):
+            self.mark_enriched(1, preferred_id, "1-preferred.flac")
+
+        importer = FakeImporter()
+        report = batch.run_batch(
+            self.auto_options(),
+            FakeAnalyzer(on_analyze=competing_import),
+            importer,
+        )
+
+        self.assertEqual(importer.calls, [])
+        self.assertEqual(report["tracks"][0]["import"], "not-required")
+        self.assertEqual(report["summary"]["failed"], 0)
+
+    def test_auto_conditional_import_preserves_a_competing_row(self):
+        preferred_id, _, preferred_path, _ = self.add_track(1)
+        requests = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                requests.append(payload)
+                connection = sqlite3.connect(self.server.database)
+                try:
+                    connection.execute(
+                        """
+                        INSERT INTO track_enrichment
+                            (track_id, analyzer_name, source_media_file_id,
+                             source_media_file_path, source_sha256)
+                        VALUES (1, 'essentia', ?, ?, ?)
+                        """,
+                        (
+                            preferred_id,
+                            preferred_path.name,
+                            batch.sha256_file(preferred_path),
+                        ),
+                    )
+                    connection.commit()
+                finally:
+                    connection.close()
+                encoded = b"Track 1 already has Enrichment"
+                self.send_response(409)
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+
+            def log_message(self, format, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        server.database = self.database
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            report = batch.run_batch(
+                self.auto_options(base_url=f"http://127.0.0.1:{server.server_port}"),
+                FakeAnalyzer(),
+            )
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
+        self.assertEqual(len(requests), 1)
+        self.assertIs(requests[0]["require_absent"], True)
+        self.assertEqual(report["tracks"][0]["import"], "already-present")
+        self.assertEqual(report["summary"]["imported"], 0)
+        self.assertEqual(report["summary"]["failed"], 0)
 
     def test_auto_mode_requires_import_and_rejects_force(self):
         self.add_track(1)
@@ -641,7 +709,7 @@ class EssentiaBatchTests(unittest.TestCase):
         self.assertEqual(options.track_ids, ())
 
     def test_main_empty_and_opted_out_auto_runs_do_not_initialize_essentia(self):
-        preferred_id, _, _, _ = self.add_track(1)
+        _, alternate_id, _, _ = self.add_track(1)
         argv = [
             "--database",
             str(self.database),
@@ -663,7 +731,8 @@ class EssentiaBatchTests(unittest.TestCase):
             self.assertEqual(batch.main([*argv, "--no-auto-scan"]), 0)
             self.assertIn("disabled", output.getvalue())
 
-            self.mark_enriched(1, preferred_id, "1-preferred.flac")
+            # Even stale Enrichment counts as scanned for automatic startup.
+            self.mark_enriched(1, alternate_id, "1-alternate.flac")
             self.assertEqual(batch.main(argv), 0)
             self.assertIn("no unscanned", output.getvalue())
 

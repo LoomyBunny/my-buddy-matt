@@ -43,20 +43,26 @@ RUN --mount=type=cache,id=my-buddy-matt-cargo-registry,target=/usr/local/cargo/r
     && mkdir -p /out \
     && cp target/release/my-buddy-matt /out/my-buddy-matt
 
-FROM debian:bookworm-slim AS runtime
+FROM python:3.12-slim-bookworm AS runtime
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends curl ca-certificates \
+    && apt-get install -y --no-install-recommends curl ca-certificates ffmpeg \
     && rm -rf /var/lib/apt/lists/* \
-    && mkdir -p /data /music
+    && mkdir -p /data /music /opt/my-buddy-matt
 
 COPY --from=application /out/my-buddy-matt /usr/local/bin/my-buddy-matt
+COPY scripts/essentia_batch.py scripts/essentia_container.py scripts/essentia_service.py /opt/my-buddy-matt/
 
 ENV MUSIC_DIR=/music \
     DATA_DIR=/data \
-    PORT=8080
+    PORT=8080 \
+    PYTHONUNBUFFERED=1 \
+    PYTHONPATH=/opt/essentia/venv/lib/python3.12/site-packages \
+    MODELS_DIR=/opt/essentia/models \
+    ENRICHMENT_OUTPUT_DIR=/data/enrichment/output \
+    ENRICHMENT_LOG_PATH=/data/enrichment/essentia.log
 
 VOLUME ["/data"]
 EXPOSE 8080
 
-ENTRYPOINT ["/usr/local/bin/my-buddy-matt"]
+ENTRYPOINT ["/usr/local/bin/python", "/opt/my-buddy-matt/essentia_container.py"]

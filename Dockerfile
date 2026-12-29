@@ -34,21 +34,29 @@ COPY src ./src
 RUN cargo clean --release -p my-buddy-matt \
     && cargo build --release --locked
 
-FROM debian:bookworm-slim AS runtime
+FROM python:3.12-slim-bookworm AS runtime
 
 # curl is used only by explicit MusicBrainz User actions; tests inject mocks.
+# FFmpeg is used by Essentia for EBU R128 loudness. Python loads the pinned,
+# read-only runtime mounted at /opt/essentia; no host OS directories are mounted.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends curl ca-certificates \
+    && apt-get install -y --no-install-recommends curl ca-certificates ffmpeg \
     && rm -rf /var/lib/apt/lists/* \
-    && mkdir -p /data /music
+    && mkdir -p /data /music /opt/my-buddy-matt
 
 COPY --from=application /build/target/release/my-buddy-matt /usr/local/bin/my-buddy-matt
+COPY scripts/essentia_batch.py scripts/essentia_container.py scripts/essentia_service.py /opt/my-buddy-matt/
 
 ENV MUSIC_DIR=/music \
     DATA_DIR=/data \
-    PORT=8080
+    PORT=8080 \
+    PYTHONUNBUFFERED=1 \
+    PYTHONPATH=/opt/essentia/venv/lib/python3.12/site-packages \
+    MODELS_DIR=/opt/essentia/models \
+    ENRICHMENT_OUTPUT_DIR=/data/enrichment/output \
+    ENRICHMENT_LOG_PATH=/data/enrichment/essentia.log
 
 VOLUME ["/data"]
 EXPOSE 8080
 
-ENTRYPOINT ["/usr/local/bin/my-buddy-matt"]
+ENTRYPOINT ["/usr/local/bin/python", "/opt/my-buddy-matt/essentia_container.py"]

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""User-initiated, local-only Essentia enrichment batch pilot.
+"""Local-only Essentia enrichment batch runner.
 
 The module has no third-party imports. Essentia, NumPy, and TensorFlow are
 loaded only by EssentiaAnalyzer.__init__, so the batch tests can use a fake
@@ -352,13 +352,9 @@ class ReadOnlyLibrary:
                       JOIN albums a ON a.id = t.album_id
                       JOIN media_files mf
                         ON mf.id = t.preferred_media_file_id AND mf.track_id = t.id
-                      LEFT JOIN track_enrichment e ON e.track_id = t.id
-                     WHERE e.track_id IS NULL
-                        OR e.analyzer_name IS NOT 'essentia'
-                        OR e.source_media_file_id IS NOT mf.id
-                        OR e.source_media_file_path IS NOT mf.path
-                        OR mf.content_sha256 IS NULL
-                        OR e.source_sha256 IS NOT mf.content_sha256
+                     WHERE NOT EXISTS (
+                       SELECT 1 FROM track_enrichment e WHERE e.track_id = t.id
+                     )
                      ORDER BY t.id
                     """
                 ).fetchall()
@@ -413,30 +409,13 @@ class ReadOnlyLibrary:
                 "selection", "DatabaseQueryFailed", f"Library lookup failed: {error}"
             ) from error
 
-    def has_current_essentia(
-        self, track: Track, source_sha256: str
-    ) -> bool:
-        """Check actual source identity when the scanner's cached hash is absent/stale."""
+    def has_enrichment(self, track_id: int) -> bool:
+        """Recheck the skip contract if another importer wins a selection race."""
 
-        if track.media_file_id is None or track.relative_path is None:
-            return False
         try:
             row = self.connection.execute(
-                """
-                SELECT 1
-                  FROM track_enrichment
-                 WHERE track_id = ?
-                   AND analyzer_name = 'essentia'
-                   AND source_media_file_id = ?
-                   AND source_media_file_path = ?
-                   AND source_sha256 = ?
-                """,
-                (
-                    track.track_id,
-                    track.media_file_id,
-                    track.relative_path,
-                    source_sha256,
-                ),
+                "SELECT 1 FROM track_enrichment WHERE track_id = ?",
+                (track_id,),
             ).fetchone()
             return row is not None
         except sqlite3.Error as error:
@@ -453,7 +432,7 @@ class _NoRedirect(HTTPRedirectHandler):
 class HttpImporter:
     """POST only to the configured enrichment route; no redirects or proxies."""
 
-    def __init__(self, base_url: str, timeout: float = 30.0):
+    def __init__(self, base_url: str, timeout: float = 30.0, require_absent: bool = False):
         parsed = urlsplit(base_url)
         if (
             parsed.scheme not in {"http", "https"}
@@ -474,10 +453,14 @@ class HttpImporter:
             )
         self.endpoint = base_url.rstrip("/") + "/api/enrichment/import"
         self.timeout = timeout
+        self.require_absent = require_absent
         self.opener = build_opener(ProxyHandler({}), _NoRedirect())
 
     def import_sidecar(self, media_file_id: int, sidecar: dict[str, Any]) -> dict[str, Any]:
-        payload = canonical_json({"media_file_id": media_file_id, "sidecar": sidecar})
+        payload_value = {"media_file_id": media_file_id, "sidecar": sidecar}
+        if self.require_absent:
+            payload_value["require_absent"] = True
+        payload = canonical_json(payload_value)
         request = Request(
             self.endpoint,
             data=payload,
@@ -494,6 +477,8 @@ class HttpImporter:
                 body = response.read(1024 * 1024 + 1)
         except HTTPError as error:
             body = error.read(64 * 1024).decode("utf-8", errors="replace").strip()
+            if self.require_absent and error.code == 409:
+                return {"already_present": True, "message": body}
             raise BatchError(
                 "import",
                 "HttpStatus",
@@ -1270,7 +1255,11 @@ class BatchRunner:
             canonical_json({"runner": RUNNER_VERSION, "schema": SCHEMA_VERSION, "identity": identity})
         )
         if options.import_enabled and self.importer is None:
-            self.importer = HttpImporter(options.base_url, options.request_timeout)
+            self.importer = HttpImporter(
+                options.base_url,
+                options.request_timeout,
+                require_absent=options.auto_unscanned,
+            )
 
     def close(self) -> None:
         self.library.close()
@@ -1381,9 +1370,7 @@ class BatchRunner:
                 f"Track {track.track_id} does not exist or has no current Preferred Media File",
             )
         snapshot = snapshot_source(self.music_dir, track.relative_path)
-        if self.options.auto_unscanned and self.library.has_current_essentia(
-            track, snapshot.sha256
-        ):
+        if self.options.auto_unscanned and self.library.has_enrichment(track.track_id):
             return {
                 "outcome": "ok",
                 "track_id": track.track_id,
@@ -1467,7 +1454,11 @@ class BatchRunner:
 
         import_kind = "not-requested"
         if self.options.import_enabled:
-            if analysis_kind == "reused" and entry.get("imported") is True:
+            if self.options.auto_unscanned and self.library.has_enrichment(track.track_id):
+                # Another importer finished during analysis. The conditional
+                # API request below still protects the remaining check/POST race.
+                import_kind = "not-required"
+            elif analysis_kind == "reused" and entry.get("imported") is True:
                 import_kind = "already-imported"
             else:
                 details = {
@@ -1491,22 +1482,29 @@ class BatchRunner:
                             "import", "ImporterUnavailable", "no HTTP importer configured"
                         )
                     response = self.importer.import_sidecar(track.media_file_id, sidecar)
-                    if (
-                        not isinstance(response, dict)
-                        or response.get("track_id") != track.track_id
-                        or response.get("source_sha256") != snapshot.sha256
-                    ):
-                        raise BatchError(
-                            "import",
-                            "InvalidResponse",
-                            f"import response does not confirm Track {track.track_id} "
-                            f"and source {snapshot.sha256}",
-                        )
-                    entry["imported"] = True
-                    entry["import_response"] = response
-                    entry["imported_utc"] = utc_now()
-                    self._save_state()
-                    import_kind = "imported"
+                    if isinstance(response, dict) and response.get("already_present") is True:
+                        entry["imported"] = False
+                        entry["import_response"] = response
+                        entry["already_present_utc"] = utc_now()
+                        self._save_state()
+                        import_kind = "already-present"
+                    else:
+                        if (
+                            not isinstance(response, dict)
+                            or response.get("track_id") != track.track_id
+                            or response.get("source_sha256") != snapshot.sha256
+                        ):
+                            raise BatchError(
+                                "import",
+                                "InvalidResponse",
+                                f"import response does not confirm Track {track.track_id} "
+                                f"and source {snapshot.sha256}",
+                            )
+                        entry["imported"] = True
+                        entry["import_response"] = response
+                        entry["imported_utc"] = utc_now()
+                        self._save_state()
+                        import_kind = "imported"
                 except Exception as error:
                     if isinstance(error, BatchError):
                         error.details = details

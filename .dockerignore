@@ -3,6 +3,9 @@ target
 .agents
 docs
 tests
-scripts
+scripts/*
+!scripts/essentia_batch.py
+!scripts/essentia_container.py
+!scripts/essentia_service.py
 .env
 *.md

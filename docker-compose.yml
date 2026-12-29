@@ -9,9 +9,11 @@ services:
       MUSIC_DIR: /music
       DATA_DIR: /data
       PORT: ${PORT:-8080}
+      APP_BASE_URL: http://127.0.0.1:${PORT:-8080}
     volumes:
       - ./music:/music:ro
       - my-buddy-matt-data:/data
+      - ${ESSENTIA_RUNTIME_DIR:-./essentia-runtime}:/opt/essentia:ro
 
 volumes:
   my-buddy-matt-data:

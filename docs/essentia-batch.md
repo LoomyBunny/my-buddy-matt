@@ -1,14 +1,30 @@
-# Repeatable local Essentia batch pilot
+# Repeatable local Essentia batch runner
 
-`scripts/essentia_batch.py` is an optional, user-initiated host tool. It analyzes **one explicitly selected Album** or **one or more explicit Track IDs** from a real Library, using only each Track's current **Preferred Media File**. It writes versioned sidecars and resumable state outside the Music folder, then optionally imports them through the existing `POST /api/enrichment/import` route.
+`scripts/essentia_batch.py` defaults to **one automatic backfill pass** over every current **Preferred Media File** whose Track has no Enrichment row, importing results through `POST /api/enrichment/import`. `--no-auto-scan` disables that implicit selection; `--album-id` or repeated `--track-id` selects an explicit run instead. The tool writes versioned sidecars and resumable state outside the Music folder.
 
-This is a local evaluation pilot, not an automatic enrichment service. Picard/MusicBrainz identity work is separate and is never called by this tool.
+The batch command itself is not a continuous scheduler: it exits after its pass. The container entrypoint runs it once through `scripts/essentia_service.py`; later ingestion is handled by a later container start or an explicit run. Picard/MusicBrainz identity work is separate and is never called by this tool.
+
+## Same-container startup service
+
+The image entrypoint is `scripts/essentia_container.py`. It supervises the Rust app and one Enrichment subprocess in the **same container**. The service waits for app health and for the initial Library scan started by that app process, so a previous container's `completed` row cannot release it early. It then invokes one automatic batch and exits; the supervisor does not restart a completed or failed batch in a loop. The app stays available if Enrichment fails, and the next container start retries selection.
+
+Automatic selection skips **every Track with an existing Enrichment row**, including stale rows or rows whose scanner hash is null. This is deliberately stricter than source-currency checks: restarts never reanalyze an already-scanned song. The runner rechecks after analysis, and automatic HTTP imports add `require_absent: true`; the app repeats that check inside its immediate write transaction and returns HTTP 409 instead of overwriting a row committed by a competing importer. Use an explicit Album/Track run when deliberate reanalysis is wanted. If analysis finished but its import was interrupted, the Track still has no row; persistent state under `/data/enrichment/output` reuses the sidecar and retries only the import.
+
+Mount the pinned runtime read-only at `/opt/essentia`, with this layout:
+
+```text
+/opt/essentia/
+  venv/lib/python3.12/site-packages/  # Essentia, NumPy, PyYAML, and six
+  models/                            # the four pinned graphs/metadata files
+```
+
+The image supplies Python 3.12 and FFmpeg and loads packages from that mount. Do not mount host `/usr`, `/lib`, `/lib64`, the repository, or the Docker socket. Set `ENRICHMENT_ENABLED=0` or create `/data/enrichment/opt-out` to disable the startup service; the opt-out is latched until the next container start. Invalid Enrichment configuration or a missing runtime disables/reports the Enrichment failure without preventing the app from starting. `ENRICHMENT_POLL_SECONDS` controls the health/scan wait interval (default `1`). New files added while the container remains up wait for a later container start or an explicit batch.
 
 ## Safety and offline behavior
 
 - The Library SQLite database is opened with SQLite `mode=ro` and `PRAGMA query_only=ON`.
 - Media Files are opened read-only for SHA-256 and analysis. The runner never tags, moves, normalizes, or otherwise writes them. The output directory must be outside the Music folder.
-- The runner contains no downloader, crawler, scheduler, or background mode. It never contacts AcousticBrainz or MusicBrainz. Model URLs in sidecars are provenance strings, not requests.
+- The runner contains no downloader, crawler, scheduler, or resident background mode. The default invocation performs one automatic backfill pass and exits. It never contacts AcousticBrainz or MusicBrainz. Model URLs in sidecars are provenance strings, not requests.
 - Without `--import`, the runner makes **no HTTP requests**. Analysis can run with networking disabled after the separate setup steps below.
 - `--import` makes one POST per Track that needs import to exactly `<--base-url>/api/enrichment/import`. It does not use proxies or follow redirects. The default is loopback; the existing route has no authentication, so use it only on a trusted local Instance.
 - Essentia, NumPy, and TensorFlow imports are optional and delayed until real analyzer construction. The unit tests use a fake analyzer and need none of those packages.
@@ -96,9 +112,11 @@ python3.12 -m venv "$SETUP_ROOT/venv"
 
 Verify the wheels against the platform-specific hashes recorded in [SHA256SUMS.txt](research/essentia-spike/SHA256SUMS.txt) and [provenance.json](research/essentia-spike/provenance.json) before installation. Then verify the four model/metadata hashes with the command above. Once setup is complete, analysis without `--import` is fully offline.
 
-## Select real Library IDs
+## Automatic backfill and explicit Library IDs
 
-Use an existing Album/Track page URL or a read-only SQLite query to choose IDs; there is deliberately no whole-Library or fuzzy-selection mode. For example:
+With no Album/Track selector, the runner defaults to automatic unscanned mode and implies `--import`. It selects only Tracks with no Enrichment row in Track ID order, using only the current Preferred Media File. Existing rows are skipped even when their source is stale or the scanner's cached hash is null. Automatic mode requires imports and rejects `--force`. `--no-auto-scan` without an explicit selector exits without initializing Essentia. The batch pass is not repeated on a schedule; the container service invokes it once per container start.
+
+For an explicit run, use an existing Album/Track page URL or a read-only SQLite query to choose IDs. For example:
 
 ```bash
 sqlite3 -readonly /path/to/data/app.db \
@@ -112,6 +130,19 @@ The app and runner must refer to the same Library database and the same underlyi
 ## Exact run commands
 
 Run from the repository root. Replace the example paths and IDs with the explicitly selected real values.
+
+### Automatic unscanned backfill (default)
+
+```bash
+"$SETUP_ROOT/venv/bin/python" scripts/essentia_batch.py \
+  --database /path/to/data/app.db \
+  --music-dir /path/to/music \
+  --output-dir /path/to/enrichment-output \
+  --models-dir "$SETUP_ROOT/models" \
+  --base-url http://127.0.0.1:8888
+```
+
+No selector and no `--import` flag are required in this mode: automatic unscanned selection implies import. The command performs one pass and exits; it does not watch for later files.
 
 ### Analyze one Album (no network)
 
@@ -151,7 +182,7 @@ Start the app separately with its normal configuration, then rerun the **same se
   --import --base-url http://127.0.0.1:8080
 ```
 
-For explicit Tracks, use the same `--track-id` arguments as above. A sidecar analyzed by the previous offline command is reused, so adding `--import` does not repeat inference. Each request body has exactly two top-level keys, `media_file_id` and `sidecar`. The following is abbreviated; `sidecar` is the complete generated object, not a filename or wrapper:
+For explicit Tracks, use the same `--track-id` arguments as above. A sidecar analyzed by the previous offline command is reused, so adding `--import` does not repeat inference. Each explicit request body has exactly two top-level keys, `media_file_id` and `sidecar`. Automatic startup requests additionally include `require_absent: true` for the transactional no-overwrite check. The following is abbreviated; `sidecar` is the complete generated object, not a filename or wrapper:
 
 ```json
 {

@@ -44,6 +44,10 @@ fn allowed_model_hash(role: &str, default: &str) -> String {
 pub struct ImportRequest {
     pub media_file_id: i64,
     pub sidecar: Value,
+    /// Automatic startup passes use this to avoid overwriting an Enrichment
+    /// row committed by another importer while analysis was running.
+    #[serde(default)]
+    pub require_absent: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -58,13 +62,14 @@ pub struct ImportSummary {
 #[derive(Debug)]
 pub enum ImportError {
     Invalid(String),
+    AlreadyPresent(String),
     Internal(anyhow::Error),
 }
 
 impl Display for ImportError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Invalid(message) => formatter.write_str(message),
+            Self::Invalid(message) | Self::AlreadyPresent(message) => formatter.write_str(message),
             Self::Internal(error) => write!(formatter, "{error:#}"),
         }
     }
@@ -73,7 +78,7 @@ impl Display for ImportError {
 impl std::error::Error for ImportError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Invalid(_) => None,
+            Self::Invalid(_) | Self::AlreadyPresent(_) => None,
             Self::Internal(error) => Some(error.as_ref()),
         }
     }
@@ -213,6 +218,20 @@ pub async fn import_sidecar(
             return Err(invalid(
                 "Media File is no longer the unchanged preferred source for this Track".to_string(),
             ));
+        }
+    }
+
+    if request.require_absent {
+        let existing =
+            sqlx::query_scalar::<_, i64>("SELECT 1 FROM track_enrichment WHERE track_id = ?")
+                .bind(track_id)
+                .fetch_optional(&mut *transaction)
+                .await
+                .map_err(|error| internal(error, "failed to recheck existing Track enrichment"))?;
+        if existing.is_some() {
+            return Err(ImportError::AlreadyPresent(format!(
+                "Track {track_id} already has Enrichment; automatic import will not replace it"
+            )));
         }
     }
 
