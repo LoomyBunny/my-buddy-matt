@@ -21,7 +21,7 @@ pub use refill::{
 pub(crate) use worker::mark_scan_started_tx;
 pub use worker::{mark_scan_failed, mark_scan_started, process_after_scan};
 
-pub const RANKER_VERSION: &str = "local-up-next-v2";
+pub const RANKER_VERSION: &str = "local-up-next-v3";
 pub(super) const RUN_COLUMNS: &str = "id, user_id, scanner_generation, ranker_version, \
      input_fingerprint, input_revision, ranking_date, weights_fingerprint, \
      candidate_limit, batch_size, status, total_tracks, scored_tracks, \
@@ -362,7 +362,7 @@ pub async fn get_prepared_up_next(
     let (refill_run_id, refill_after_position) = if status == "ready" {
         let list = list.as_ref().expect("a ready list has persistent state");
         let after_position =
-            load_refill_after_position_tx(&mut tx, user_id, anchor_track_id, list.run_id).await?;
+            load_refill_after_position_tx(&mut tx, user_id, anchor_track_id).await?;
         (Some(list.run_id), Some(after_position))
     } else {
         (None, None)
@@ -391,21 +391,21 @@ async fn load_refill_after_position_tx(
     tx: &mut Transaction<'_, Sqlite>,
     user_id: i64,
     anchor_track_id: i64,
-    run_id: i64,
 ) -> Result<i64> {
+    // v3 cursors are positions in the anchor's own prepared list, which is a
+    // prefix of its anchor-aware total order (genuine shared-genre matches
+    // first, then neutral global-order backfill). Run compatibility is
+    // checked separately, so an older run's list is never reinterpreted.
     let position = sqlx::query_scalar::<_, Option<i64>>(
-        "SELECT MAX(o.position) FROM up_next_candidates c \
-         JOIN up_next_base_order o \
-           ON o.run_id = ? AND o.track_id = c.candidate_track_id \
-         WHERE c.user_id = ? AND c.anchor_track_id = ?",
+        "SELECT MAX(position) FROM up_next_candidates \
+         WHERE user_id = ? AND anchor_track_id = ?",
     )
-    .bind(run_id)
     .bind(user_id)
     .bind(anchor_track_id)
     .fetch_one(&mut **tx)
     .await
     .context("failed to load prepared Up Next refill cursor")?;
-    // -1 is the exclusive cursor before global position zero. It is valid for
+    // -1 is the exclusive cursor before list position zero. It is valid for
     // a ready empty list, whose exhaustion still makes exactly one local read.
     Ok(position.unwrap_or(-1))
 }
@@ -439,6 +439,19 @@ async fn load_candidates_tx(
     user_id: i64,
     anchor_track_id: i64,
 ) -> Result<Vec<PlayableTrack>> {
+    load_candidate_range_tx(tx, user_id, anchor_track_id, -1, i64::MAX).await
+}
+
+/// Read stored list rows in the exclusive/inclusive storage-position range
+/// `(after_position, through_position]`. List positions are indices into the
+/// anchor's v3 total order, so a range read never re-ranks anything.
+pub(super) async fn load_candidate_range_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    user_id: i64,
+    anchor_track_id: i64,
+    after_position: i64,
+    through_position: i64,
+) -> Result<Vec<PlayableTrack>> {
     let rows = sqlx::query_as::<_, CandidateRow>(
         "SELECT c.position, c.candidate_track_id, c.score, t.title, t.album_id, \
                 a.title AS album_title, album_artist.name AS album_artist_name, \
@@ -452,47 +465,16 @@ async fn load_candidates_tx(
          LEFT JOIN track_artists ta ON ta.track_id = t.id \
          LEFT JOIN artists artist ON artist.id = ta.artist_id \
          WHERE c.user_id = ? AND c.anchor_track_id = ? \
+           AND c.position > ? AND c.position <= ? \
          ORDER BY c.position, ta.position, artist.name",
     )
     .bind(user_id)
     .bind(anchor_track_id)
-    .fetch_all(&mut **tx)
-    .await
-    .context("failed to read prepared Up Next candidates")?;
-    let mut candidates = build_candidates(rows);
-    corrections::apply_to_playable_tracks_tx(tx, user_id, &mut candidates).await?;
-    Ok(candidates)
-}
-
-async fn load_base_order_candidates_tx(
-    tx: &mut Transaction<'_, Sqlite>,
-    user_id: i64,
-    run_id: i64,
-    after_position: i64,
-    through_position: i64,
-) -> Result<Vec<PlayableTrack>> {
-    let rows = sqlx::query_as::<_, CandidateRow>(
-        "SELECT o.position, o.track_id AS candidate_track_id, o.base_score AS score, \
-                t.title, t.album_id, a.title AS album_title, \
-                album_artist.name AS album_artist_name, t.duration_ms, \
-                artist.name AS artist_name \
-         FROM up_next_base_order o \
-         JOIN tracks t ON t.id = o.track_id \
-         JOIN media_files preferred \
-           ON preferred.id = t.preferred_media_file_id AND preferred.track_id = t.id \
-         JOIN albums a ON a.id = t.album_id \
-         JOIN artists album_artist ON album_artist.id = a.album_artist_id \
-         LEFT JOIN track_artists ta ON ta.track_id = t.id \
-         LEFT JOIN artists artist ON artist.id = ta.artist_id \
-         WHERE o.run_id = ? AND o.position > ? AND o.position <= ? \
-         ORDER BY o.position, ta.position, artist.name",
-    )
-    .bind(run_id)
     .bind(after_position)
     .bind(through_position)
     .fetch_all(&mut **tx)
     .await
-    .context("failed to read refilled Up Next candidates")?;
+    .context("failed to read prepared Up Next candidates")?;
     let mut candidates = build_candidates(rows);
     corrections::apply_to_playable_tracks_tx(tx, user_id, &mut candidates).await?;
     Ok(candidates)

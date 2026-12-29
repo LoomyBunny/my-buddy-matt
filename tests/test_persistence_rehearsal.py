@@ -120,7 +120,7 @@ class RehearsalGuardrailTest(unittest.TestCase):
             "candidates": [{"id": 2}, {"id": 3}],
             "provenance": {
                 "scanner_generation": "scanner",
-                "ranker_version": "local-up-next-v2",
+                "ranker_version": "local-up-next-v3",
                 "ranking_date": "2026-12-28",
                 "input_fingerprint": "fingerprint",
                 "input_revision": 5,

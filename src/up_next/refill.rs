@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{Display, Formatter};
 use std::sync::Arc;
 
@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::{Sqlite, SqlitePool, Transaction};
 
 use super::{
-    ListRow, RANKER_VERSION, load_base_order_candidates_tx, load_current_run_tx, provenance,
+    ListRow, RANKER_VERSION, load_candidate_range_tx, load_current_run_tx, provenance,
     weights_fingerprint,
 };
 use crate::db::HOST_ROLE;
@@ -44,7 +44,9 @@ pub struct RefillRequest {
     pub anchor_track_id: i64,
     /// Immutable prepared run captured by the Session's initial ready read.
     pub run_id: i64,
-    /// Exclusive global base-order position captured by that same read.
+    /// Exclusive prepared-list position captured by that same read. v3 list
+    /// positions index the anchor's own total order (genuine shared-genre
+    /// matches first, then neutral global-order backfill).
     pub after_position: i64,
     /// Every Track already in the client-held Session, in Queue order.
     #[serde(default)]
@@ -70,7 +72,7 @@ pub struct RefillResponse {
     pub next_position: i64,
     pub prepared_count: usize,
     pub reused_count: usize,
-    /// True when the local base order has no rows beyond this refill batch.
+    /// True when the anchor's total order has no rows beyond this refill batch.
     pub exhausted: bool,
 }
 
@@ -201,13 +203,10 @@ async fn validate_exhaustion_tx(
 
     let cursor_exists = sqlx::query_scalar::<_, i64>(
         "SELECT EXISTS( \
-           SELECT 1 FROM up_next_candidates c \
-           JOIN up_next_base_order o \
-             ON o.run_id = ? AND o.track_id = c.candidate_track_id \
-           WHERE c.user_id = ? AND c.anchor_track_id = ? AND o.position = ?\
+           SELECT 1 FROM up_next_candidates \
+           WHERE user_id = ? AND anchor_track_id = ? AND position = ?\
          )",
     )
-    .bind(request.run_id)
     .bind(user_id)
     .bind(request.anchor_track_id)
     .bind(request.after_position)
@@ -224,13 +223,10 @@ async fn validate_exhaustion_tx(
     // this also keeps an identical retry valid after another Session appends work.
     // Queue membership itself is not independent evidence of media consumption.
     let consumed = sqlx::query_as::<_, (i64,)>(
-        "SELECT c.candidate_track_id FROM up_next_candidates c \
-         JOIN up_next_base_order o \
-           ON o.run_id = ? AND o.track_id = c.candidate_track_id \
-         WHERE c.user_id = ? AND c.anchor_track_id = ? AND o.position <= ? \
-         ORDER BY o.position",
+        "SELECT candidate_track_id FROM up_next_candidates \
+         WHERE user_id = ? AND anchor_track_id = ? AND position <= ? \
+         ORDER BY position",
     )
-    .bind(request.run_id)
     .bind(user_id)
     .bind(request.anchor_track_id)
     .bind(request.after_position)
@@ -246,6 +242,101 @@ async fn validate_exhaustion_tx(
         ));
     }
     Ok(())
+}
+
+#[derive(Debug)]
+struct TotalOrderRow {
+    track_id: i64,
+    score: f64,
+}
+
+/// Recompute the bounded prefix of the anchor's v3 total order needed to
+/// serve one refill (#31). The total order is genuine shared-genre matches
+/// first (base_score DESC, Track ID ASC), then neutral global-order backfill;
+/// stored list positions are indices into it, so recomputation is
+/// deterministic and identical retries append nothing.
+///
+/// Reads stay bounded by `needed` (stored list length + candidate limit):
+/// per-genre prefixes of length `needed + 1` are exact for the merged prefix
+/// — the anchor can occupy at most one prefix position per genre, and a Track
+/// beyond that position in every shared genre already has at least `needed`
+/// non-anchor genuine matches ahead of it. When the genuine set is shorter
+/// than `needed` it is complete, so the backfill scan skips only those Track
+/// IDs plus the anchor. An anchor with no known genre has an empty genuine
+/// set, which reproduces the documented global-prefix fallback.
+async fn load_total_order_prefix_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    run_id: i64,
+    anchor_track_id: i64,
+    needed: usize,
+    scan_batch_size: usize,
+) -> Result<Vec<TotalOrderRow>, RefillError> {
+    let genre_prefix = needed
+        .checked_add(1)
+        .ok_or_else(|| RefillError::Internal(anyhow!("prepared Up Next refill cursor overflow")))?;
+    let genuine_rows = sqlx::query_as::<_, (i64, f64)>(
+        "SELECT g.track_id, g.base_score \
+         FROM up_next_track_genres ag \
+         JOIN up_next_genre_order g \
+           ON g.run_id = ag.run_id AND g.normalized_value = ag.normalized_value \
+          AND g.position < ? \
+         WHERE ag.run_id = ? AND ag.track_id = ? AND g.track_id <> ?",
+    )
+    .bind(genre_prefix as i64)
+    .bind(run_id)
+    .bind(anchor_track_id)
+    .bind(anchor_track_id)
+    .fetch_all(&mut **tx)
+    .await
+    .context("failed to load refill genuine matches")?;
+    let mut genuine: BTreeMap<i64, f64> = BTreeMap::new();
+    for (track_id, score) in genuine_rows {
+        genuine.insert(track_id, score);
+    }
+    let mut rows: Vec<TotalOrderRow> = genuine
+        .into_iter()
+        .map(|(track_id, score)| TotalOrderRow { track_id, score })
+        .collect();
+    rows.sort_by(|left, right| {
+        right
+            .score
+            .total_cmp(&left.score)
+            .then_with(|| left.track_id.cmp(&right.track_id))
+    });
+    rows.truncate(needed);
+
+    if rows.len() < needed {
+        let genuine_ids: BTreeSet<i64> = rows.iter().map(|row| row.track_id).collect();
+        let mut remaining = needed - rows.len();
+        let mut cursor = -1i64;
+        while remaining > 0 {
+            let batch = sqlx::query_as::<_, (i64, i64, f64)>(
+                "SELECT position, track_id, base_score FROM up_next_base_order \
+                 WHERE run_id = ? AND position > ? ORDER BY position LIMIT ?",
+            )
+            .bind(run_id)
+            .bind(cursor)
+            .bind(scan_batch_size as i64)
+            .fetch_all(&mut **tx)
+            .await
+            .context("failed to scan refill backfill order")?;
+            if batch.is_empty() {
+                break;
+            }
+            cursor = batch.last().expect("nonempty batch").0;
+            for (_, track_id, score) in batch {
+                if track_id == anchor_track_id || genuine_ids.contains(&track_id) {
+                    continue;
+                }
+                rows.push(TotalOrderRow { track_id, score });
+                remaining -= 1;
+                if remaining == 0 {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(rows)
 }
 
 /// Prepare one bounded continuation of an existing local prepared list.
@@ -336,38 +427,45 @@ pub async fn prepare_refill(
     let candidate_limit = usize::try_from(run.candidate_limit).map_err(|_| {
         RefillError::Internal(anyhow!("prepared Up Next candidate limit is not supported"))
     })?;
-    let mut batch = sqlx::query_as::<_, (i64, i64, f64)>(
-        "SELECT position, track_id, base_score FROM up_next_base_order \
-         WHERE run_id = ? AND position > ? AND track_id <> ? \
-         ORDER BY position LIMIT ?",
+    // Rows needed from the start of the total order to serve this cursor,
+    // plus one extra row to detect exhaustion. The cursor is validated above
+    // against stored list positions, so this stays bounded by list length.
+    let skip = usize::try_from(request.after_position + 1).map_err(|_| {
+        RefillError::Internal(anyhow!("prepared Up Next refill cursor is not supported"))
+    })?;
+    let prefix_needed = skip
+        .checked_add(query_limit as usize)
+        .ok_or_else(|| RefillError::Internal(anyhow!("prepared Up Next refill cursor overflow")))?;
+    let scan_batch_size = usize::try_from(run.batch_size).map_err(|_| {
+        RefillError::Internal(anyhow!("prepared Up Next batch size is not supported"))
+    })?;
+    let total_prefix = load_total_order_prefix_tx(
+        &mut tx,
+        run.id,
+        request.anchor_track_id,
+        prefix_needed,
+        scan_batch_size,
     )
-    .bind(run.id)
-    .bind(request.after_position)
-    .bind(request.anchor_track_id)
-    .bind(query_limit)
-    .fetch_all(&mut *tx)
-    .await
-    .context("failed to load the next local Up Next base-order batch")?;
-    let has_more = batch.len() > candidate_limit;
-    batch.truncate(candidate_limit);
-    let next_position = batch
-        .last()
-        .map_or(request.after_position, |candidate| candidate.0);
-
-    let max_storage_position = sqlx::query_scalar::<_, Option<i64>>(
-        "SELECT MAX(position) FROM up_next_candidates \
-         WHERE user_id = ? AND anchor_track_id = ?",
-    )
-    .bind(user_id)
-    .bind(request.anchor_track_id)
-    .fetch_one(&mut *tx)
     .await?;
-    let mut storage_position = max_storage_position
-        .unwrap_or(-1)
-        .checked_add(1)
-        .ok_or_else(|| RefillError::Internal(anyhow!("prepared candidate position overflow")))?;
+    let batch_all: Vec<TotalOrderRow> = total_prefix
+        .into_iter()
+        .skip(skip)
+        .take(query_limit as usize)
+        .collect();
+    let has_more = batch_all.len() > candidate_limit;
+    let batch: Vec<TotalOrderRow> = batch_all.into_iter().take(candidate_limit).collect();
+    // List positions are total-order indices, so appends continue exactly
+    // after the cursor and never reorder existing rows.
+    let next_position = request.after_position + batch.len() as i64;
+
     let mut prepared_count = 0usize;
-    for (_, track_id, score) in &batch {
+    for (offset, row) in batch.iter().enumerate() {
+        let position = request
+            .after_position
+            .checked_add(1 + offset as i64)
+            .ok_or_else(|| {
+                RefillError::Internal(anyhow!("prepared candidate position overflow"))
+            })?;
         let inserted = sqlx::query(
             "INSERT INTO up_next_candidates (\
                 user_id, anchor_track_id, position, candidate_track_id, score\
@@ -375,15 +473,12 @@ pub async fn prepare_refill(
         )
         .bind(user_id)
         .bind(request.anchor_track_id)
-        .bind(storage_position)
-        .bind(track_id)
-        .bind(score)
+        .bind(position)
+        .bind(row.track_id)
+        .bind(row.score)
         .execute(&mut *tx)
         .await?;
         prepared_count += inserted.rows_affected() as usize;
-        storage_position = storage_position.checked_add(1).ok_or_else(|| {
-            RefillError::Internal(anyhow!("prepared candidate position overflow"))
-        })?;
     }
 
     let mut prepared_at = list.prepared_at;
@@ -406,10 +501,10 @@ pub async fn prepare_refill(
         .await?;
     }
 
-    let candidates = load_base_order_candidates_tx(
+    let candidates = load_candidate_range_tx(
         &mut tx,
         user_id,
-        run.id,
+        request.anchor_track_id,
         request.after_position,
         next_position,
     )

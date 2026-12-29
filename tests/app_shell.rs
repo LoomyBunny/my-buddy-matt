@@ -4880,7 +4880,7 @@ async fn prepared_up_next_is_deterministic_ordered_and_duplicate_free() {
     let prepared: serde_json::Value = serde_json::from_str(&response.body).unwrap();
     assert_eq!(prepared["status"], "ready");
     assert_eq!(prepared["anchor_track_id"], anchor);
-    assert_eq!(prepared["provenance"]["ranker_version"], "local-up-next-v2");
+    assert_eq!(prepared["provenance"]["ranker_version"], "local-up-next-v3");
     assert!(
         prepared["provenance"]["scanner_generation"]
             .as_str()
@@ -6114,7 +6114,7 @@ fn prepared_up_next_processes_production_scale_library_in_bounded_batches() {
     assert_eq!(status["batch_size"], 256);
     assert_eq!(status["candidate_limit"], 25);
     assert_eq!(status["order_ready"], true);
-    assert_eq!(status["ranker_version"], "local-up-next-v2");
+    assert_eq!(status["ranker_version"], "local-up-next-v3");
 
     let library = app.get("/library/fragment");
     assert!(

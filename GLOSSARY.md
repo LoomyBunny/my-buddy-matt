@@ -101,7 +101,7 @@ Auto-played **Tracks** sharing normalized **Metadata** genre with the **Track** 
 _Avoid_: Endless radio, sonic radio
 
 **Prepared Up Next List**:
-A bounded, persistent snapshot of **Up Next** candidates for one anchor **Track**, with scanner-generation and ranking-input provenance. Exhaustion refills append bounded continuations to the same snapshot. It is distinct from the active **Playback Queue** and may be ready, pending, unavailable, or stale.
+A bounded, persistent snapshot of **Up Next** candidates for one anchor **Track**, with scanner-generation and ranking-input provenance. Candidates sharing an **Effective Metadata** genre with the anchor lead the list; remaining slots are neutral global-order backfill, and an anchor with no known genre keeps the global-prefix fallback. Exhaustion refills append bounded continuations to the same snapshot. It is distinct from the active **Playback Queue** and may be ready, pending, unavailable, or stale.
 _Avoid_: Saved Mix, server-held Session Queue
 
 **Track Playback**:

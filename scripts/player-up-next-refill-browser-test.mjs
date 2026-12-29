@@ -341,17 +341,23 @@ async function makeRefillResponse(record) {
   const match = record.path.match(REFILL_PATH);
   assert.ok(match, record.path);
   const request = JSON.parse(record.body);
+  // v3 contract: after_position indexes the anchor's prepared-list total
+  // order, and next_position is a list position too. Every fixture Track
+  // shares one genre, so that total order is the global base order minus the
+  // anchor; genuine matches and backfill therefore coincide with it here.
   const rows = await queryDatabase(`
     SELECT o.position, o.track_id, o.base_score, t.title, t.duration_ms, a.title
     FROM up_next_base_order o
     JOIN tracks t ON t.id = o.track_id
     JOIN albums a ON a.id = t.album_id
-    WHERE o.run_id = ? AND o.position > ? AND o.track_id <> ?
-    ORDER BY o.position LIMIT 3
-  `, [request.run_id, request.after_position, request.anchor_track_id]);
-  const batch = rows.slice(0, 2);
+    WHERE o.run_id = ? AND o.track_id <> ?
+    ORDER BY o.position
+  `, [request.run_id, request.anchor_track_id]);
+  const start = Number(request.after_position) + 1;
+  const batch = rows.slice(start, start + 3);
+  const delivered = batch.slice(0, 2);
   const excluded = new Set(request.exclude_track_ids.map(Number));
-  const candidates = batch
+  const candidates = delivered
     .filter((row) => !excluded.has(Number(row[1])))
     .map((row) => ({
       id: Number(row[1]),
@@ -393,10 +399,10 @@ async function makeRefillResponse(record) {
     provenance,
     current_provenance: { ...provenance, input_revision: Number(row[6]), prepared_at: null },
     after_position: Number(request.after_position),
-    next_position: batch.length > 0 ? Number(batch.at(-1)[0]) : Number(request.after_position),
-    prepared_count: batch.length,
+    next_position: Number(request.after_position) + delivered.length,
+    prepared_count: delivered.length,
     reused_count: 0,
-    exhausted: rows.length <= 2,
+    exhausted: batch.length <= 2,
   };
 }
 
