@@ -99,6 +99,7 @@ scanned fixture Libraries and disposable databases under `/tmp/opencode`:
 
 ```sh
 cargo test --locked --test up_next_refill
+cargo test --locked --test app_shell genre_continuation_
 ```
 
 The prepared-Up-Next acceptance test also builds the documented production shape
@@ -118,6 +119,7 @@ fixture-derived Ogg audio. It uses no npm packages:
 
 ```sh
 cargo build --locked
+node scripts/player-album-advance-browser-test.mjs
 node scripts/player-up-next-browser-test.mjs
 node scripts/player-up-next-refill-browser-test.mjs
 UP_NEXT_REFILL_REAL_ROUTE=1 node scripts/player-up-next-refill-browser-test.mjs
@@ -125,6 +127,13 @@ node scripts/player-status-browser-test.mjs
 node scripts/player-full-listen-browser-test.mjs
 ```
 
+The Album-advance suite selects the middle of three Album Tracks and verifies the
+selected-to-end Queue, automatic next-Track playback, same-Session normalized-
+metadata-genre continuation after the Album boundary, prefetch, clean exhaustion
+without prepared Up Next, and unchanged Track-detail selection. A separate
+52-start scenario proves actual rolling 50-Track eviction and subsequent reuse,
+including fresh Track Playback IDs and exact exclusion payloads. Its fixtures
+also prove that different-genre Tracks are not matched.
 The prepared-Up-Next suite uses a local observing proxy to prove synchronous
 selected-Track playback, real prepared Queue ordering/filtering for every
 player control, immediate missing/stale fallback, no click-path ranking, and
@@ -142,9 +151,11 @@ exhaustion, and Session lifetime boundaries.
 Set `BIN`, `FIREFOX` (an absolute executable path), `GECKODRIVER`, or `FFMPEG`
 to override the default tool locations.
 
-See [Persistence and deployment](docs/persistence-deployment.md) for the required
-named-volume, backup, migration, verification, restore, and rollback gate,
-including Metadata Corrections and prepared Up Next refill continuations.
+See [Persistence and deployment](docs/persistence-deployment.md) for the standard
+direct development-update procedure and its short, direct verification checks.
+The long persistence rehearsal is optional only for explicitly approved high-risk
+schema/persistence changes. Checks over 10 seconds require maintainer approval
+and a large, direct impact; they are not routine deployment gates.
 
 See [Container build caching](docs/container-builds.md) for fast incremental
 Docker builds, optional BuildKit cache mounts, and the repeatable cache

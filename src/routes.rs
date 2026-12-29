@@ -19,6 +19,7 @@ use tokio_util::io::ReaderStream;
 use crate::db::HOST_ROLE;
 use crate::enrichment;
 use crate::feedback;
+use crate::genre_continuation;
 use crate::library::{ScanCoordinator, ScanOptions};
 use crate::metadata_coverage::corrections;
 use crate::mixes::{self, MixCache, MixKind, MixWeights};
@@ -147,6 +148,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/up-next/status", get(up_next_status))
         .route("/api/tracks/:id/up-next", get(prepared_up_next))
         .route(
+            "/api/tracks/:id/genre-continuation",
+            post(genre_continuation::continuation_handler),
+        )
+        .route(
             "/api/playback-sessions/:session_id/up-next/refill",
             post(up_next::refill_handler),
         )
@@ -224,7 +229,6 @@ struct ArtistRow {
 #[derive(Template)]
 #[template(path = "library.html")]
 struct LibraryTemplate<'a> {
-    host_name: &'a str,
     music_dir: &'a str,
     htmx: bool,
     scan_state: &'a str,
@@ -269,8 +273,7 @@ struct AlbumSummary {
 
 #[derive(Template)]
 #[template(path = "artist_albums.html")]
-struct ArtistAlbumsTemplate<'a> {
-    host_name: &'a str,
+struct ArtistAlbumsTemplate {
     htmx: bool,
     artist: ArtistBasic,
     artist_placeholder_svg: String,
@@ -324,8 +327,7 @@ struct MixPreview {
 
 #[derive(Template)]
 #[template(path = "dashboard.html")]
-struct DashboardTemplate<'a> {
-    host_name: &'a str,
+struct DashboardTemplate {
     htmx: bool,
     recent: Vec<playback::PlaybackSessionResponse>,
     mix_previews: Vec<MixPreview>,
@@ -334,24 +336,21 @@ struct DashboardTemplate<'a> {
 
 #[derive(Template)]
 #[template(path = "artists.html")]
-struct ArtistsPageTemplate<'a> {
-    host_name: &'a str,
+struct ArtistsPageTemplate {
     htmx: bool,
     artists: Vec<ArtistCard>,
 }
 
 #[derive(Template)]
 #[template(path = "albums.html")]
-struct AlbumsPageTemplate<'a> {
-    host_name: &'a str,
+struct AlbumsPageTemplate {
     htmx: bool,
     albums: Vec<AlbumSummary>,
 }
 
 #[derive(Template)]
 #[template(path = "album_tracks.html")]
-struct AlbumTracksTemplate<'a> {
-    host_name: &'a str,
+struct AlbumTracksTemplate {
     htmx: bool,
     album_id: i64,
     album: AlbumHeader,
@@ -392,8 +391,7 @@ struct MediaFileView {
 
 #[derive(Template)]
 #[template(path = "track.html")]
-struct TrackTemplate<'a> {
-    host_name: &'a str,
+struct TrackTemplate {
     htmx: bool,
     track: TrackDetailRow,
     album_placeholder_svg: String,
@@ -515,7 +513,6 @@ async fn dashboard_page(
             .artists_for_day(&library_data.artists, host.id, &day);
 
     let template = DashboardTemplate {
-        host_name: &host.display_name,
         htmx: is_htmx(&headers),
         recent,
         mix_previews,
@@ -528,12 +525,10 @@ async fn artists_page(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Result<Html<String>, Response> {
-    let host = load_host(&state.pool).await?;
     let data = load_library_data(&state.pool).await?;
     let artists: Vec<ArtistCard> = data.artists.iter().map(artist_card).collect();
 
     let template = ArtistsPageTemplate {
-        host_name: &host.display_name,
         htmx: is_htmx(&headers),
         artists,
     };
@@ -544,8 +539,6 @@ async fn albums_page(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Result<Html<String>, Response> {
-    let host = load_host(&state.pool).await?;
-
     // Albums need a destination for the sidebar, but album-grid thumbnails
     // and search are explicitly deferred by issue #12.
     let albums = sqlx::query_as::<_, AlbumSummary>(
@@ -565,7 +558,6 @@ async fn albums_page(
     .map_err(|error| internal_error(error, "failed to load Albums"))?;
 
     let template = AlbumsPageTemplate {
-        host_name: &host.display_name,
         htmx: is_htmx(&headers),
         albums,
     };
@@ -576,7 +568,6 @@ async fn library_page(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Result<Html<String>, Response> {
-    let host = load_host(&state.pool).await?;
     let data = load_library_data(&state.pool).await?;
     let music_dir = state.music_dir.display().to_string();
     let LibraryData {
@@ -587,7 +578,6 @@ async fn library_page(
         scan_state,
     } = data;
     let template = LibraryTemplate {
-        host_name: &host.display_name,
         music_dir: &music_dir,
         htmx: is_htmx(&headers),
         scan_state: &scan_state,
@@ -753,7 +743,6 @@ async fn artist_page(
     Path(id): Path<i64>,
     headers: HeaderMap,
 ) -> Result<Html<String>, Response> {
-    let host = load_host(&state.pool).await?;
     let artist = sqlx::query_as::<_, ArtistBasic>(
         "SELECT ar.id, ar.name FROM artists ar \
          WHERE ar.id = ? AND ( \
@@ -798,7 +787,6 @@ async fn artist_page(
 
     let artist_placeholder_svg = Placeholder::from_name(&artist.name).svg();
     let template = ArtistAlbumsTemplate {
-        host_name: &host.display_name,
         htmx: is_htmx(&headers),
         artist,
         artist_placeholder_svg,
@@ -812,7 +800,6 @@ async fn album_page(
     Path(id): Path<i64>,
     headers: HeaderMap,
 ) -> Result<Html<String>, Response> {
-    let host = load_host(&state.pool).await?;
     let album = sqlx::query_as::<_, AlbumHeader>(
         "SELECT a.title, ar.id AS album_artist_id, ar.name AS album_artist_name \
          FROM albums a JOIN artists ar ON ar.id = a.album_artist_id \
@@ -877,7 +864,6 @@ async fn album_page(
 
     let album_placeholder_svg = Placeholder::from_name(&album.title).svg();
     let template = AlbumTracksTemplate {
-        host_name: &host.display_name,
         htmx: is_htmx(&headers),
         album_id: id,
         album,
@@ -889,8 +875,7 @@ async fn album_page(
 
 #[derive(Template)]
 #[template(path = "musicbrainz_album.html")]
-struct AlbumMusicBrainzTemplate<'a> {
-    host_name: &'a str,
+struct AlbumMusicBrainzTemplate {
     htmx: bool,
     album_id: i64,
     album: AlbumHeader,
@@ -902,8 +887,7 @@ struct AlbumMusicBrainzTemplate<'a> {
 
 #[derive(Template)]
 #[template(path = "credits.html")]
-struct CreditsTemplate<'a> {
-    host_name: &'a str,
+struct CreditsTemplate {
     htmx: bool,
 }
 
@@ -967,7 +951,6 @@ async fn render_album_musicbrainz_page(
         .await
         .map_err(musicbrainz_error_response)?;
     render_template(&AlbumMusicBrainzTemplate {
-        host_name: &host.display_name,
         htmx: is_htmx(headers),
         album_id,
         album,
@@ -1142,13 +1125,8 @@ async fn cache_album_musicbrainz_supplementary(
         Some("Supplementary raw response cached with CC BY-NC-SA 3.0 provenance; its fields remain unused and undisplayed.".into())).await
 }
 
-async fn credits_page(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-) -> Result<Html<String>, Response> {
-    let host = load_host(&state.pool).await?;
+async fn credits_page(headers: HeaderMap) -> Result<Html<String>, Response> {
     render_template(&CreditsTemplate {
-        host_name: &host.display_name,
         htmx: is_htmx(&headers),
     })
 }
@@ -1277,7 +1255,6 @@ async fn track_page(
     Path(id): Path<i64>,
     headers: HeaderMap,
 ) -> Result<Html<String>, Response> {
-    let host = load_host(&state.pool).await?;
     let track = sqlx::query_as::<_, TrackDetailRow>(
         "SELECT t.id, t.title, t.preferred_media_file_id, t.album_id, a.title AS album_title, \
                 ar.id AS album_artist_id, ar.name AS album_artist_name, \
@@ -1335,7 +1312,6 @@ async fn track_page(
         .join(", ");
     let album_placeholder_svg = Placeholder::from_name(&track.album_title).svg();
     let template = TrackTemplate {
-        host_name: &host.display_name,
         htmx: is_htmx(&headers),
         track,
         album_placeholder_svg,
@@ -1745,8 +1721,7 @@ struct MixPageQuery {
 
 #[derive(Template)]
 #[template(path = "mixes.html")]
-struct MixesTemplate<'a> {
-    host_name: &'a str,
+struct MixesTemplate {
     htmx: bool,
     candidates: Vec<mixes::MixCandidate>,
     recent: Vec<playback::PlaybackSessionResponse>,
@@ -1755,8 +1730,7 @@ struct MixesTemplate<'a> {
 
 #[derive(Template)]
 #[template(path = "mix_detail.html")]
-struct MixDetailTemplate<'a> {
-    host_name: &'a str,
+struct MixDetailTemplate {
     htmx: bool,
     mix: mixes::SavedMix,
 }
@@ -1769,8 +1743,7 @@ struct RecentPagination {
 
 #[derive(Template)]
 #[template(path = "recent.html")]
-struct RecentTemplate<'a> {
-    host_name: &'a str,
+struct RecentTemplate {
     htmx: bool,
     recent: Vec<playback::PlaybackSessionResponse>,
     pagination: RecentPagination,
@@ -1802,7 +1775,6 @@ async fn mixes_page(
         .map_err(playback::error_response)?
         .sessions;
     let template = MixesTemplate {
-        host_name: &host.display_name,
         htmx: is_htmx(&headers),
         candidates,
         recent,
@@ -1849,7 +1821,6 @@ async fn mix_detail_page(
         .map_err(mix_error_response)?
         .ok_or_else(not_found)?;
     let template = MixDetailTemplate {
-        host_name: &host.display_name,
         htmx: is_htmx(&headers),
         mix,
     };
@@ -1880,7 +1851,6 @@ async fn recent_page(
         next_url,
     };
     let template = RecentTemplate {
-        host_name: &host.display_name,
         htmx: is_htmx(&headers),
         recent: page.sessions,
         pagination,

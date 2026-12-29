@@ -1,8 +1,11 @@
 # Persistent volume, upgrade, backup, and rollback runbook
 
-This is the deployment gate for issue #23. It preserves the app-owned SQLite
-database and all processing state across container replacement. It does not
-change the schema or application behavior.
+This runbook preserves the app-owned SQLite database and processing state across
+container replacement. **Routine development updates use direct in-place
+container replacement and short, direct checks.** The long
+`scripts/persistence_rehearsal.py` drill is not part of the standard procedure;
+it is an optional diagnostic for explicitly approved, high-risk schema or
+persistence changes with a large, direct impact.
 
 ## Non-negotiable safety rules
 
@@ -33,6 +36,11 @@ change the schema or application behavior.
 - Checksums detect accidental corruption; they are not a signature or proof of
   who created a backup. Keep backups on separate storage with appropriate access
   controls and retain more than one generation.
+- Routine verification checks should each finish within **10 seconds** and
+  exercise direct behavior. A longer check requires explicit maintainer approval
+  and a large, direct user or data impact; indirect or duplicative coverage does
+  not justify its runtime. An application's normal startup scan is not a test
+  gate and need not be awaited during a routine development update.
 
 ## State covered
 
@@ -157,7 +165,10 @@ Never point an older binary directly at the upgraded database and call that a
 rollback. Restoring the pre-update DB and then starting the old binary is one
 atomic compatibility decision. Historical migrations 0005 and 0007 had explicit
 legacy rebuild/removal behavior, so arbitrary ancient backups are not covered by
-a current rehearsal; rehearse the exact old-binary/backup/candidate pair.
+a current rehearsal. High-risk changes that require rollback proof must rehearse
+the exact old-binary/backup/candidate pair. Routine development updates instead
+record both image IDs and preserve the old image and stopped container; they do
+not require the deep rehearsal in section 3.
 
 ## 2. Back up and verify the existing named volume
 
@@ -180,13 +191,15 @@ python3 scripts/persistence.py backup \
 The online backup may run while the app is available, but hashing a large
 Library is I/O-intensive; schedule it accordingly. It is a consistent
 point-in-time checkpoint, not a way to make later writes part of that checkpoint.
-For the actual deployment/rollback baseline, stop the app and every direct DB
-writer and take a **final quiesced backup**. Additive-scan comparison does not
-excuse later Full Listens, feedback, Enrichment, or other writes. Restore also
-checkpoints the current target first, so post-baseline writes remain recoverable,
-but they are not silently treated as part of the older rollback state. The
-Essentia sidecar normally writes through HTTP, so stopping the app also stops its
-import path.
+For shared or high-risk deployments, stop the app and every direct DB writer and
+take a **final quiesced backup** as the rollback baseline. Routine disposable
+development updates may instead use direct container replacement with an
+existing verified backup and the preserved old image/container when the
+maintainer explicitly accepts that lighter gate. Never delete the DB or volume
+as a shortcut. Restore also checkpoints the current target first, so post-baseline
+writes remain recoverable, but they are not silently treated as part of the older
+rollback state. The Essentia sidecar normally writes through HTTP, so stopping
+the app also stops its import path.
 
 Set `BACKUP` to the newly created directory, then independently verify it:
 
@@ -198,7 +211,13 @@ python3 scripts/persistence.py verify "$BACKUP"
 Copy the verified three-file backup to separate persistent storage. Do not keep
 the only copy inside the same volume.
 
-## 3. Rehearse before the real cutover
+## 3. Optional deep rehearsal for approved high-risk changes
+
+**This section is not the standard development-deployment procedure.** Use these
+drivers only when a schema, migration, persistence, restore, or rollback change
+has a large, direct impact and the maintainer explicitly approves the longer
+running time. Do not run them merely to repeat an earlier image's result or to
+add indirect coverage to a routine player/feature update.
 
 ### Representative named-volume fixture
 
@@ -280,17 +299,14 @@ machine-readable comparison reports under its unique work directory. A real
 large-DB pass must be reported from that evidence; a fixture pass is not a
 substitute.
 
-## 4. Deploy without deleting or recreating the DB
+## 4. Direct development deployment (standard procedure)
 
-1. Complete the relevant rehearsal.
-2. Resolve `OLD_IMAGE_ID` and `NEW_IMAGE_ID` again so evidence cannot silently
-   refer to a moved tag.
-3. Stop the old container and every writer using the Instance's normal controlled
-   cutover. Keep the old container stopped or rename it for evidence; do not
-   remove its volume.
-4. Take and independently verify the final quiesced `BACKUP` using section 2.
-   Do not rely on an earlier online backup as the rollback baseline.
-5. Preflight the **same named volume** before application startup:
+1. Resolve `OLD_IMAGE_ID` and `NEW_IMAGE_ID` again so evidence cannot silently
+   refer to a moved tag. Preserve the old image and stopped old container, and
+   retain any existing verified backup. Do not delete or recreate the DB/volume.
+2. Stop the old container and every writer using the Instance's normal controlled
+   cutover. Rename the old container for evidence rather than removing it.
+3. Preflight the **same named volume** before application startup:
 
    ```bash
    docker run --rm --pull=never --entrypoint /bin/sh \
@@ -298,8 +314,8 @@ substitute.
      -c 'test -s /data/app.db'
    ```
 
-6. Start the candidate with the same named volume and read-only Music (adjust
-   only the intended container name, port, and Music host path):
+4. Start the candidate with the same named volume, environment, port, and
+   read-only Music mount (adjust only the intended container name and paths):
 
    ```bash
    docker run -d --pull=never --name my-buddy-matt-candidate \
@@ -309,46 +325,58 @@ substitute.
      "$NEW_IMAGE"
    ```
 
-7. Wait for `/healthz`, a completed Library scan, and completed prepared Up Next.
-   Record `/api/up-next/status`. When ranking inputs are unchanged, require
-   `state=completed`, `completed_tracks=total_tracks`, and
-   `reused_tracks=total_tracks`. If reuse is not expected, record the exact
-   changed scanner generation, ranker version, ranking date, weights, or input
-   revision that validly invalidated the old work; never silently accept a fresh
-   run without that reason.
-8. Stop the candidate and every writer, then checkpoint and verify the candidate
-   and compare it with the quiesced baseline:
+5. Run short checks that directly exercise the update. Cap each HTTP request at
+   eight seconds and do not turn the application's normal startup scan into a
+   test gate:
 
    ```bash
-   docker stop my-buddy-matt-candidate
-   CANDIDATE_BACKUP=/safe/persistent/backups/post-update-20261227T000000Z
-   python3 scripts/persistence.py backup \
-     --source "$VOLUME_PATH/app.db" \
-     --output "$CANDIDATE_BACKUP" \
-     --binary-ref "$NEW_IMAGE_ID" \
-     --label 'post-update verification'
-   python3 scripts/persistence.py verify "$CANDIDATE_BACKUP"
-   python3 scripts/persistence.py compare \
-     --baseline "$BACKUP" \
-     --candidate "$CANDIDATE_BACKUP" \
-     --require-prepared-reuse \
-     --allow-scan-changes \
-     --output /safe/persistent/backups/post-update-comparison.json
+   curl --max-time 8 -fsS http://127.0.0.1:8080/healthz
+   curl --max-time 8 -fsS http://127.0.0.1:8080/api/status
+   curl --max-time 8 -fsS http://127.0.0.1:8080/api/up-next/status
+   docker inspect my-buddy-matt-candidate --format '{{json .Mounts}}'
    ```
 
-   Add `--allow-additions` only for a reviewed additive Library scan. The
-   `--allow-scan-changes` flag covers reported `scan_status` replacement and the
-   documented `scan_errors` resolution/new-file equivalence; unresolved diagnostic
-   loss or new errors on existing paths still fail.
-   Omit `--require-prepared-reuse` and add `--allow-prepared-changes` only when a
-   ranking-validity change and its new run/checkpoints are explicitly reviewed;
-   the large-DB second-recreation reuse gate still applies.
-9. Restart the accepted candidate with `docker start my-buddy-matt-candidate` and
-   verify Full Listens, Playback Sessions, saved Mixes/Mix Play stats, Metadata,
-   Enrichment, and a prepared anchor read through their normal read APIs/pages.
-   Confirm full prepared reuse and that the Music mount is still read-only.
-   Retain the old image, stopped old container, both verified backups, comparison
-   report, image IDs, and health/provenance evidence until acceptance is complete.
+   Exercise the changed behavior directly with a read-only request, also capped
+   at eight seconds. Compare relevant Track/Media File/history/Enrichment counts
+   through normal read APIs or read-only SQLite, and confirm Music is still
+   mounted read-only. Record the current scan/prepared state without waiting for
+   completion; if prepared work is stale or rebuilding, record that fact rather
+   than claiming reuse.
+6. Leave the accepted candidate running and retain the old image, stopped old
+   container, image IDs, and any verified backup. Routine development updates do
+   not require a second restart, full prepared-reuse proof, or deep rehearsal.
+
+### High-risk deployment addendum
+
+For an explicitly approved schema, migration, persistence, restore, or rollback
+change, additionally require the final quiesced backup in section 2 and the
+targeted rehearsal in section 3. After the candidate starts, stop it and create a
+post-update checkpoint for direct comparison:
+
+```bash
+docker stop my-buddy-matt-candidate
+CANDIDATE_BACKUP=/safe/persistent/backups/post-update-20261227T000000Z
+python3 scripts/persistence.py backup \
+  --source "$VOLUME_PATH/app.db" \
+  --output "$CANDIDATE_BACKUP" \
+  --binary-ref "$NEW_IMAGE_ID" \
+  --label 'post-update verification'
+python3 scripts/persistence.py verify "$CANDIDATE_BACKUP"
+python3 scripts/persistence.py compare \
+  --baseline "$BACKUP" \
+  --candidate "$CANDIDATE_BACKUP" \
+  --require-prepared-reuse \
+  --allow-scan-changes \
+  --output /safe/persistent/backups/post-update-comparison.json
+```
+
+Add `--allow-additions` only for a reviewed additive Library scan. Omit
+`--require-prepared-reuse` and add `--allow-prepared-changes` only for an
+explicitly reviewed ranking-validity change; the second-recreation reuse gate in
+section 3 still applies. Restart the accepted candidate and verify Full Listens,
+Playback Sessions, saved Mixes/Mix Play stats, Metadata, Enrichment, prepared
+reads, full prepared reuse, and the read-only Music mount. Retain both verified
+backups and the comparison report.
 
 ## 5. Restore or roll back
 
@@ -418,9 +446,13 @@ not yet have. The successful old-image start against the restored backup is the
 empirical compatibility-floor evidence; it is not permission to start that old
 image against the candidate DB.
 
-## 6. Automated verification
+## 6. Verification selection
 
-Run the focused migration and backup tests from the repository root:
+Routine development updates use the short, direct checks in section 4, not the
+full suites or deep rehearsals below. Run a longer suite only when its direct
+impact justifies its runtime and the maintainer explicitly approves it. For
+approved high-risk persistence work, run the focused migration and backup tests
+from the repository root:
 
 ```bash
 cargo test --locked -- --test-threads=1
@@ -453,12 +485,13 @@ candidate-limit environment propagation. Run the
 Rust suite serially when container drills are active so process startup contention
 is not mistaken for a persistence failure.
 
-Then run the applicable disposable fixture and large-DB rehearsals above. Record
-the actual report paths, image IDs, source/candidate counts, migration ledgers,
-comparison results, prepared run ID/reuse counts, correction IDs/revisions,
-refill cursors and retry counts, restore recovery checkpoint, rollback binary,
-and any limitations. Never convert an unrun large-DB drill or an earlier image's
-result into a claimed pass for the current binary.
+Only for an explicitly approved high-risk change, run the applicable disposable
+fixture and large-DB rehearsals in section 3; they are not standard development
+verification. Record the actual report paths, image IDs, source/candidate counts,
+migration ledgers, comparison results, prepared run ID/reuse counts, correction
+IDs/revisions, refill cursors and retry counts, restore recovery checkpoint,
+rollback binary, and any limitations. Never convert an unrun large-DB drill or an
+earlier image's result into a claimed pass for the current binary.
 
 ## 7. If an empty or wrong Instance appears
 

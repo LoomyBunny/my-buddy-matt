@@ -181,7 +181,7 @@ async function playerState() {
       listenedMs: Number(player.getAttribute("data-listened-ms")),
       fullListenState: player.getAttribute("data-full-listen-state"),
       skipDisabled: document.getElementById("player-skip").disabled,
-      toggle: document.getElementById("player-toggle").textContent,
+      toggle: document.getElementById("player-toggle").getAttribute("data-action"),
       toggleDisabled: document.getElementById("player-toggle").disabled,
       seekDisabled: document.getElementById("player-seek").disabled,
       currentTime: audio.currentTime,
@@ -409,6 +409,28 @@ async function startProxy(appPort) {
         responseBody: null,
       };
       requests.push(record);
+      const genreMatch = req.url.match(/^\/api\/tracks\/(\d+)\/genre-continuation$/);
+      if (req.method === "POST" && genreMatch) {
+        // Full Listen coverage uses context-only fallback Queues; genre
+        // continuation has its own real-endpoint browser scenario.
+        const request = JSON.parse(body.toString());
+        const payload = Buffer.from(JSON.stringify({
+          track: null,
+          anchor_track_id: Number(genreMatch[1]),
+          matched_genres: [],
+          after_track_id: request.after_track_id,
+          wrapped: false,
+          exhausted: true,
+        }));
+        record.responseBody = payload.toString();
+        res.writeHead(200, {
+          "Content-Type": "application/json",
+          "Content-Length": String(payload.length),
+          Connection: "close",
+        });
+        res.end(payload);
+        return;
+      }
       const headers = { ...req.headers, host: `127.0.0.1:${appPort}`, connection: "close" };
       delete headers["content-length"];
       if (body.length > 0) headers["content-length"] = String(body.length);
@@ -564,9 +586,11 @@ try {
   const [a1, a2] = albumTrackIds;
   const albumId = Number(await execute(`return document.querySelector("[data-play-album]").getAttribute("data-album-id");`));
 
-  // Individual Track buttons immediately play a one-item Session. No
-  // recommendation request or pre-playback Queue construction is permitted.
-  await clickTrackImmediately(`[data-play-track][data-track-id="${a1}"]`, a1, "initial Track click");
+  // Track-detail buttons immediately play a one-item Session. No recommendation
+  // request or pre-playback Queue construction is permitted.
+  await driver("POST", `/session/${sessionId}/url`, { url: `${browserUrl}/tracks/${a1}` });
+  await waitForScript(`return document.readyState === "complete" && Boolean(document.querySelector(".track-detail [data-play-track]"));`, "Track detail");
+  await clickTrackImmediately(`.track-detail [data-play-track]`, a1, "initial Track click");
   let state = await waitForPlaying("initial Track-only Session");
   assert.equal(state.selectionKind, "track");
   assert.equal(state.selectionId, a1);
@@ -718,7 +742,10 @@ try {
   assert.equal(matchingRequests("/api/recommendations/local").length, 0);
   const secondReplaySession = state.sessionId;
 
-  // A new manual pick starts another fresh Track-only Session.
+  // A new manual pick starts another fresh Track-only Session. The final Album
+  // Track has a one-item continuation Queue, so its prepared state is disabled.
+  await click(`a[href="${albumPath}"]`);
+  await waitForScript(`return location.pathname === ${JSON.stringify(albumPath)} && Boolean(document.querySelector("[data-play-album]"));`, "HTMX Album navigation");
   await clickTrackImmediately(`[data-play-track][data-track-id="${a2}"]`, a2, "manual Track pick");
   state = await waitForPlaying("manual-pick boundary");
   assert.notEqual(state.sessionId, secondReplaySession);

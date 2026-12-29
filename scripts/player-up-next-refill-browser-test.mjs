@@ -416,6 +416,20 @@ async function startProxy(appPort) {
       };
       requests.push(record);
       try {
+        const genreMatch = req.url.match(/^\/api\/tracks\/(\d+)\/genre-continuation$/);
+        if (req.method === "POST" && genreMatch) {
+          // Isolate refill behavior from the separately tested genre phase.
+          const request = JSON.parse(body.toString());
+          sendLocal(res, record, 200, JSON.stringify({
+            track: null,
+            anchor_track_id: Number(genreMatch[1]),
+            matched_genres: [],
+            after_track_id: request.after_track_id,
+            wrapped: false,
+            exhausted: true,
+          }));
+          return;
+        }
         if (req.method === "POST" && REFILL_PATH.test(req.url)) {
           if (refillMode === "hold") {
             heldRefills.push({
@@ -569,9 +583,9 @@ try {
 
   // No refill work occurs before exhaustion. Repeated natural-end events share
   // one pending request, and the current Track/Queue remain fixed until release.
-  await navigate(albumPath);
+  await navigate(`/tracks/${a1}`);
   const countBeforePlayback = await candidateCount();
-  await click(`[data-play-track][data-track-id="${a1}"]`);
+  await click(`.track-detail [data-play-track]`);
   await waitForPlaying("initial prepared Track");
   let state = await waitForPreparedQueue("initial prepared Queue");
   const initialQueue = state.queueIds;
@@ -670,8 +684,8 @@ try {
   assert.equal(refillRequests().length, 1);
 
   // A new manual selection aborts and invalidates the old pending result.
-  await navigate(albumPath);
-  await click(`[data-play-track][data-track-id="${a1}"]`);
+  await navigate(`/tracks/${a1}`);
+  await click(`.track-detail [data-play-track]`);
   await waitForPlaying("Session before manual-selection cancellation");
   await waitForPreparedQueue("Queue before manual-selection cancellation");
   await pausePlayback();
@@ -684,7 +698,7 @@ try {
   );
   const cancelledSession = (await playerState()).sessionId;
   const requestsBeforeCancellation = refillRequests().length;
-  await click(`[data-play-track][data-track-id="${a2}"]`);
+  await click(`.track-detail [data-play-track]`);
   await waitForPlaying("new manual Session");
   state = await waitForPreparedQueue("new manual prepared Queue");
   await pausePlayback();
@@ -700,8 +714,8 @@ try {
   assert.equal(refillRequests().length, requestsBeforeCancellation);
 
   // A full reload likewise destroys the old Session and ignores its late result.
-  await navigate(albumPath);
-  await click(`[data-play-track][data-track-id="${a1}"]`);
+  await navigate(`/tracks/${a1}`);
+  await click(`.track-detail [data-play-track]`);
   await waitForPlaying("Session before reload cancellation");
   await waitForPreparedQueue("Queue before reload cancellation");
   await pausePlayback();
@@ -713,7 +727,7 @@ try {
     "refill pending before full reload",
   );
   const requestsBeforeReload = refillRequests().length;
-  await navigate(albumPath);
+  await navigate(`/tracks/${a1}`);
   assert.equal((await playerState()).sessionId, "");
   await heldRefills.shift().release();
   await delay(200);
@@ -725,7 +739,7 @@ try {
 
   // Failure is visible, preserves a real Full Listen, and never retries itself.
   refillMode = "success";
-  await click(`[data-play-track][data-track-id="${a1}"]`);
+  await click(`.track-detail [data-play-track]`);
   await waitForPlaying("Full Listen before refill failure");
   state = await waitForPreparedQueue("Full Listen prepared Queue");
   const historySession = state.sessionId;

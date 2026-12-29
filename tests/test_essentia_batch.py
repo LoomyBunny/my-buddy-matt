@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import contextlib
 import copy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
+import io
 import json
 from pathlib import Path
 import shutil
@@ -11,6 +13,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -175,7 +178,15 @@ class EssentiaBatchTests(unittest.TestCase):
                 path TEXT NOT NULL UNIQUE,
                 file_size INTEGER NOT NULL,
                 modified_ns INTEGER NOT NULL,
-                fidelity_rank INTEGER NOT NULL DEFAULT 0
+                fidelity_rank INTEGER NOT NULL DEFAULT 0,
+                content_sha256 TEXT
+            );
+            CREATE TABLE track_enrichment (
+                track_id INTEGER PRIMARY KEY REFERENCES tracks(id),
+                analyzer_name TEXT NOT NULL,
+                source_media_file_id INTEGER REFERENCES media_files(id),
+                source_media_file_path TEXT,
+                source_sha256 TEXT NOT NULL
             );
             INSERT INTO albums (id, title) VALUES (1, 'Test Album'), (2, 'Other Album');
             """
@@ -217,8 +228,8 @@ class EssentiaBatchTests(unittest.TestCase):
             self.connection.execute(
                 """
                 INSERT INTO media_files
-                    (id, track_id, path, file_size, modified_ns, fidelity_rank)
-                VALUES (?, ?, ?, ?, ?, ?)
+                    (id, track_id, path, file_size, modified_ns, fidelity_rank, content_sha256)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     media_id,
@@ -227,6 +238,7 @@ class EssentiaBatchTests(unittest.TestCase):
                     len(content),
                     stat_result.st_mtime_ns,
                     1 if media_id == preferred_id else 0,
+                    batch.sha256_bytes(content),
                 ),
             )
         self.connection.execute(
@@ -246,6 +258,30 @@ class EssentiaBatchTests(unittest.TestCase):
         }
         values.update(overrides)
         return batch.BatchOptions(**values)
+
+    def auto_options(self, **overrides):
+        return self.options(track_ids=(), auto_unscanned=True, **overrides)
+
+    def mark_enriched(
+        self,
+        track_id,
+        media_file_id,
+        relative_path,
+        *,
+        source_hash=None,
+        analyzer_name="essentia",
+    ):
+        source_hash = source_hash or batch.sha256_file(self.music / relative_path)
+        self.connection.execute(
+            """
+            INSERT INTO track_enrichment
+                (track_id, analyzer_name, source_media_file_id,
+                 source_media_file_path, source_sha256)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (track_id, analyzer_name, media_file_id, relative_path, source_hash),
+        )
+        self.connection.commit()
 
     def test_album_uses_preferred_file_and_posts_exact_import_payload(self):
         preferred_id, alternate_id, preferred_path, alternate_path = self.add_track(1)
@@ -501,6 +537,169 @@ class EssentiaBatchTests(unittest.TestCase):
                 FakeImporter(),
             )
         self.assertEqual(caught.exception.kind, "StateLibraryMismatch")
+
+    def test_auto_unscanned_skips_current_results_and_uses_only_preferred_files(self):
+        preferred_ids = {}
+        alternate_ids = {}
+        for track_id in range(1, 6):
+            preferred, alternate, _, _ = self.add_track(track_id)
+            preferred_ids[track_id] = preferred
+            alternate_ids[track_id] = alternate
+
+        # A current result is not selected at all.
+        self.mark_enriched(1, preferred_ids[1], "1-preferred.flac")
+        # Stale results never make the runner substitute the alternate encoding.
+        self.mark_enriched(2, alternate_ids[2], "2-alternate.flac")
+        # Track 3 has no Enrichment. Track 4 has a current result but a null
+        # scanner hash, so its actual source hash must be checked before skipping.
+        self.mark_enriched(4, preferred_ids[4], "4-preferred.flac")
+        self.connection.execute(
+            "UPDATE media_files SET content_sha256 = NULL WHERE id = ?",
+            (preferred_ids[4],),
+        )
+        # A retained Track without a Preferred Media File is not eligible.
+        self.connection.execute(
+            "UPDATE tracks SET preferred_media_file_id = NULL WHERE id = 5"
+        )
+        self.connection.commit()
+        analyzer = FakeAnalyzer()
+        importer = FakeImporter()
+
+        report = batch.run_batch(self.auto_options(), analyzer, importer)
+
+        self.assertEqual([call["track_id"] for call in analyzer.calls], [2, 3])
+        self.assertEqual(
+            [call["media_file_id"] for call in analyzer.calls],
+            [preferred_ids[2], preferred_ids[3]],
+        )
+        self.assertEqual(
+            [call["media_file_id"] for call in importer.calls],
+            [preferred_ids[2], preferred_ids[3]],
+        )
+        self.assertEqual(report["summary"]["selected"], 3)
+        self.assertEqual(report["summary"]["analyzed"], 2)
+        self.assertEqual(report["summary"]["already_scanned"], 1)
+        self.assertEqual(report["summary"]["imported"], 2)
+        self.assertEqual(report["summary"]["failed"], 0)
+        skipped = next(record for record in report["tracks"] if record["track_id"] == 4)
+        self.assertEqual(skipped["analysis"], "already-scanned")
+        self.assertEqual(skipped["import"], "not-required")
+        self.assertIsNone(skipped["sidecar_path"])
+
+    def test_auto_mode_requires_import_and_rejects_force(self):
+        self.add_track(1)
+        with self.assertRaises(batch.BatchError) as caught:
+            batch.run_batch(
+                self.options(track_ids=(), auto_unscanned=True, import_enabled=False),
+                FakeAnalyzer(),
+                FakeImporter(),
+            )
+        self.assertEqual(caught.exception.kind, "AutomaticImportRequired")
+
+        with self.assertRaises(batch.BatchError) as caught:
+            batch.run_batch(
+                self.auto_options(force=True), FakeAnalyzer(), FakeImporter()
+            )
+        self.assertEqual(caught.exception.kind, "AutomaticForceRejected")
+
+    def test_main_defaults_to_auto_unscanned_and_implies_import(self):
+        self.add_track(1)
+        report = {
+            "summary": {
+                "selected": 0,
+                "analyzed": 0,
+                "reused": 0,
+                "imported": 0,
+                "already_imported": 0,
+                "already_scanned": 0,
+                "partial": 0,
+                "failed": 0,
+            },
+            "tracks": [],
+        }
+        argv = [
+            "--database",
+            str(self.database),
+            "--music-dir",
+            str(self.music),
+            "--output-dir",
+            str(self.output),
+            "--models-dir",
+            str(self.root / "models"),
+        ]
+        with (
+            mock.patch.object(batch, "EssentiaAnalyzer", return_value=FakeAnalyzer()),
+            mock.patch.object(batch, "run_batch", return_value=report) as run,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(batch.main(argv), 0)
+
+        options = run.call_args.args[0]
+        self.assertTrue(options.auto_unscanned)
+        self.assertTrue(options.import_enabled)
+        self.assertIsNone(options.album_id)
+        self.assertEqual(options.track_ids, ())
+
+    def test_main_empty_and_opted_out_auto_runs_do_not_initialize_essentia(self):
+        preferred_id, _, _, _ = self.add_track(1)
+        argv = [
+            "--database",
+            str(self.database),
+            "--music-dir",
+            str(self.music),
+            "--output-dir",
+            str(self.output),
+            "--models-dir",
+            str(self.root / "models"),
+        ]
+        with (
+            mock.patch.object(
+                batch,
+                "EssentiaAnalyzer",
+                side_effect=AssertionError("Essentia must not be initialized"),
+            ),
+            contextlib.redirect_stdout(io.StringIO()) as output,
+        ):
+            self.assertEqual(batch.main([*argv, "--no-auto-scan"]), 0)
+            self.assertIn("disabled", output.getvalue())
+
+            self.mark_enriched(1, preferred_id, "1-preferred.flac")
+            self.assertEqual(batch.main(argv), 0)
+            self.assertIn("no unscanned", output.getvalue())
+
+    def test_native_essentia_logging_is_suppressed(self):
+        fake_essentia = mock.Mock()
+        fake_essentia.ENone = 0
+
+        batch.suppress_essentia_logging(fake_essentia)
+
+        self.assertEqual(fake_essentia.log.debugLevels, 0)
+        self.assertFalse(fake_essentia.log.infoActive)
+        self.assertFalse(fake_essentia.log.warningActive)
+        self.assertFalse(fake_essentia.log.errorActive)
+
+    def test_runner_log_is_bounded_and_rotated(self):
+        log_path = self.root / "logs" / "essentia.log"
+        with (
+            mock.patch.object(batch, "LOG_MAX_BYTES", 1024),
+            mock.patch.object(batch, "LOG_BACKUP_COUNT", 2),
+        ):
+            batch.configure_logging(
+                log_path,
+                self.music,
+                (self.database, self.output / "batch-state.json"),
+            )
+            try:
+                for index in range(100):
+                    batch.emit(f"Track {index}: " + "x" * 100)
+            finally:
+                batch.close_logging()
+
+        logs = sorted(log_path.parent.glob("essentia.log*"))
+        self.assertEqual(len(logs), 3)
+        self.assertTrue(all(path.stat().st_size <= 1024 for path in logs))
+        self.assertIn("Track 99", log_path.read_text())
+        self.assertEqual(batch.LOGGER.handlers, [])
 
     def test_generated_sidecar_matches_repository_json_schema(self):
         try:

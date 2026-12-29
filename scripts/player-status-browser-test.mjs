@@ -191,7 +191,8 @@ async function snapshotPlayer() {
       thumbnail: document.getElementById("player-thumbnail").textContent,
       thumbnailSvg: Boolean(document.querySelector("#player-thumbnail svg")),
       time: document.getElementById("player-time").textContent,
-      toggle: document.getElementById("player-toggle").textContent,
+      toggle: document.getElementById("player-toggle").getAttribute("data-action"),
+      toggleIcon: document.querySelector("#player-toggle [data-player-icon]:not([hidden])").getAttribute("data-player-icon"),
       toggleDisabled: document.getElementById("player-toggle").disabled,
       skipDisabled: document.getElementById("player-skip").disabled,
       sessionId: player.getAttribute("data-session-id"),
@@ -328,6 +329,17 @@ try {
       const raw = typeof input === "string" ? input : input.url;
       const pathname = new URL(raw, location.origin).pathname;
       const parts = pathname.split("/");
+      if (parts.length === 5 && parts[1] === "api" && parts[2] === "tracks" && parts[4] === "genre-continuation") {
+        const request = JSON.parse(options.body);
+        return Promise.resolve(new Response(JSON.stringify({
+          track: null,
+          anchor_track_id: Number(parts[3]),
+          matched_genres: [],
+          after_track_id: request.after_track_id,
+          wrapped: false,
+          exhausted: true
+        }), { status: 200, headers: { "Content-Type": "application/json" } }));
+      }
       if (parts.length === 5 && parts[1] === "api" && parts[2] === "tracks" && parts[4] === "up-next") {
         return Promise.resolve(new Response(JSON.stringify({
           status: "stale",
@@ -344,10 +356,12 @@ try {
 
   let state = await snapshotPlayer();
   assert.equal(state.state, "idle");
-  assert.equal(state.title, "No Track selected");
+  assert.equal(state.title, "");
   assert.equal(state.thumbnail, "");
   assert.equal(state.thumbnailSvg, false);
-  assert.match(state.status, /Idle/);
+  assert.equal(state.status, "");
+  assert.equal(state.toggle, "Play");
+  assert.equal(state.toggleIcon, "play");
   assert.equal(state.toggleDisabled, true);
   assert.equal(state.skipDisabled, true);
   assert.equal(state.seekDisabled, true);
@@ -355,11 +369,16 @@ try {
   assert.equal(state.queueState, "idle");
   const semantics = await execute(`
     const status = document.getElementById("player-status");
+    const statusStyle = getComputedStyle(status);
+    const statusRect = status.getBoundingClientRect();
     const seek = document.getElementById("player-seek");
     return {
       role: status.getAttribute("role"),
       live: status.getAttribute("aria-live"),
       atomic: status.getAttribute("aria-atomic"),
+      position: statusStyle.position,
+      width: statusRect.width,
+      height: statusRect.height,
       seekLabel: seek.getAttribute("aria-label"),
       seekValueText: seek.getAttribute("aria-valuetext")
     };
@@ -368,8 +387,11 @@ try {
     role: "status",
     live: "polite",
     atomic: "true",
+    position: "absolute",
+    width: 1,
+    height: 1,
     seekLabel: "Seek",
-    seekValueText: "No Track selected",
+    seekValueText: "",
   });
 
   await execute(`
@@ -405,9 +427,9 @@ try {
   assert.match(state.sessionId, /^session-/);
   assert.match(state.trackPlaybackId, /^playback-/);
   assert.equal(state.queueState, "ready");
-  assert.equal(state.queueTrackIds.split(",").length, 1);
-  assert.equal(state.artists, "Artists: Browser Artist");
-  assert.equal(state.album, "Album: Browser Album");
+  assert.equal(state.queueTrackIds.split(",").length, 2);
+  assert.equal(state.artists, "Browser Artist");
+  assert.equal(state.album, "Browser Album");
   assert.equal(state.thumbnail, "BA");
   assert.equal(state.thumbnailSvg, true);
   assert.ok(state.audio.duration >= 7.5, `Unexpected fixture duration: ${state.audio.duration}`);
@@ -428,6 +450,9 @@ try {
   state = await snapshotPlayer();
   assert.notEqual(state.time, await execute(`return window.__elapsedLabel;`));
   assert.ok(state.seekValue > 0);
+  assert.match(state.status, /Playing First Track/);
+  assert.equal(state.toggle, "Pause");
+  assert.equal(state.toggleIcon, "pause");
 
   await click("#player-toggle");
   await waitForScript(
@@ -437,6 +462,7 @@ try {
   state = await snapshotPlayer();
   assert.match(state.status, /Paused First Track/);
   assert.equal(state.toggle, "Play");
+  assert.equal(state.toggleIcon, "play");
 
   const pausedAt = state.audio.currentTime;
   const seek = await element("#player-seek");
@@ -457,8 +483,8 @@ try {
   await clickElement(playButtons[1]);
   state = await snapshotPlayer();
   assert.equal(state.title, "Second Track");
-  assert.equal(state.artists, "Artists: Browser Artist");
-  assert.equal(state.album, "Album: Browser Album");
+  assert.equal(state.artists, "Browser Artist");
+  assert.equal(state.album, "Browser Album");
   assert.equal(state.thumbnail, "BA");
   assert.equal(state.thumbnailSvg, true);
   assert.ok(state.audio.currentTime < pausedAt, "switching Tracks must reset elapsed time");
@@ -531,7 +557,7 @@ try {
   await sendKeys(await element("#player-seek"), "\uE010");
   await waitForScript(
     `return document.getElementById("player").getAttribute("data-playback-state") === "ended" && document.getElementById("player").getAttribute("data-queue-exhausted") === "true";`,
-    "Track-only Queue exhaustion",
+    "final Album Track Queue exhaustion",
   );
   state = await snapshotPlayer();
   assert.equal(state.title, "Second Track");
@@ -574,8 +600,8 @@ try {
   );
   state = await snapshotPlayer();
   assert.equal(state.title, "Second Track");
-  assert.equal(state.artists, "Artists: Browser Artist");
-  assert.equal(state.album, "Album: Browser Album");
+  assert.equal(state.artists, "Browser Artist");
+  assert.equal(state.album, "Browser Album");
   assert.equal(state.thumbnail, "BA");
   assert.equal(state.thumbnailSvg, true);
   assert.match(state.status, /Playback error/);
@@ -642,10 +668,10 @@ try {
   const sidebarClearance = await execute(`
     const sidebar = document.getElementById("sidebar");
     sidebar.scrollTop = sidebar.scrollHeight;
-    const hostRect = sidebar.querySelector(".host-user").getBoundingClientRect();
+    const lastLinkRect = sidebar.querySelector(".sidebar-nav a:last-child").getBoundingClientRect();
     const playerRect = document.getElementById("player").getBoundingClientRect();
     return {
-      hostBottom: hostRect.bottom,
+      lastLinkBottom: lastLinkRect.bottom,
       playerTop: playerRect.top,
       playerHeight: playerRect.height,
       scrollTop: sidebar.scrollTop,
@@ -654,7 +680,7 @@ try {
     };
   `);
   assert.ok(sidebarClearance.scrollTop > 0, JSON.stringify(sidebarClearance));
-  assert.ok(sidebarClearance.hostBottom <= sidebarClearance.playerTop + 1, JSON.stringify(sidebarClearance));
+  assert.ok(sidebarClearance.lastLinkBottom <= sidebarClearance.playerTop + 1, JSON.stringify(sidebarClearance));
   await sendKeys(await element(".sidebar-nav a"), "\uE00C");
   await waitForScript(`return !document.body.classList.contains("nav-open");`, "mobile navigation Escape dismissal");
   assert.equal(

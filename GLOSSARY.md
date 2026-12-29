@@ -85,16 +85,20 @@ An identifier assigned by MusicBrainz to an external music entity. MBIDs are adv
 _Avoid_: MBID-based automatic merging
 
 **Playback Session**:
-A period of playback begun by a **User**'s explicit selection of a **Track**, **Album**, or **Mix** and ended by another explicit selection, a full browser reload, or exhaustion of the **Playback Queue**. Auto-played Tracks belong to the same Session; HTMX navigation does not end it.
+A period of playback begun by a **User**'s explicit selection of a **Track**, **Album**, or **Mix** and ended by another explicit selection, a full browser reload, or exhaustion of the **Playback Queue** and any subsequent **Genre Continuation**. Auto-played Tracks belong to the same Session; HTMX navigation does not end it.
 _Avoid_: Play Event, listening session
 
 **Playback Queue**:
-The fixed, Session-local sequence of **Tracks** formed when a **Playback Session** starts, with selected **Album** or **Mix** Tracks first and **Up Next** candidates afterward. One bounded exhaustion refill may append previously unseen Tracks without reordering existing entries; a Session receives at most one refill, and a Track is not repeated within it.
+The fixed, Session-local sequence of **Tracks** formed when a **Playback Session** starts, with selected **Album** or **Mix** Tracks first and **Up Next** candidates afterward. An individual **Track** selected on its dedicated **Album** page instead queues that Track and the following Album Tracks only, without **Up Next** continuation. One bounded exhaustion refill may append previously unseen Tracks to other eligible Queues without reordering existing entries; a Session receives at most one refill, and a Track is not repeated within it. Any subsequent **Genre Continuation** is separate from this fixed Queue.
 _Avoid_: Dynamic queue, endless queue
 
 **Up Next**:
 The ordered **Track** candidates eligible to follow another Track in a **Playback Queue**. The anchor Track and duplicates are excluded; selected context and already-queued Tracks are filtered without reordering the remaining candidates.
 _Avoid_: Endless radio, dynamic recommendations
+
+**Genre Continuation**:
+Auto-played **Tracks** sharing normalized **Metadata** genre with the **Track** that exhausted a **Playback Queue**. It belongs to the same **Playback Session** and avoids repeats within a bounded recent-Track window, independently of **Up Next** and sonic **Enrichment**.
+_Avoid_: Endless radio, sonic radio
 
 **Prepared Up Next List**:
 A bounded, persistent snapshot of **Up Next** candidates for one anchor **Track**, with scanner-generation and ranking-input provenance. Exhaustion refills append bounded continuations to the same snapshot. It is distinct from the active **Playback Queue** and may be ready, pending, unavailable, or stale.

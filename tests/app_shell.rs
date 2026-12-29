@@ -2094,26 +2094,24 @@ fn player_volume_controls_are_available_before_selection_and_outside_htmx_swaps(
 
     let page = app.get("/");
     assert_eq!(page.status, 200);
-    assert!(page.body.contains("for=\"player-volume\">Volume</label>"));
     assert!(page.body.contains(
-        "id=\"player-volume\" type=\"range\" min=\"0\" max=\"100\" value=\"100\" step=\"1\""
+        "id=\"player-volume\" type=\"range\" min=\"0\" max=\"100\" value=\"100\" step=\"1\" aria-label=\"Volume\""
     ));
-    assert!(
-        page.body
-            .contains("id=\"player-volume-value\" for=\"player-volume\"")
-    );
-    assert!(page.body.contains(">100%</output>"));
-    assert!(
-        page.body.contains(
-            "id=\"player-mute\" type=\"button\" aria-pressed=\"false\" aria-label=\"Mute\""
-        )
-    );
-    assert!(page.body.contains(">Mute</button>"));
-    assert!(
-        page.body
-            .contains("id=\"player-skip\" type=\"button\" aria-label=\"Skip Track\" disabled")
-    );
-    assert!(page.body.contains(">Skip Track</button>"));
+    assert!(!page.body.contains("id=\"player-volume-value\""));
+    assert!(page.body.contains(
+        "id=\"player-mute\" class=\"player-icon-button\" type=\"button\" aria-pressed=\"false\" aria-label=\"Mute\" data-icon=\"volume\""
+    ));
+    assert!(page.body.contains("data-volume-icon=\"volume\""));
+    assert!(page.body.contains("data-volume-icon=\"muted\""));
+    assert!(!page.body.contains(">Mute</button>"));
+    assert!(page.body.contains(
+        "id=\"player-skip\" class=\"player-icon-button\" type=\"button\" aria-label=\"Skip Track\" disabled"
+    ));
+    assert!(page.body.contains("data-player-icon=\"skip\""));
+    assert!(page.body.contains("data-player-icon=\"play\""));
+    assert!(page.body.contains("data-player-icon=\"pause\""));
+    assert!(!page.body.contains(">Play</button>"));
+    assert!(!page.body.contains(">Skip Track</button>"));
 
     let volume_start = page
         .body
@@ -3672,6 +3670,7 @@ fn dashboard_and_navigation_routes_render_discovery_shell() {
             "dashboard should contain {expected:?}"
         );
     }
+    assert!(!dashboard.body.contains("class=\"host-user\""));
     assert_eq!(
         count_occurrences(&dashboard.body, "class=\"mix-preview-card\""),
         4,
@@ -3769,7 +3768,9 @@ fn artist_grid_and_headers_render_deterministic_placeholders_and_player_metadata
     assert_eq!(count_occurrences(&albums.body, "class=\"list-meta\""), 9);
     assert!(!albums.body.contains("album-card"));
     assert!(!albums.body.contains("id=\"album-search\""));
-    assert!(!albums.body.contains("<svg"));
+    let albums_content = http_get_hx(app.port, "/albums").unwrap();
+    assert_eq!(albums_content.status, 200);
+    assert!(!albums_content.body.contains("<svg"));
 
     let library = app.get("/library");
     let artist_href = link_to(&library.body, "Artist 0");
@@ -3993,12 +3994,10 @@ fn player_status_markup_and_album_track_triggers_expose_identity() {
             .body
             .contains("<label for=\"player-seek\">Seek</label>")
     );
-    assert!(
-        dashboard
-            .body
-            .contains("aria-valuetext=\"No Track selected\"")
-    );
-    assert!(dashboard.body.contains("Idle — no Track selected"));
+    assert!(dashboard.body.contains("aria-valuetext=\"\""));
+    assert!(dashboard.body.contains("<span id=\"player-track\"></span>"));
+    assert!(!dashboard.body.contains("No Track selected"));
+    assert!(!dashboard.body.contains("Idle — no Track selected"));
     let main_end = dashboard
         .body
         .find("</main>")
@@ -6169,4 +6168,310 @@ fn prepared_up_next_processes_production_scale_library_in_bounded_batches() {
         "production-scale Up Next acceptance completed in {:?}",
         started.elapsed()
     );
+}
+
+#[test]
+fn genre_continuation_returns_a_shared_genre_track_and_honors_exclusions() {
+    let fixture = TestFixture::new();
+    for (file, title, genre) in [
+        ("01-anchor.flac", "Continuation Anchor", "Rock"),
+        ("02-next.flac", "Continuation Next", "Rock"),
+        ("03-jazz.flac", "Continuation Jazz", "Jazz"),
+        ("04-excluded.flac", "Continuation Excluded", "Rock"),
+    ] {
+        write_tagged_flac_with_genres(
+            &fixture.music_dir.join(file),
+            title,
+            "Continuation Artist",
+            "Continuation Album",
+            &[genre],
+        );
+    }
+    let app = TestApp::start(&fixture.data_dir, &fixture.music_dir);
+    app.wait_until_scan_completed();
+
+    let anchor = track_id_for(
+        &app,
+        "Continuation Artist",
+        "Continuation Album",
+        "Continuation Anchor",
+    );
+    let next = track_id_for(
+        &app,
+        "Continuation Artist",
+        "Continuation Album",
+        "Continuation Next",
+    );
+    let excluded = track_id_for(
+        &app,
+        "Continuation Artist",
+        "Continuation Album",
+        "Continuation Excluded",
+    );
+    let response = http_post_json(
+        app.port,
+        &format!("/api/tracks/{anchor}/genre-continuation"),
+        &serde_json::json!({
+            "after_track_id": 0,
+            "exclude_track_ids": [anchor, excluded],
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    assert_eq!(response.status, 200, "{}", response.body);
+    let body: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+    assert_eq!(body["track"]["id"], next);
+    assert_eq!(body["track"]["audio_url"], format!("/tracks/{next}/audio"));
+    assert_eq!(body["matched_genres"], serde_json::json!(["rock"]));
+    assert_eq!(body["after_track_id"], next);
+    assert_eq!(body["wrapped"], false);
+    assert_eq!(body["exhausted"], false);
+}
+
+#[tokio::test]
+async fn genre_continuation_wraps_by_track_id_and_stops_when_no_playable_match_remains() {
+    let fixture = TestFixture::new();
+    for (file, title, genre) in [
+        ("01-anchor.flac", "Wrap Anchor", "Rock"),
+        ("02-unavailable.flac", "Wrap Unavailable", "Rock"),
+        ("03-next.flac", "Wrap Next", "Rock"),
+        ("04-last.flac", "Wrap Last", "Rock"),
+        ("05-jazz.flac", "Wrap Jazz", "Jazz"),
+    ] {
+        write_tagged_flac_with_genres(
+            &fixture.music_dir.join(file),
+            title,
+            "Wrap Artist",
+            "Wrap Album",
+            &[genre],
+        );
+    }
+    let app = TestApp::start(&fixture.data_dir, &fixture.music_dir);
+    app.wait_until_scan_completed();
+
+    let anchor = track_id_for(&app, "Wrap Artist", "Wrap Album", "Wrap Anchor");
+    let unavailable = track_id_for(&app, "Wrap Artist", "Wrap Album", "Wrap Unavailable");
+    let next = track_id_for(&app, "Wrap Artist", "Wrap Album", "Wrap Next");
+    let last = track_id_for(&app, "Wrap Artist", "Wrap Album", "Wrap Last");
+    let pool = app_database(&fixture.data_dir).await;
+    sqlx::query("UPDATE tracks SET preferred_media_file_id = NULL WHERE id = ?")
+        .bind(unavailable)
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+
+    let path = format!("/api/tracks/{anchor}/genre-continuation");
+    let wrapped = http_post_json(
+        app.port,
+        &path,
+        &serde_json::json!({
+            "after_track_id": last,
+            "exclude_track_ids": [anchor, last],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(wrapped.status, 200, "{}", wrapped.body);
+    let wrapped: serde_json::Value = serde_json::from_str(&wrapped.body).unwrap();
+    assert_eq!(wrapped["track"]["id"], next);
+    assert_eq!(wrapped["after_track_id"], next);
+    assert_eq!(wrapped["wrapped"], true);
+    assert_eq!(wrapped["exhausted"], false);
+
+    let exhausted = http_post_json(
+        app.port,
+        &path,
+        &serde_json::json!({
+            "after_track_id": last,
+            "exclude_track_ids": [anchor, next, last],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(exhausted.status, 200, "{}", exhausted.body);
+    let exhausted: serde_json::Value = serde_json::from_str(&exhausted.body).unwrap();
+    assert_eq!(exhausted["track"], serde_json::Value::Null);
+    assert_eq!(exhausted["matched_genres"], serde_json::json!([]));
+    assert_eq!(exhausted["after_track_id"], last);
+    assert_eq!(exhausted["exhausted"], true);
+}
+
+#[test]
+fn genre_continuation_enforces_the_rolling_window_request_contract() {
+    let fixture = TestFixture::new();
+    for (file, title) in [
+        ("01-anchor.flac", "Window Anchor"),
+        ("02-next.flac", "Window Next"),
+    ] {
+        write_tagged_flac_with_genres(
+            &fixture.music_dir.join(file),
+            title,
+            "Window Artist",
+            "Window Album",
+            &["Rock"],
+        );
+    }
+    let app = TestApp::start(&fixture.data_dir, &fixture.music_dir);
+    app.wait_until_scan_completed();
+    let anchor = track_id_for(&app, "Window Artist", "Window Album", "Window Anchor");
+    let path = format!("/api/tracks/{anchor}/genre-continuation");
+
+    let too_many = http_post_json(
+        app.port,
+        &path,
+        &serde_json::json!({
+            "after_track_id": 0,
+            "exclude_track_ids": (1..=51).collect::<Vec<_>>(),
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(too_many.status, 400, "{}", too_many.body);
+
+    let exactly_fifty = http_post_json(
+        app.port,
+        &path,
+        &serde_json::json!({
+            "after_track_id": 0,
+            "exclude_track_ids": (1..=50).collect::<Vec<_>>(),
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(exactly_fifty.status, 200, "{}", exactly_fifty.body);
+
+    let duplicate = http_post_json(
+        app.port,
+        &path,
+        &serde_json::json!({
+            "after_track_id": 0,
+            "exclude_track_ids": [anchor, anchor],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(duplicate.status, 400, "{}", duplicate.body);
+
+    let missing = http_post_json(
+        app.port,
+        "/api/tracks/999999/genre-continuation",
+        &serde_json::json!({ "after_track_id": 0, "exclude_track_ids": [] }).to_string(),
+    )
+    .unwrap();
+    assert_eq!(missing.status, 404, "{}", missing.body);
+}
+
+#[test]
+fn genre_continuation_maps_json_extraction_failures_to_bad_request() {
+    let fixture = TestFixture::new();
+    write_tagged_flac_with_genres(
+        &fixture.music_dir.join("anchor.flac"),
+        "JSON Anchor",
+        "JSON Artist",
+        "JSON Album",
+        &["Rock"],
+    );
+    let app = TestApp::start(&fixture.data_dir, &fixture.music_dir);
+    app.wait_until_scan_completed();
+    let anchor = track_id_for(&app, "JSON Artist", "JSON Album", "JSON Anchor");
+    let path = format!("/api/tracks/{anchor}/genre-continuation");
+
+    for body in [
+        r#"{"after_track_id":1.5,"exclude_track_ids":[]}"#,
+        r#"{"after_track_id":"1","exclude_track_ids":[]}"#,
+        r#"{"exclude_track_ids":[]}"#,
+        r#"{"after_track_id":0,"exclude_track_ids":"bad"}"#,
+        r#"{"after_track_id":0,"exclude_track_ids":[],"unknown":true}"#,
+    ] {
+        let response = http_post_json(app.port, &path, body).unwrap();
+        assert_eq!(response.status, 400, "{body}: {}", response.body);
+        let json: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(json["error"]["code"], "invalid_continuation_request");
+    }
+}
+
+#[test]
+fn genre_continuation_matches_any_shared_genre_without_duplicate_tracks() {
+    let fixture = TestFixture::new();
+    for (file, title, genres) in [
+        ("01-anchor.flac", "Multi Anchor", vec!["Rock", "Jazz"]),
+        ("02-rock.flac", "Multi Rock", vec!["Rock"]),
+        ("03-jazz.flac", "Multi Jazz", vec!["Jazz"]),
+        ("04-blues.flac", "Multi Blues", vec!["Blues"]),
+    ] {
+        write_tagged_flac_with_genres(
+            &fixture.music_dir.join(file),
+            title,
+            "Multi Artist",
+            "Multi Album",
+            &genres,
+        );
+    }
+    let app = TestApp::start(&fixture.data_dir, &fixture.music_dir);
+    app.wait_until_scan_completed();
+    let anchor = track_id_for(&app, "Multi Artist", "Multi Album", "Multi Anchor");
+    let rock = track_id_for(&app, "Multi Artist", "Multi Album", "Multi Rock");
+    let jazz = track_id_for(&app, "Multi Artist", "Multi Album", "Multi Jazz");
+    let expected = [rock, jazz].into_iter().min().unwrap();
+    let other = if expected == rock { jazz } else { rock };
+    let path = format!("/api/tracks/{anchor}/genre-continuation");
+
+    let first = http_post_json(
+        app.port,
+        &path,
+        &serde_json::json!({
+            "after_track_id": 0,
+            "exclude_track_ids": [anchor],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let first: serde_json::Value = serde_json::from_str(&first.body).unwrap();
+    assert_eq!(first["track"]["id"], expected);
+
+    let second = http_post_json(
+        app.port,
+        &path,
+        &serde_json::json!({
+            "after_track_id": expected,
+            "exclude_track_ids": [anchor, expected],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let second: serde_json::Value = serde_json::from_str(&second.body).unwrap();
+    assert_eq!(second["track"]["id"], other);
+    assert_ne!(second["track"]["id"], first["track"]["id"]);
+}
+
+#[test]
+fn genre_continuation_does_not_match_unknown_genres() {
+    let fixture = TestFixture::new();
+    for (file, title) in [
+        ("01-unknown.flac", "Unknown Anchor"),
+        ("02-unknown.flac", "Unknown Other"),
+    ] {
+        write_tagged_flac_with_genres(
+            &fixture.music_dir.join(file),
+            title,
+            "Unknown Artist",
+            "Unknown Album",
+            &["unknown"],
+        );
+    }
+    let app = TestApp::start(&fixture.data_dir, &fixture.music_dir);
+    app.wait_until_scan_completed();
+    let anchor = track_id_for(&app, "Unknown Artist", "Unknown Album", "Unknown Anchor");
+    let response = http_post_json(
+        app.port,
+        &format!("/api/tracks/{anchor}/genre-continuation"),
+        &serde_json::json!({ "after_track_id": 0, "exclude_track_ids": [] }).to_string(),
+    )
+    .unwrap();
+    assert_eq!(response.status, 200, "{}", response.body);
+    let body: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+    assert_eq!(body["track"], serde_json::Value::Null);
+    assert_eq!(body["exhausted"], true);
 }

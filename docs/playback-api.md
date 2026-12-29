@@ -276,6 +276,53 @@ Full Listens, feedback, and Enrichment can advance `current_provenance.input_rev
 
 The browser stores one promise and an `AbortController` per Session. Repeated `ended`/skip events share the pending request. Existing Queue entries, index, and current Track do not change while it is pending. A valid nonempty result appends only unseen Tracks and then advances normally; an empty filtered result ends as exhausted. A new manual selection or full reload aborts and invalidates the old result by Session identity/generation. An already-received local transaction may finish and retain reusable shared work, but its late response cannot enter the new Session. HTTP errors and malformed responses end cleanly with visible status and no refill retry or polling loop. Full Listen submission and Recent retain their existing independent idempotency/retry behavior.
 
+## Metadata-genre continuation
+
+```http
+POST /api/tracks/{anchor_track_id}/genre-continuation
+Content-Type: application/json
+```
+
+```json
+{
+  "after_track_id": 100,
+  "exclude_track_ids": [100, 101, 102]
+}
+```
+
+This route is used only after the selected context, prepared Up Next prefix, and any permitted refill have been exhausted. It returns at most one playable Track sharing any scanner-normalized `track_genres` value with the anchor. Matching does not use sonic Enrichment genre scores or per-User genre corrections; display corrections are still applied to the returned DTO. Blank and `unknown` genres are neutral and never match one another. A Track must have a valid Preferred Media File join.
+
+`after_track_id` is a non-negative exclusive keyset cursor. The player initializes it to the boundary Track ID and then uses each response's cursor. `exclude_track_ids` contains at most 50 positive, duplicate-free Track IDs; unknown IDs are harmless. The service checks each anchor genre through `track_genres_normalized(normalized_value, track_id)`, orders by Track ID, and stops at the first eligible row. If no row follows the cursor, it makes one wrap pass from ID zero while still excluding the cursor and recent Tracks. It never uses `ORDER BY RANDOM()` or sorts the Library. Excluded or unavailable rows can require advancing through index entries, so this is not a constant-time guarantee.
+
+A successful response is:
+
+```json
+{
+  "track": {
+    "id": 103,
+    "title": "Next Track",
+    "artist_names": "Artist",
+    "album_id": 43,
+    "album_title": "Next Album",
+    "duration_ms": 240000,
+    "url": "/tracks/103",
+    "audio_url": "/tracks/103/audio",
+    "album_placeholder_svg": "<svg …>",
+    "score": 0.0,
+    "score_display": "0.000"
+  },
+  "anchor_track_id": 100,
+  "matched_genres": ["rock"],
+  "after_track_id": 103,
+  "wrapped": false,
+  "exhausted": false
+}
+```
+
+`matched_genres` is the sorted intersection with the anchor. `wrapped` reports whether the wrap path was used. When no eligible Track remains, `track` is null, `matched_genres` is empty, `exhausted` is true, and the cursor is unchanged. Invalid cursors or exclusion windows return `400`; a missing anchor returns `404`; failures return a JSON error with `continuation_failed`.
+
+The player pins the original boundary Track as the anchor for the entire phase, preventing genre drift. Its rolling history contains at most the last 50 started Tracks, including played and skipped Tracks, and both client and server reject repeats inside that window. Starting a continuation Track triggers one prefetch for the following Track. Natural ends, skips, and toggle retries share that request; late responses are fenced by Session identity/generation and aborted by a new manual selection or full reload. The visible Queue collapses to the current continuation Track so memory does not grow indefinitely, while the original Session selection and starting-Track attribution remain unchanged. Empty results end cleanly. A failed background prefetch does not interrupt healthy playback; the failure is presented at the boundary and is not retried automatically.
+
 ## Stateless local recommendations
 
 This endpoint remains separate from prepared Up Next and is not used to construct player Queues (#21).
@@ -337,12 +384,13 @@ The `local-mix-v1` profile uses only local SQLite state: the existing all-time F
 
 ### Fixed client-held Queue procedure for #21 and #22
 
-1. At manual Session start, synchronously capture and stably de-duplicate the selected Track, ordered Album, or saved Mix context. Start the first Track's `src`/`load`/`play` in the original User-action call stack with that context as the immediate Queue. Individual Track controls, including Candidate and saved-Mix Track buttons and Replay, always supply a one-Track context; only dedicated Album/Mix controls supply their full ordered context.
-2. After selected playback is dispatched, make one `GET /api/tracks/{starting_track_id}/up-next` read for that manual Session. The player does not call `/api/recommendations/local`, rank Tracks, or construct a stateless recommendation ordering. The player's `data-up-next-state` is `loading` while this initial read is outstanding.
+1. At manual Session start, synchronously capture and stably de-duplicate the selected Track, ordered Album, or saved Mix context. Start the first Track's `src`/`load`/`play` in the original User-action call stack with that context as the immediate Queue. Individual Track controls outside the dedicated Album page, including Candidate and saved-Mix Track buttons and Replay, supply a one-Track context. An individual Track button on the dedicated Album page instead supplies that Track and the following Album Tracks in displayed order, without earlier Tracks or wraparound, then enters Genre Continuation at the Album boundary; dedicated Album/Mix controls supply their full ordered context.
+2. After selected playback is dispatched for a Session with Up Next enabled, make one `GET /api/tracks/{starting_track_id}/up-next` read for that manual Session. The player does not call `/api/recommendations/local`, rank Tracks, or construct a stateless recommendation ordering. The player's `data-up-next-state` is `loading` while this initial read is outstanding. Dedicated-Album-page individual Track continuation instead sets `data-up-next-state` to `disabled` and makes no Up Next read; its final Album Track enters Genre Continuation.
 3. For a valid `ready` response with the matching anchor, stably filter the anchor, all selected-context and already-queued Track IDs (including skipped Tracks), and candidate duplicates. Append the remaining candidates in stored order without reloading the current Track or reordering existing entries, then set `data-up-next-state` to `ready`. A ready empty array is valid. Responses belonging to a newer, exhausted, or otherwise inactive Session are ignored.
-4. Missing, pending, unavailable, stale, malformed, and failed reads set `data-up-next-state` to `fallback` and retain the already-playing context: one Track for an individual selection, or only the existing Album/Mix context for a dedicated selection. There is no ranking fallback, request retry loop, or exhaustion refill for these fallback Sessions.
+4. Missing, pending, unavailable, stale, malformed, and failed reads set `data-up-next-state` to `fallback` and retain the already-playing context: one Track for an individual selection outside the dedicated Album page, or only the existing Album/Mix context for a dedicated selection. There is no ranking fallback, request retry loop, or exhaustion refill for these fallback Sessions. Dedicated-Album-page individual Track continuation does not enter this fallback path because it never reads Up Next. Exhausting any of these context-only fallbacks enters Genre Continuation rather than making a ranking request.
 5. Before exhaustion, skips, auto-play, HTMX navigation, and Full Listens issue no refill/recommendation requests and do not reorder existing Queue entries. At exhaustion of a ready Queue with refill credentials, the player enters `data-queue-state="refilling"` and `data-up-next-refill-state="pending"`, then makes the single request documented above. Repeated events share it. Existing entries and the current Track remain fixed while pending.
-6. A valid refill response stably filters every Session Track and duplicate, appends the remainder in response order, sets refill state to `ready`, and advances to the first appended Track. Empty results set refill state to `exhausted` and end the Session. Failure sets refill state to `failed`, preserves the final content sample/history, shows an error, ends cleanly, and never retries the refill. A Session that already used its refill ends at its next exhaustion instead of requesting another batch.
+6. A valid refill response stably filters every Session Track and duplicate, appends the remainder in response order, sets refill state to `ready`, and advances to the first appended Track. Empty results set refill state to `exhausted` and enter Genre Continuation. Failure sets refill state to `failed`, preserves the final content sample/history, shows an error, ends cleanly, and never retries the refill or enters Genre Continuation. A Session that already used its refill enters Genre Continuation at its next exhaustion instead of requesting another batch.
 7. Full Listens may make future prepared reads stale, but do not re-rank the active Queue or its Session-pinned refill. Replay starts a fresh manual Track Session and may make one new prepared read/refill. A new manual selection or full browser reload ends the old Session, aborts its pending refill, and ignores late results.
+8. After every selected/prepared boundary is exhausted, Genre Continuation uses the route above with the final Track as its pinned anchor and a rolling 50-Track exclusion window. It does not call prepared Up Next, refill, or `/api/recommendations/local`. The player prefetches one candidate during continuation playback, shares pending requests across repeated boundaries, independently filters recent IDs, and stops on an empty result or visible failure. A new manual selection or full reload aborts this phase and resets its window.
 
-The server deliberately does not store this active Queue.
+The server deliberately does not store this active Queue or Genre Continuation history.

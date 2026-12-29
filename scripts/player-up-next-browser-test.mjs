@@ -452,6 +452,29 @@ async function startProxy(appPort) {
         responseBody: null,
       };
       requests.push(record);
+      const genreMatch = req.url.match(/^\/api\/tracks\/(\d+)\/genre-continuation$/);
+      if (req.method === "POST" && genreMatch) {
+        // Keep this suite focused on prepared Up Next. The dedicated Album
+        // continuation suite exercises the real genre endpoint and player.
+        const request = JSON.parse(body.toString());
+        const payload = Buffer.from(JSON.stringify({
+          track: null,
+          anchor_track_id: Number(genreMatch[1]),
+          matched_genres: [],
+          after_track_id: request.after_track_id,
+          wrapped: false,
+          exhausted: true,
+        }));
+        record.clientStatus = 200;
+        record.responseBody = payload.toString();
+        res.writeHead(200, {
+          "Content-Type": "application/json",
+          "Content-Length": String(payload.length),
+          Connection: "close",
+        });
+        res.end(payload);
+        return;
+      }
       const headers = { ...req.headers, host: `127.0.0.1:${appPort}`, connection: "close" };
       delete headers["content-length"];
       if (body.length > 0) headers["content-length"] = String(body.length);
@@ -593,8 +616,8 @@ try {
     implicit: 0,
   });
 
-  // Individual Track: audio and the one-Track fallback start while the real
-  // prepared response is held; its candidates append later without restarting.
+  // Individual Track on Track detail: audio and the one-Track fallback start
+  // while the real prepared response is held; candidates append without restarting.
   await navigate(albumPath);
   await waitForScript(`return Boolean(document.querySelector("[data-play-album]"));`, "Album controls");
   const albumTrackIds = await execute(`
@@ -606,17 +629,19 @@ try {
   const albumId = Number(await execute(
     `return document.querySelector("[data-play-album]").getAttribute("data-album-id");`,
   ));
+  await navigate(`/tracks/${a1}`);
+  await waitForScript(`return Boolean(document.querySelector(".track-detail [data-play-track]"));`, "Track detail control");
   const initialExpected = await preparedQueue(a1);
   upNextMode = "hold";
-  await clickImmediately(`[data-play-track][data-track-id="${a1}"]`, a1, "individual Track");
+  await clickImmediately(`.track-detail [data-play-track]`, a1, "individual Track");
   let state = await waitForPlaying("individual Track before prepared response");
   assert.deepEqual(state.queueIds, [a1]);
   assert.equal(state.upNextState, "loading");
   const initialSession = state.sessionId;
   await pausePlayback();
   await execute(`window.__pendingUpNextPlayer = document.getElementById("player"); return true;`);
-  await click(`a[href="/tracks/${a1}"]`);
-  await waitForScript(`return location.pathname === "/tracks/${a1}" && Boolean(document.querySelector(".track-detail"));`, "HTMX navigation with pending prepared read");
+  await click(`a[href="${albumPath}"]`);
+  await waitForScript(`return location.pathname === ${JSON.stringify(albumPath)} && Boolean(document.querySelector("[data-play-album]"));`, "HTMX navigation with pending prepared read");
   assert.equal(await execute(
     `return window.__pendingUpNextPlayer === document.getElementById("player");`,
   ), true);
@@ -632,18 +657,23 @@ try {
   assert.equal(state.paused, true);
   assertNoClickPathRanking();
 
-  await navigate(albumPath);
-  await waitForScript(`return Boolean(document.querySelector("[data-play-album]"));`, "Album race controls");
+  await navigate(`/tracks/${a1}`);
+  await waitForScript(`return Boolean(document.querySelector(".track-detail [data-play-track]"));`, "Track race controls");
 
   // A late response from an older manual selection must not mutate the newer
   // Session, even when the newer prepared Queue has already completed.
   const newerExpected = await preparedQueue(a2);
   upNextMode = "hold";
-  await clickImmediately(`[data-play-track][data-track-id="${a1}"]`, a1, "superseded Track");
+  await clickImmediately(`.track-detail [data-play-track]`, a1, "superseded Track");
   state = await waitForPlaying("superseded Track playback");
   await pausePlayback();
   upNextMode = "passthrough";
-  await clickImmediately(`[data-play-track][data-track-id="${a2}"]`, a2, "newer Track");
+  await execute(`
+    htmx.ajax("GET", ${JSON.stringify(`/tracks/${a2}`)}, { target: "#content", swap: "outerHTML" });
+    return true;
+  `);
+  await waitForScript(`return document.querySelector(".track-detail h2")?.textContent === "Album A Two";`, "HTMX newer Track navigation");
+  await clickImmediately(`.track-detail [data-play-track]`, a2, "newer Track");
   state = await waitForPlaying("newer Track playback");
   await pausePlayback();
   state = await waitForReadyQueue(newerExpected, "newer Track prepared Queue");
@@ -655,8 +685,10 @@ try {
   assert.deepEqual(state.queueIds, newerExpected);
 
   // A response arriving after exhaustion must not resurrect the closed Queue.
+  await navigate(`/tracks/${a1}`);
+  await waitForScript(`return Boolean(document.querySelector(".track-detail [data-play-track]"));`, "Track exhaustion controls");
   upNextMode = "hold";
-  await clickImmediately(`[data-play-track][data-track-id="${a1}"]`, a1, "Track exhausted before prepared response");
+  await clickImmediately(`.track-detail [data-play-track]`, a1, "Track exhausted before prepared response");
   state = await waitForPlaying("Track before pending-response exhaustion");
   assert.deepEqual(state.queueIds, [a1]);
   await pausePlayback();
@@ -679,6 +711,8 @@ try {
   // Dedicated Album: skip within the existing context while the response is
   // held. Injected anchor/context/already-queued duplicates must be stably
   // filtered without changing the current Track or prepared candidate order.
+  await navigate(albumPath);
+  await waitForScript(`return Boolean(document.querySelector("[data-play-album]"));`, "Album controls");
   const albumPrepared = await api(`/api/tracks/${a1}/up-next`);
   const albumExpected = expectedQueue(albumPrepared, [a1, a2]);
   upNextTransform = (body) => {
@@ -840,10 +874,10 @@ try {
 
   // Missing Track data falls back immediately to one Track, even while the
   // 404 response is deliberately held back.
-  await navigate(albumPath);
-  await waitForScript(`return Boolean(document.querySelector("[data-play-album]"));`, "Album fallback controls");
+  await navigate(`/tracks/${a2}`);
+  await waitForScript(`return Boolean(document.querySelector(".track-detail [data-play-track]"));`, "Track fallback controls");
   upNextMode = "hold-missing";
-  await clickImmediately(`[data-play-track][data-track-id="${a2}"]`, a2, "missing prepared Track");
+  await clickImmediately(`.track-detail [data-play-track]`, a2, "missing prepared Track");
   state = await waitForPlaying("missing prepared Track immediate fallback");
   assert.deepEqual(state.queueIds, [a2]);
   assert.equal(state.upNextState, "loading");
@@ -857,6 +891,8 @@ try {
   assert.equal(state.state, "paused");
 
   // Stale Album data retains only existing context, in its original order.
+  await navigate(albumPath);
+  await waitForScript(`return Boolean(document.querySelector("[data-play-album]"));`, "Album stale controls");
   upNextMode = "hold-stale";
   await clickImmediately("[data-play-album]", a1, "stale prepared Album", a1);
   state = await waitForPlaying("stale Album immediate fallback");

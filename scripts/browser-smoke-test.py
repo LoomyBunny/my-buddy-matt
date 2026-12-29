@@ -304,10 +304,12 @@ class Browser:
             "const slider = document.getElementById('player-volume');"
             "const mute = document.getElementById('player-mute');"
             "return {volume: audio.volume, muted: audio.muted, slider: slider.value,"
-            " sliderDisabled: slider.disabled, output: document.getElementById('player-volume-value').textContent,"
+            " sliderDisabled: slider.disabled,"
+            " outputPresent: Boolean(document.getElementById('player-volume-value')),"
             " valueText: slider.getAttribute('aria-valuetext'),"
-            " pressed: mute.getAttribute('aria-pressed'), button: mute.textContent,"
-            " label: mute.getAttribute('aria-label'), src: audio.src,"
+            " pressed: mute.getAttribute('aria-pressed'),"
+            " icon: mute.querySelector('[data-volume-icon]:not([hidden])').getAttribute('data-volume-icon'),"
+            " button: mute.textContent.trim(), label: mute.getAttribute('aria-label'), src: audio.src,"
             " paused: audio.paused, ended: audio.ended, currentTime: audio.currentTime};"
         )
 
@@ -320,10 +322,10 @@ def assert_volume(browser, volume, muted):
         assert abs(state["volume"] - volume / 100) < 0.001, state
     assert state["muted"] is muted, state
     assert state["slider"] == str(volume), state
-    expected_output = f"{volume}%" + (" (muted)" if muted else "")
-    assert state["output"] == expected_output, state
+    assert state["outputPresent"] is False, state
     assert state["pressed"] == ("true" if muted else "false"), state
-    assert state["button"] == "Mute", state
+    assert state["icon"] == ("muted" if muted else "volume"), state
+    assert state["button"] == "", state
     assert state["label"] == "Mute", state
     expected_value_text = f"{volume} percent" + (", muted" if muted else "")
     assert state["valueText"] == expected_value_text, state
@@ -485,14 +487,14 @@ def exercise_volume_browser(browser, base_url, counter, data_dir):
     clearance = browser.execute(
         "const sidebar = document.getElementById('sidebar');"
         "sidebar.scrollTop = sidebar.scrollHeight;"
-        "const host = sidebar.querySelector('.host-user').getBoundingClientRect();"
+        "const lastLink = sidebar.querySelector('.sidebar-nav a:last-child').getBoundingClientRect();"
         "const player = document.getElementById('player').getBoundingClientRect();"
-        "return {hostBottom: host.bottom, playerTop: player.top,"
+        "return {lastLinkBottom: lastLink.bottom, playerTop: player.top,"
         " scrollTop: sidebar.scrollTop, scrollHeight: sidebar.scrollHeight,"
         " clientHeight: sidebar.clientHeight};"
     )
     assert clearance["scrollTop"] > 0, clearance
-    assert clearance["hostBottom"] <= clearance["playerTop"] + 1, clearance
+    assert clearance["lastLinkBottom"] <= clearance["playerTop"] + 1, clearance
     browser.send_keys(".sidebar-nav a", ESCAPE)
     wait_until(
         lambda: browser.execute("return !document.body.classList.contains('nav-open')"),
@@ -614,9 +616,9 @@ def exercise_volume_browser(browser, base_url, counter, data_dir):
         " thumbnail: thumbnail.textContent, hasSvg: Boolean(thumbnail.querySelector('svg')),"
         " placeholder: trigger.getAttribute('data-album-placeholder')};"
     )
-    assert identity["title"] != "No Track selected", identity
-    assert identity["artists"].startswith("Artists: "), identity
-    assert identity["album"].startswith("Album: "), identity
+    assert identity["title"], identity
+    assert identity["artists"] and not identity["artists"].startswith("Artists: "), identity
+    assert identity["album"] and not identity["album"].startswith("Album: "), identity
     assert identity["hasSvg"] and identity["thumbnail"], identity
     assert identity["placeholder"].startswith("<svg"), identity
 
@@ -795,7 +797,7 @@ def exercise_volume_browser(browser, base_url, counter, data_dir):
         " && player.getAttribute('data-queue-state') === 'idle'"
         " && player.getAttribute('data-queue-track-ids') === ''"
         " && audio.src === ''"
-        " && document.getElementById('player-track').textContent === 'No Track selected';"
+        " && document.getElementById('player-track').textContent === '';"
     )
 
     external_resources = browser.execute(

@@ -12,7 +12,6 @@
   var statusLabel = document.getElementById("player-status");
   var errorLabel = document.getElementById("player-error");
   var volumeSlider = document.getElementById("player-volume");
-  var volumeValue = document.getElementById("player-volume-value");
   var muteToggle = document.getElementById("player-mute");
   var thumbnail = document.getElementById("player-thumbnail");
   var navToggle = document.getElementById("nav-toggle");
@@ -309,16 +308,18 @@
         displayedVolume + " percent" + (muted ? ", muted" : "")
       );
     }
-    if (volumeValue) {
-      volumeValue.textContent =
-        displayedVolume + "%" + (muted ? " (muted)" : "");
-    }
     if (muteToggle) {
       // A toggle keeps a stable name; aria-pressed communicates its state.
-      muteToggle.textContent = "Mute";
       muteToggle.setAttribute("aria-pressed", muted ? "true" : "false");
       muteToggle.setAttribute("aria-label", "Mute");
+      muteToggle.setAttribute("data-icon", muted ? "muted" : "volume");
       muteToggle.title = muted ? "Unmute" : "Mute";
+      muteToggle.querySelectorAll("[data-volume-icon]").forEach(function (icon) {
+        icon.toggleAttribute(
+          "hidden",
+          (icon.getAttribute("data-volume-icon") === "muted") !== muted
+        );
+      });
     }
   }
 
@@ -477,6 +478,10 @@
     setPlayerData("up-next-refill-state", activeSession ? activeSession.refillState : "idle");
     setPlayerData("up-next-refill-run-id", activeSession && activeSession.refillRunId !== null
       ? String(activeSession.refillRunId)
+      : "");
+    setPlayerData("genre-continuation-state", activeSession ? activeSession.genreState : "idle");
+    setPlayerData("genre-anchor-track-id", activeSession && activeSession.genreAnchorTrackId !== null
+      ? String(activeSession.genreAnchorTrackId)
       : "");
     setPlayerData("listened-ms", currentTrackPlayback
       ? String(currentTrackPlayback.listenedMs)
@@ -770,16 +775,16 @@
   }
 
   function defaultStatusMessage(state) {
-    var title = currentTrack ? currentTrack.title : "No Track selected";
+    var title = currentTrack ? currentTrack.title : "";
     var messages = {
-      idle: "Idle — no Track selected",
+      idle: "",
       loading: currentTrack ? "Loading " + title + "…" : "Loading Track…",
       playing: currentTrack ? "Playing " + title : "Playing",
       paused: currentTrack ? "Paused " + title : "Paused",
       ended: currentTrack ? "Ended " + title : "Ended",
       error: currentTrack ? "Playback error — " + title : "Playback error",
     };
-    return messages[state] || state;
+    return messages[state] === undefined ? state : messages[state];
   }
 
   function setPlaybackState(state, message) {
@@ -837,18 +842,18 @@
   }
 
   function syncTrackIdentity() {
-    var title = currentTrack ? currentTrack.title : "No Track selected";
+    var title = currentTrack ? currentTrack.title : "";
     var artists = currentTrack ? currentTrack.artists || "" : "";
     var album = currentTrack ? currentTrack.album || "" : "";
     if (trackLabel) {
       trackLabel.textContent = title;
     }
     if (artistsLabel) {
-      artistsLabel.textContent = artists ? "Artists: " + artists : "";
+      artistsLabel.textContent = artists;
       artistsLabel.hidden = !artists;
     }
     if (albumLabel) {
-      albumLabel.textContent = album ? "Album: " + album : "";
+      albumLabel.textContent = album;
       albumLabel.hidden = !album;
     }
   }
@@ -891,7 +896,7 @@
       }
       seek.setAttribute(
         "aria-valuetext",
-        currentTrack ? "Duration unavailable" : "No Track selected"
+        currentTrack ? "Duration unavailable" : ""
       );
     }
 
@@ -915,7 +920,14 @@
       activeSession && !activeSession.active && activeSession.queueState === "exhausted");
     toggle.disabled = !selected || (!currentTrackPlayback && !replayAvailable) ||
       Boolean(activeSession && activeSession.active && activeSession.queueState === "refilling");
-    toggle.textContent = action;
+    toggle.setAttribute("data-action", action);
+    toggle.querySelectorAll("[data-player-icon]").forEach(function (icon) {
+      var visibleIcon = action === "Pause" ? "pause" : "play";
+      icon.toggleAttribute(
+        "hidden",
+        icon.getAttribute("data-player-icon") !== visibleIcon
+      );
+    });
     toggle.setAttribute(
       "aria-label",
       action + (currentTrack ? " " + currentTrack.title : "")
@@ -1099,6 +1111,7 @@
       fullListenCaptured: false,
       fullListenState: "none",
     };
+    rememberGenreTrack(session, currentTrack.id);
     seeking = false;
     clearError();
     updateThumbnail(currentTrack.albumPlaceholder);
@@ -1111,6 +1124,9 @@
     audio.src = currentTrack.url;
     audio.load();
     startPlayback();
+    if (session.genreActive) {
+      prefetchGenreContinuation(session, session.generation);
+    }
   }
 
   function advanceQueue() {
@@ -1119,7 +1135,7 @@
       return;
     }
     if (session.queueState === "refilling") {
-      return session.refillPromise;
+      return session.genreActive ? session.genrePromise : session.refillPromise;
     }
     finishContentSample();
     var nextIndex = session.index + 1;
@@ -1139,17 +1155,14 @@
       return;
     }
 
-    // Pending/failed initial reads retain A's immediate context-only fallback.
-    // They never turn into ranking requests or an exhaustion refill loop.
-    finishSession("exhausted");
-    setPlaybackState("ended", "Playback Queue exhausted — Ended " +
-      (currentTrack ? currentTrack.title : "Track"));
-    syncControls();
+    // Only after every selected/prepared Queue boundary has been exhausted do
+    // we enter the separate, metadata-genre continuation phase.
+    return continuePastQueue(session);
   }
 
   function finishPreparedQueue(session, generation, anchorTrackId, response) {
     if (!isCurrentSession(session, generation) || !session.active ||
-        session.queueState !== "ready") {
+        session.queueState !== "ready" || session.genreActive) {
       return;
     }
     if (!response || Number(response.anchor_track_id) !== anchorTrackId ||
@@ -1207,7 +1220,7 @@
       finishPreparedQueue(session, generation, anchorTrackId, response);
     }).catch(function () {
       if (!isCurrentSession(session, generation) || !session.active ||
-          session.queueState !== "ready") {
+          session.queueState !== "ready" || session.genreActive) {
         return;
       }
       // Missing, stale, pending, unavailable, malformed, and failed reads all
@@ -1297,11 +1310,7 @@
     session.refillProvenance = response.provenance;
     if (appended.length === 0) {
       session.refillState = "exhausted";
-      finishSession("exhausted");
-      setPlaybackState("ended", "Playback Queue exhausted — no more Up Next Tracks — Ended " +
-        (currentTrack ? currentTrack.title : "Track"));
-      syncControls();
-      return;
+      return continuePastQueue(session);
     }
 
     // Prepared order is authoritative. Existing entries and the current index
@@ -1377,6 +1386,258 @@
     return promise;
   }
 
+  function rememberGenreTrack(session, trackId) {
+    if (!session || !Number.isFinite(trackId) || trackId <= 0) {
+      return;
+    }
+    // A rolling window, not an ever-growing Session Queue. Re-adding an ID
+    // moves it to the newest position and keeps the exclusion list unique.
+    session.genreHistory = session.genreHistory.filter(function (id) {
+      return id !== trackId;
+    });
+    session.genreHistory.push(trackId);
+    if (session.genreHistory.length > 50) {
+      session.genreHistory = session.genreHistory.slice(-50);
+    }
+  }
+
+  function cancelGenreContinuation(session) {
+    if (!session) {
+      return;
+    }
+    if (session.genreState === "pending") {
+      session.genreState = "cancelled";
+    }
+    if (session.genreController) {
+      session.genreController.abort();
+      session.genreController = null;
+    }
+    session.genrePromise = null;
+    session.genrePrefetch = null;
+    session.genreBoundaryWaiting = false;
+  }
+
+  function continuePastQueue(session) {
+    if (!isCurrentSession(session, session.generation) || !session.active) {
+      return;
+    }
+    if (!currentTrack) {
+      finishSession("exhausted");
+      syncControls();
+      return;
+    }
+    if (!session.genreActive) {
+      // Pin the original boundary Track's genres for the whole continuation,
+      // rather than allowing each new Track to drift into another genre.
+      session.genreActive = true;
+      session.genreAnchorTrackId = currentTrack.id;
+      session.genreAfterTrackId = currentTrack.id;
+      session.genreState = "idle";
+      session.upNextState = "exhausted";
+    }
+    return advanceGenreContinuation(session, session.generation);
+  }
+
+  function prefetchGenreContinuation(session, generation) {
+    if (!isCurrentSession(session, generation) || !session.active ||
+        !session.genreActive || session.queueState !== "ready" ||
+        session.genreState !== "idle" || session.genrePrefetch ||
+        session.genreAnchorTrackId === null) {
+      return session.genrePromise;
+    }
+    // The audio has already been dispatched. This local indexed lookup runs
+    // during the current Track so the next boundary normally has no wait.
+    return requestGenreContinuation(session, generation);
+  }
+
+  function advanceGenreContinuation(session, generation) {
+    if (!isCurrentSession(session, generation) || !session.active ||
+        !session.genreActive) {
+      return session.genrePromise;
+    }
+    if (session.genreState === "ready" && session.genrePrefetch) {
+      var response = session.genrePrefetch;
+      session.genrePrefetch = null;
+      session.genrePromise = null;
+      session.genreState = "idle";
+      session.genreBoundaryWaiting = true;
+      session.queueState = "ready";
+      return applyGenreResponse(session, generation, response);
+    }
+    if (session.genreState === "failed") {
+      session.genreBoundaryWaiting = true;
+      failGenreContinuation(session, generation);
+      return session.genrePromise;
+    }
+    if (session.genreState !== "pending" && session.genreState !== "idle") {
+      return session.genrePromise;
+    }
+
+    // Natural ends, explicit skips, and player-toggle retries all share the
+    // same prefetch/request and become a single boundary wait.
+    session.genreBoundaryWaiting = true;
+    session.queueState = "refilling";
+    if (!audio.paused) {
+      ignoreNextPause = true;
+      audio.pause();
+    }
+    setPlaybackState(audio.ended ? "ended" : "paused",
+      "Preparing same-genre continuation — " +
+        (currentTrack ? currentTrack.title : "Track"));
+    syncControls();
+    if (session.genreState === "pending") {
+      return session.genrePromise;
+    }
+    return requestGenreContinuation(session, generation);
+  }
+
+  function requestGenreContinuation(session, generation) {
+    if (session.genreState === "pending") {
+      return session.genrePromise;
+    }
+    var payload = {
+      after_track_id: session.genreAfterTrackId,
+      exclude_track_ids: session.genreHistory.slice(-50),
+    };
+    var path = "/api/tracks/" + encodeURIComponent(session.genreAnchorTrackId) +
+      "/genre-continuation";
+    var controller = typeof AbortController === "function" ? new AbortController() : null;
+    var options = {
+      method: "POST",
+      headers: { "Accept": "application/json", "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    };
+    if (controller) {
+      options.signal = controller.signal;
+    }
+    session.genreState = "pending";
+    session.genreController = controller;
+    session.genrePrefetch = null;
+    syncSessionData();
+
+    var promise = fetch(path, options).then(function (response) {
+      if (!response.ok) {
+        throw new Error("Genre continuation returned HTTP " + response.status);
+      }
+      return response.json();
+    }).then(function (response) {
+      return finishGenreRequest(session, generation, response);
+    }).catch(function () {
+      failGenreContinuation(session, generation);
+    });
+    session.genrePromise = promise;
+    return promise;
+  }
+
+  function validGenreResponse(session, response) {
+    if (!response || Number(response.anchor_track_id) !== session.genreAnchorTrackId ||
+        !Number.isInteger(response.after_track_id) || response.after_track_id < 0 ||
+        typeof response.wrapped !== "boolean" ||
+        typeof response.exhausted !== "boolean" ||
+        !Array.isArray(response.matched_genres)) {
+      return false;
+    }
+    if (response.track === null) {
+      return response.exhausted;
+    }
+    if (response.exhausted || response.matched_genres.length === 0) {
+      return false;
+    }
+    try {
+      var track = trackFromPreparedCandidate(response.track);
+      return validTrack(track) && Number(response.after_track_id) === track.id;
+    } catch (error) {
+      return false;
+    }
+  }
+
+  function finishGenreRequest(session, generation, response) {
+    if (!isCurrentSession(session, generation) || !session.active ||
+        !session.genreActive || session.genreState !== "pending") {
+      return;
+    }
+    if (!validGenreResponse(session, response)) {
+      failGenreContinuation(session, generation);
+      return;
+    }
+    session.genreController = null;
+    session.genrePrefetch = response;
+    session.genreState = "ready";
+    syncSessionData();
+    if (session.genreBoundaryWaiting) {
+      session.genreBoundaryWaiting = false;
+      return advanceGenreContinuation(session, generation);
+    }
+    return response;
+  }
+
+  function applyGenreResponse(session, generation, response) {
+    if (!isCurrentSession(session, generation) || !session.active ||
+        !session.genreActive) {
+      return;
+    }
+    if (response.track === null) {
+      session.genreState = "exhausted";
+      session.genrePromise = null;
+      finishSession("exhausted");
+      setPlaybackState("ended", "Playback Queue exhausted — no more same-genre Tracks — Ended " +
+        (currentTrack ? currentTrack.title : "Track"));
+      syncControls();
+      return;
+    }
+
+    var track = trackFromPreparedCandidate(response.track);
+    // Independently enforce the rolling window even if a stale or malformed
+    // server response slips through; never append a repeated Track.
+    if (!validTrack(track) || session.genreHistory.indexOf(track.id) !== -1) {
+      failGenreContinuation(session, generation);
+      return;
+    }
+    session.genreAfterTrackId = Number(response.after_track_id);
+    // The original Queue is already exhausted. Keep only the current
+    // continuation Track visible; genreHistory retains the rolling exclusions.
+    session.queue = [track];
+    session.index = 0;
+    session.queueState = "ready";
+    session.genreState = "idle";
+    session.genrePromise = null;
+    session.genrePrefetch = null;
+    session.genreBoundaryWaiting = false;
+    syncSessionData();
+    loadQueueTrack(0, createPlaybackId("playback"), {});
+  }
+
+  function failGenreContinuation(session, generation) {
+    if (!isCurrentSession(session, generation) || !session.active ||
+        !session.genreActive) {
+      return;
+    }
+    if (!session.genreBoundaryWaiting && !audio.ended) {
+      // A background prefetch failure must not interrupt healthy playback.
+      // Report it at the boundary instead.
+      session.genreController = null;
+      session.genrePromise = null;
+      session.genrePrefetch = null;
+      session.genreState = "failed";
+      syncSessionData();
+      return;
+    }
+    session.genreController = null;
+    session.genrePromise = null;
+    session.genrePrefetch = null;
+    session.genreBoundaryWaiting = false;
+    session.genreState = "failed";
+    finishSession("exhausted");
+    if (errorLabel) {
+      errorLabel.textContent =
+        "Could not prepare same-genre continuation. Listening history was preserved.";
+      errorLabel.hidden = false;
+    }
+    setPlaybackState("ended", "Same-genre continuation failed — Ended " +
+      (currentTrack ? currentTrack.title : "Track"));
+    syncControls();
+  }
+
   function beginManualSession(selection, context, options) {
     context = uniqueTracks(context);
     if (context.length === 0) {
@@ -1389,6 +1650,7 @@
     if (activeSession) {
       activeSession.active = false;
       cancelRefill(activeSession);
+      cancelGenreContinuation(activeSession);
       activeSession.queue = [];
     }
     if (!audio.paused) {
@@ -1406,13 +1668,22 @@
       queue: context.slice(),
       index: 0,
       queueState: "ready",
-      upNextState: "loading",
+      upNextState: options.upNext === false ? "disabled" : "loading",
       refillState: "idle",
       refillPromise: null,
       refillController: null,
       refillRunId: null,
       refillAfterPosition: null,
       refillProvenance: null,
+      genreActive: false,
+      genreAnchorTrackId: null,
+      genreAfterTrackId: 0,
+      genreState: "idle",
+      genrePromise: null,
+      genreController: null,
+      genrePrefetch: null,
+      genreBoundaryWaiting: false,
+      genreHistory: [],
       active: true,
       generation: generation,
     };
@@ -1431,11 +1702,13 @@
     updateProgress(0);
 
     // Every selection starts its existing context in the original User-action
-    // call stack. The prepared read may complete the Queue later, but audio and
-    // the context-only fallback never wait for it.
+    // call stack. When enabled, the prepared read may complete the Queue later,
+    // but audio and the context-only fallback never wait for it.
     syncSessionData();
     loadQueueTrack(0, session.startingTrackPlaybackId, options);
-    readPreparedUpNext(session, generation, session.startingTrackId);
+    if (options.upNext !== false) {
+      readPreparedUpNext(session, generation, session.startingTrackId);
+    }
   }
 
   document.addEventListener("click", function (event) {
@@ -1447,10 +1720,29 @@
         return;
       }
       event.preventDefault();
+      var trackContext = [track];
+      var upNext = true;
+      // Dedicated Album page picks continue through the remaining Album order
+      // and stop at its boundary instead of appending Up Next candidates.
+      var albumContainer = trackTrigger.closest(".album");
+      if (albumContainer) {
+        var albumTracks = contextTracks(albumContainer);
+        var selectedIndex = -1;
+        for (var trackIndex = 0; trackIndex < albumTracks.length; trackIndex += 1) {
+          if (albumTracks[trackIndex].id === track.id) {
+            selectedIndex = trackIndex;
+            break;
+          }
+        }
+        if (selectedIndex >= 0) {
+          trackContext = albumTracks.slice(selectedIndex);
+          upNext = false;
+        }
+      }
       beginManualSession(
         { kind: "track", id: track.id },
-        [track],
-        { mixGenerationKey: track.mixGenerationKey }
+        trackContext,
+        { mixGenerationKey: track.mixGenerationKey, upNext: upNext }
       );
       return;
     }
@@ -1693,6 +1985,7 @@
     if (activeSession) {
       activeSession.active = false;
       cancelRefill(activeSession);
+      cancelGenreContinuation(activeSession);
       activeSession.queue = [];
     }
   }
