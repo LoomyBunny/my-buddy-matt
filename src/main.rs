@@ -54,13 +54,27 @@ async fn main() -> Result<()> {
         .await
         .with_context(|| format!("failed to listen on port {}", config.port))?;
 
-    let _library_watcher = scan_lifecycle::watch_library(&config.music_dir, scan_scheduler.clone())
-        .context("failed to initialize the persistent Library watcher")?;
-    scan_scheduler
-        .request()
-        .await
-        .context("failed to start the initial Library scan")?;
-    let _periodic_reconciliation = scan_scheduler.spawn_periodic_reconciliation();
+    let server = async move {
+        axum::serve(listener, routes::router(state))
+            .with_graceful_shutdown(shutdown_signal())
+            .await
+    };
+    tokio::pin!(server);
+
+    let scanner_music_dir = config.music_dir.clone();
+    let initialize_scanner = async move {
+        // Start the fallback clock immediately, but install the watcher before
+        // the initial scan so local events during that scan are not lost.
+        let _periodic_reconciliation = scan_scheduler.spawn_periodic_reconciliation();
+        let _library_watcher =
+            scan_lifecycle::watch_library(&scanner_music_dir, scan_scheduler.clone())
+                .context("failed to initialize the persistent Library watcher")?;
+        scan_scheduler
+            .request()
+            .await
+            .context("failed to start the initial Library scan")?;
+        std::future::pending::<Result<()>>().await
+    };
 
     tracing::info!(
         port = config.port,
@@ -69,10 +83,16 @@ async fn main() -> Result<()> {
         "my-buddy-matt is ready"
     );
 
-    axum::serve(listener, routes::router(state))
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .context("HTTP server failed")?;
+    // Recursive watcher setup can be slow on large network Libraries. Poll it
+    // alongside HTTP so startup remains browsable and health checks stay prompt.
+    tokio::select! {
+        result = &mut server => {
+            result.context("HTTP server failed")?;
+        }
+        result = initialize_scanner => {
+            result?;
+        }
+    }
 
     Ok(())
 }

@@ -75,7 +75,8 @@ If the configured Music folder is absent at startup, its parent is watched until
 the folder appears. A periodic reconciliation also runs every
 `SCAN_RECONCILE_INTERVAL_SECS`, covering missed events and network mounts such as
 NFS where changes made by remote clients may not emit local filesystem
-notifications.
+notifications. Scanner initialization runs alongside the HTTP server so recursive
+watcher setup on a large network Library does not block health checks or browsing.
 
 Scan completion covers Library discovery and Metadata only. It is **not** an
 Enrichment clean flag and never opts a User into sonic analysis. Any future
