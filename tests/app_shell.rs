@@ -3459,10 +3459,11 @@ async fn enrichment_import_persists_valid_sidecar_and_rejects_invalid_sources() 
     let actual_sha = sha256_hex(&fixture.music_dir.join(&preferred_path));
     let sidecar = build_valid_sidecar(&actual_sha);
 
-    // Valid import against the preferred Media File succeeds.
+    // A conditional automatic import succeeds while the Track is unscanned.
     let import_body = serde_json::json!({
         "media_file_id": preferred_id,
         "sidecar": sidecar,
+        "require_absent": true,
     });
     let ok = http_post_json(app.port, "/api/enrichment/import", &import_body.to_string()).unwrap();
     assert_eq!(ok.status, 201, "valid import should succeed: {}", ok.body);
@@ -3485,6 +3486,19 @@ async fn enrichment_import_persists_valid_sidecar_and_rejects_invalid_sources() 
     assert_eq!(summary["genre_count"].as_i64(), Some(87));
     assert_eq!(summary["source_sha256"].as_str(), Some(actual_sha.as_str()));
     assert_eq!(summary["analyzer_version"].as_str(), Some("2.1-beta6-test"));
+
+    // A competing automatic import cannot overwrite the row committed above.
+    let conflict =
+        http_post_json(app.port, "/api/enrichment/import", &import_body.to_string()).unwrap();
+    assert_eq!(conflict.status, 409, "{}", conflict.body);
+    assert!(conflict.body.contains("already has Enrichment"));
+    let enrichment_rows: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM track_enrichment WHERE track_id = ?")
+            .bind(track_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(enrichment_rows, 1);
 
     // The row is readable back with sonic descriptors and provenance.
     let stored = sqlx::query_as::<_, (String, String, Option<f64>, Option<String>, String)>(

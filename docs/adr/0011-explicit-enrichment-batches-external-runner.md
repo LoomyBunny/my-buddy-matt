@@ -1,6 +1,6 @@
 # Explicit Enrichment Batches coordinate an external runner
 
-**Status: Proposed; not effective until maintainer approval.**
+**Status: Proposed; not effective until maintainer approval. ADR-0013 separately supersedes its external-runner and no-automatic-start restrictions for the maintainer's requested container startup service.**
 
 H-computed sonic Enrichment uses bounded, Host-selected **Enrichment Batches** with app-owned checkpoints, while analysis remains in an explicitly started external sidecar under ADR-0006. Pending batches never auto-start, one sequential queue runner is active at a time, attempt fences make resume/cancellation safe, and H provides no whole-Library selector, scheduler, or outbound setup. The standalone manual Album/Track pilot and manual sidecar import remain separate explicit paths.
 

@@ -1,6 +1,6 @@
 # Mix candidates, optional Essentia sidecar, and Track-level sonic Enrichment
 
-> ADR-0007 supersedes the raw Play Event recording model formerly described here; the candidate, snapshot, and Essentia decisions remain.
+> ADR-0007 supersedes the raw Play Event recording model formerly described here. ADR-0013 supersedes this ADR's external-runner location and manual-only deployment restrictions; the candidate, snapshot, source/hash, and import validation decisions remain.
 
 Daily Mix candidates are ephemeral generated playlists built from local Full Listens, embedded genre Tags, and optional sonic Enrichment. Viewing or refreshing a candidate saves nothing; first playback of a candidate Track saves an immutable Mix snapshot, with subsequent attribution following ADR-0007's Playback Session model. Four Mix kinds are generated daily: Popular 30, Popular 90, Deep Cuts, and Discovery.
 

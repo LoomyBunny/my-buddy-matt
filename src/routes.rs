@@ -1855,6 +1855,9 @@ fn enrichment_error_response(error: enrichment::ImportError) -> Response {
         enrichment::ImportError::Invalid(message) => {
             (StatusCode::BAD_REQUEST, message).into_response()
         }
+        enrichment::ImportError::AlreadyPresent(message) => {
+            (StatusCode::CONFLICT, message).into_response()
+        }
         enrichment::ImportError::Internal(error) => {
             internal_error(error, "Enrichment import failed")
         }

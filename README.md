@@ -14,10 +14,13 @@ docker pull ghcr.io/loomybunny/my-buddy-matt:latest
 
 ### Run with Docker
 
-Mount your music folder read-only at `/music` and a writable data directory at
-`/data`. The app never writes to the music folder and makes no outbound network
-calls unless you explicitly request the one-Album MusicBrainz pilot (search,
-verification, refresh, or supplementary raw caching). Ordinary scans, browsing,
+Mount your music folder read-only at `/music`, a writable data directory at
+`/data`, and the pinned Essentia runtime at `/opt/essentia:ro`. The runtime
+directory contains `venv/lib/python3.12/site-packages/` and `models/`; only
+those files are mounted, never host `/usr`, `/lib`, or `/lib64`. The app never
+writes to the music folder and makes no outbound network calls unless you
+explicitly request the one-Album MusicBrainz pilot (search, verification,
+refresh, or supplementary raw caching). Ordinary scans, Enrichment, browsing,
 and Mixes remain offline.
 
 ```sh
@@ -26,15 +29,19 @@ docker run --rm \
   -p 8080:8080 \
   -v /path/to/your/music:/music:ro \
   -v my-buddy-matt-data:/data \
+  -v /path/to/essentia-runtime:/opt/essentia:ro \
   ghcr.io/loomybunny/my-buddy-matt:latest
 ```
 
 Open <http://localhost:8080>. The data volume holds the SQLite database
-(`app.db`), so the default Host User and later data survive container restarts.
+(`app.db`) and resumable Enrichment output under `enrichment/`, so the default
+Host User, later data, and interrupted imports survive container restarts. Set
+`ENRICHMENT_ENABLED=0` (or create `/data/enrichment/opt-out`) to run only the app.
 
 ### Run with Docker Compose
 
-Edit `docker-compose.yml` so `./music` points at your music folder, then:
+Edit `docker-compose.yml` so `./music` points at your music folder and set
+`ESSENTIA_RUNTIME_DIR` to the pinned runtime directory, then:
 
 ```sh
 docker compose up -d
@@ -47,6 +54,8 @@ docker compose up -d
 | `MUSIC_DIR`          | `/music` | Read-only folder containing the Library's files |
 | `DATA_DIR`           | `/data`  | Writable folder for the SQLite database         |
 | `PORT`               | `8080`   | HTTP listen port (publish the same port on the host) |
+| `ENRICHMENT_ENABLED` | `1`      | Start one same-container Essentia pass after the initial Library scan; `0` disables it |
+| `ENRICHMENT_POLL_SECONDS` | `1` | Interval used while waiting for app health and the current initial Library scan |
 | `SCAN_EVENT_DEBOUNCE_MS` | `250` | Quiet period used to coalesce filesystem events before a Library reconciliation |
 | `SCAN_RECONCILE_INTERVAL_SECS` | `300` | Interval between periodic Library reconciliation requests, including when filesystem events are unavailable |
 | `MUSICBRAINZ_BASE_URL` | `https://musicbrainz.org/ws/2` | WS/2 root used only by explicit pilot actions |
@@ -79,16 +88,15 @@ notifications. Scanner initialization runs alongside the HTTP server so recursiv
 watcher setup on a large network Library does not block health checks or browsing.
 
 Scan completion covers Library discovery and Metadata only. It is **not** an
-Enrichment clean flag and never opts a User into sonic analysis. Any future
-Library-clean state belongs exclusively to the optional Enrichment backfill
-lifecycle; it must not gate or disable discovery and Metadata updates. Automatic
-sonic Enrichment remains separate and explicitly opt-in.
+Enrichment clean flag and must not gate or disable discovery and Metadata
+updates. When enabled, the separate Enrichment service waits for the current
+container's initial Library scan before selecting work.
 
 ### Daily Mixes and Enrichment
 
 The app generates four daily Mix candidates from local listening history and embedded genres: Popular 30, Popular 90, Deep Cuts, and Discovery. Candidates are ephemeral — nothing is saved until you play a Track, which saves an immutable Mix snapshot. Track and Mix pages include persistent Like, Dislike, Not interested, and Exclude Artist controls; feedback changes future Mix and Up Next candidates without altering saved Mixes or listening history, and HTMX submission preserves the active Playback Session.
 
-Optional sonic Enrichment (BPM, key, energy, loudness, genre scores) can be imported from an external Essentia sidecar via `POST /api/enrichment/import`. The sidecar runs outside the container; only pinned model hashes are accepted. See `docs/adr/0006-mix-candidates-optional-essentia-sidecar.md` for the design and `docs/essentia-batch.md` for the explicit, resumable local Album/Track batch pilot. The offline `/metadata` page reports real Library coverage and missing or conflicting metadata without making network requests.
+Optional sonic Enrichment (BPM, key, energy, loudness, genre scores) is imported through `POST /api/enrichment/import`; only pinned model hashes are accepted. The container entrypoint supervises the app and one Essentia subprocess **in the same container**. After the initial Library scan, automatic mode analyzes only Tracks with no Enrichment row—current or stale rows are both skipped—and then exits without a restart loop. Later container starts repeat that selection, while persistent sidecars resume interrupted imports without repeating inference. Automatic imports use a transactional `require_absent` check so a competing importer cannot be overwritten. Explicit Album/Track runs remain available for deliberate reanalysis. See `docs/adr/0013-container-startup-essentia-enrichment.md` and `docs/essentia-batch.md`. The offline `/metadata` page reports real Library coverage and missing or conflicting metadata without making network requests.
 
 ### Playback and recommendation contracts
 
