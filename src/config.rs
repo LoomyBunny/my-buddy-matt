@@ -11,6 +11,7 @@ pub const DEFAULT_DATA_DIR: &str = "/data";
 pub const DEFAULT_PORT: u16 = 8080;
 pub const DEFAULT_SCAN_BATCH_SIZE: usize = 25;
 pub const DEFAULT_SCAN_EVENT_DEBOUNCE_MS: u64 = 250;
+pub const DEFAULT_SCAN_RECONCILE_INTERVAL_SECS: u64 = 300;
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -21,6 +22,7 @@ pub struct Config {
     pub scan_batch_size: usize,
     pub scan_batch_delay: Duration,
     pub scan_event_debounce: Duration,
+    pub scan_reconcile_interval: Duration,
     pub test_scan_gate_dir: Option<PathBuf>,
     pub up_next_batch_size: usize,
     pub up_next_candidate_limit: usize,
@@ -78,6 +80,15 @@ impl Config {
                 .with_context(|| format!("invalid scan event debounce {value:?}"))?,
             None => DEFAULT_SCAN_EVENT_DEBOUNCE_MS,
         };
+        let scan_reconcile_interval_secs = match optional_env("SCAN_RECONCILE_INTERVAL_SECS")? {
+            Some(value) => value
+                .parse::<u64>()
+                .with_context(|| format!("invalid scan reconciliation interval {value:?}"))?,
+            None => DEFAULT_SCAN_RECONCILE_INTERVAL_SECS,
+        };
+        if scan_reconcile_interval_secs == 0 {
+            anyhow::bail!("SCAN_RECONCILE_INTERVAL_SECS must be at least 1");
+        }
         let test_scan_gate_dir =
             optional_env("MY_BUDDY_MATT_TEST_SCAN_GATE_DIR")?.map(PathBuf::from);
         let up_next_defaults = UpNextOptions::default();
@@ -117,6 +128,7 @@ impl Config {
             scan_batch_size,
             scan_batch_delay: Duration::from_millis(scan_delay_ms),
             scan_event_debounce: Duration::from_millis(scan_event_debounce_ms),
+            scan_reconcile_interval: Duration::from_secs(scan_reconcile_interval_secs),
             test_scan_gate_dir,
             up_next_batch_size,
             up_next_candidate_limit,

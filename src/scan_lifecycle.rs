@@ -70,9 +70,24 @@ pub async fn run_scan(
     finish_derived_data(&pool, succeeded, &weights, &up_next_options, &worker_token).await;
 }
 
-/// Cloneable entry point shared by startup, filesystem events, and manual rescans.
-/// Library discovery and Metadata updates are always enabled; sonic Enrichment is
-/// deliberately not part of this scheduler.
+#[derive(Debug, Clone, Copy)]
+pub struct ScanSchedule {
+    pub event_debounce: Duration,
+    pub reconcile_interval: Duration,
+}
+
+impl Default for ScanSchedule {
+    fn default() -> Self {
+        Self {
+            event_debounce: Duration::from_millis(250),
+            reconcile_interval: Duration::from_secs(300),
+        }
+    }
+}
+
+/// Cloneable entry point shared by startup, filesystem events, periodic
+/// reconciliation, and manual rescans. Library discovery and Metadata updates are
+/// always enabled; sonic Enrichment is deliberately not part of this scheduler.
 #[derive(Clone)]
 pub struct ScanScheduler {
     pool: SqlitePool,
@@ -81,7 +96,7 @@ pub struct ScanScheduler {
     up_next_options: UpNextOptions,
     weights: MixWeights,
     coordinator: Arc<ScanCoordinator>,
-    event_debounce: Duration,
+    schedule: ScanSchedule,
     debounce_generation: Arc<AtomicU64>,
 }
 
@@ -93,7 +108,7 @@ impl ScanScheduler {
         up_next_options: UpNextOptions,
         weights: MixWeights,
         coordinator: Arc<ScanCoordinator>,
-        event_debounce: Duration,
+        schedule: ScanSchedule,
     ) -> Self {
         Self {
             pool,
@@ -102,7 +117,7 @@ impl ScanScheduler {
             up_next_options,
             weights,
             coordinator,
-            event_debounce,
+            schedule,
             debounce_generation: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -124,7 +139,7 @@ impl ScanScheduler {
             .wrapping_add(1);
         let scheduler = self.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(scheduler.event_debounce).await;
+            tokio::time::sleep(scheduler.schedule.event_debounce).await;
             if scheduler.debounce_generation.load(Ordering::SeqCst) != generation {
                 return;
             }
@@ -132,6 +147,20 @@ impl ScanScheduler {
                 tracing::error!(%error, "failed to start filesystem-triggered Library scan");
             }
         });
+    }
+
+    /// Periodically reconcile even when no filesystem event is delivered. This is
+    /// required for network mounts whose remote-client changes are invisible to
+    /// local watcher APIs. The first check occurs after one full interval.
+    pub fn spawn_periodic_reconciliation(&self) -> ScannerBackgroundTask {
+        let scheduler = self.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(scheduler.schedule.reconcile_interval).await;
+                scheduler.request_background();
+            }
+        });
+        ScannerBackgroundTask { task }
     }
 
     async fn request_now(&self) -> Result<bool> {
@@ -191,12 +220,12 @@ impl ScanScheduler {
     }
 }
 
-/// Owns the filesystem watcher for the same lifetime as the HTTP server.
-pub struct LibraryWatcher {
+/// Owns a background scanner task for the same lifetime as the HTTP server.
+pub struct ScannerBackgroundTask {
     task: JoinHandle<()>,
 }
 
-impl Drop for LibraryWatcher {
+impl Drop for ScannerBackgroundTask {
     fn drop(&mut self) {
         self.task.abort();
     }
@@ -211,7 +240,7 @@ enum WatchState {
 /// Watch the Library recursively, or watch its parent until a missing Library
 /// folder is created. The initial watch is installed before the initial scan so
 /// changes during that scan are queued rather than lost.
-pub fn watch_library(music_dir: &Path, scheduler: ScanScheduler) -> Result<LibraryWatcher> {
+pub fn watch_library(music_dir: &Path, scheduler: ScanScheduler) -> Result<ScannerBackgroundTask> {
     let (sender, mut receiver) = mpsc::unbounded_channel::<notify::Result<Event>>();
     let mut watcher = notify::recommended_watcher(move |event| {
         let _ = sender.send(event);
@@ -304,7 +333,7 @@ pub fn watch_library(music_dir: &Path, scheduler: ScanScheduler) -> Result<Libra
         }
     });
 
-    Ok(LibraryWatcher { task })
+    Ok(ScannerBackgroundTask { task })
 }
 
 /// Ignore read-side notifications so scanning does not schedule itself. Unknown
@@ -321,6 +350,8 @@ fn is_library_change(event: &Event) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use notify_types::event::{CreateKind, DataChange, RemoveKind, RenameMode};
 
     use super::*;
@@ -341,6 +372,68 @@ mod tests {
         coordinator.finish();
         assert!(coordinator.request());
         coordinator.finish();
+    }
+
+    #[tokio::test]
+    async fn periodic_reconciliation_ingests_without_a_filesystem_watcher() {
+        fs::create_dir_all("/tmp/opencode").unwrap();
+        let temp = tempfile::Builder::new()
+            .prefix("scan-periodic-")
+            .tempdir_in("/tmp/opencode")
+            .unwrap();
+        let music_dir = temp.path().join("music");
+        let data_dir = temp.path().join("data");
+        fs::create_dir_all(&music_dir).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/track.flac");
+        fs::copy(&fixture, music_dir.join("one.flac")).unwrap();
+
+        let pool = db::open(&data_dir).await.unwrap();
+        let scheduler = ScanScheduler::new(
+            pool.clone(),
+            music_dir.clone(),
+            ScanOptions {
+                batch_size: 25,
+                batch_delay: Duration::ZERO,
+                test_gate_dir: None,
+            },
+            UpNextOptions::default(),
+            MixWeights::default(),
+            Arc::new(ScanCoordinator::new(false)),
+            ScanSchedule {
+                event_debounce: Duration::ZERO,
+                reconcile_interval: Duration::from_millis(50),
+            },
+        );
+        assert!(scheduler.request().await.unwrap());
+        wait_for_completed_media_file_count(&pool, 1).await;
+
+        // No watch_library call exists in this test. Only the periodic task can
+        // discover this second Media File.
+        fs::copy(&fixture, music_dir.join("two.flac")).unwrap();
+        let _periodic = scheduler.spawn_periodic_reconciliation();
+        wait_for_completed_media_file_count(&pool, 2).await;
+    }
+
+    async fn wait_for_completed_media_file_count(pool: &SqlitePool, expected: i64) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let (state, count) = sqlx::query_as::<_, (String, i64)>(
+                "SELECT (SELECT state FROM scan_status WHERE id = 1), \
+                 (SELECT COUNT(*) FROM media_files)",
+            )
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            if state == "completed" && count == expected {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "scan did not reach completed with {expected} Media Files; state={state}, count={count}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     #[test]

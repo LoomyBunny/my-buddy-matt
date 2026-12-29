@@ -48,6 +48,7 @@ docker compose up -d
 | `DATA_DIR`           | `/data`  | Writable folder for the SQLite database         |
 | `PORT`               | `8080`   | HTTP listen port (publish the same port on the host) |
 | `SCAN_EVENT_DEBOUNCE_MS` | `250` | Quiet period used to coalesce filesystem events before a Library reconciliation |
+| `SCAN_RECONCILE_INTERVAL_SECS` | `300` | Interval between periodic Library reconciliation requests, including when filesystem events are unavailable |
 | `MUSICBRAINZ_BASE_URL` | `https://musicbrainz.org/ws/2` | WS/2 root used only by explicit pilot actions |
 | `MUSICBRAINZ_CURL`   | `curl`   | curl executable used for production HTTPS transport |
 | `EXPECTED_AUTHORITIES` | loopback addresses with the configured `PORT` | Comma-separated `host[:port]` allowlist required on MusicBrainz POST Origin and Host; set your public Instance authority explicitly |
@@ -71,7 +72,10 @@ Tag changes, renames, and removals trigger the same transactional scan lifecycle
 the manual `/rescan` action. Event bursts are coalesced, and events arriving during
 a scan cause one follow-up reconciliation rather than overlapping Library scans.
 If the configured Music folder is absent at startup, its parent is watched until
-the folder appears.
+the folder appears. A periodic reconciliation also runs every
+`SCAN_RECONCILE_INTERVAL_SECS`, covering missed events and network mounts such as
+NFS where changes made by remote clients may not emit local filesystem
+notifications.
 
 Scan completion covers Library discovery and Metadata only. It is **not** an
 Enrichment clean flag and never opts a User into sonic analysis. Any future

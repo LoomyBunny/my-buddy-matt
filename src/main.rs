@@ -34,7 +34,10 @@ async fn main() -> Result<()> {
         up_next_options,
         mix_weights.clone(),
         Arc::new(library::ScanCoordinator::new(false)),
-        config.scan_event_debounce,
+        scan_lifecycle::ScanSchedule {
+            event_debounce: config.scan_event_debounce,
+            reconcile_interval: config.scan_reconcile_interval,
+        },
     );
     let state = Arc::new(routes::AppState {
         pool: pool.clone(),
@@ -57,6 +60,7 @@ async fn main() -> Result<()> {
         .request()
         .await
         .context("failed to start the initial Library scan")?;
+    let _periodic_reconciliation = scan_scheduler.spawn_periodic_reconciliation();
 
     tracing::info!(
         port = config.port,

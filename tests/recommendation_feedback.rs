@@ -1082,7 +1082,7 @@ async fn start_app(fixture: &Fixture, transport: Arc<CountingTransport>) -> Runn
             up_next::UpNextOptions::default(),
             MixWeights::default(),
             Arc::new(library::ScanCoordinator::new(false)),
-            Duration::ZERO,
+            scan_lifecycle::ScanSchedule::default(),
         ),
         mix_cache: Arc::new(MixCache::new()),
         daily_artists_cache: Arc::new(DailyArtistsCache::new()),
