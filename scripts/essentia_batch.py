@@ -12,6 +12,8 @@ import argparse
 import copy
 import hashlib
 import json
+import logging
+from logging.handlers import RotatingFileHandler
 import math
 import os
 from pathlib import Path
@@ -46,6 +48,9 @@ LICENSE_WARNING = (
     "Official MTG model-page and downloaded license notices conflict; "
     "local noncommercial evaluation only and no model redistribution."
 )
+LOG_MAX_BYTES = 5 * 1024 * 1024
+LOG_BACKUP_COUNT = 2
+LOGGER = logging.getLogger("my-buddy-matt.essentia-batch")
 
 EMBEDDING_SHA256 = "3ed9af50d5367c0b9c795b294b00e7599e4943244f4cbd376869f3bfc87721b1"
 CLASSIFIER_SHA256 = "a46f94fd85b03b403d6498a820e3ee652e05a24fc2a344d84545ac36224e698e"
@@ -170,6 +175,58 @@ def atomic_write_json(path: Path, value: Any) -> None:
     atomic_write_bytes(path, pretty_json(value))
 
 
+def close_logging() -> None:
+    for handler in LOGGER.handlers[:]:
+        LOGGER.removeHandler(handler)
+        handler.close()
+
+
+def configure_logging(
+    log_path: Path, music_dir: Path, protected_paths: Iterable[Path] = ()
+) -> None:
+    """Write bounded runner logs; native library diagnostics are suppressed separately."""
+
+    resolved_music = music_dir.resolve(strict=True)
+    resolved_log = log_path.resolve()
+    try:
+        resolved_log.relative_to(resolved_music)
+    except ValueError:
+        pass
+    else:
+        raise BatchError(
+            "setup", "LogInsideMusicDir", "log path must be outside the read-only Music folder"
+        )
+    if resolved_log in {path.resolve() for path in protected_paths}:
+        raise BatchError(
+            "setup",
+            "InvalidLogPath",
+            "log path must not overwrite the Library database, resume state, or report",
+        )
+    close_logging()
+    resolved_log.parent.mkdir(parents=True, exist_ok=True)
+    handler = RotatingFileHandler(
+        resolved_log,
+        maxBytes=LOG_MAX_BYTES,
+        backupCount=LOG_BACKUP_COUNT,
+        encoding="utf-8",
+    )
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+    LOGGER.addHandler(handler)
+    LOGGER.setLevel(logging.INFO)
+    LOGGER.propagate = False
+
+
+def emit(message: str, level: int = logging.INFO) -> None:
+    if LOGGER.handlers:
+        LOGGER.log(level, message)
+    else:
+        print(
+            message,
+            file=sys.stderr if level >= logging.ERROR else sys.stdout,
+            flush=True,
+        )
+
+
 def normalized_label(value: str) -> str:
     return unicodedata.normalize(
         "NFC", unicodedata.normalize("NFC", value.strip()).casefold()
@@ -222,11 +279,13 @@ class BatchOptions:
     output_dir: Path
     album_id: int | None = None
     track_ids: tuple[int, ...] = ()
+    auto_unscanned: bool = False
     import_enabled: bool = False
     force: bool = False
     base_url: str = "http://127.0.0.1:8080"
     request_timeout: float = 30.0
     report_path: Path | None = None
+    log_path: Path | None = None
 
 
 class ReadOnlyLibrary:
@@ -282,6 +341,29 @@ class ReadOnlyLibrary:
 
     def select(self, options: BatchOptions) -> list[Track]:
         try:
+            if options.auto_unscanned:
+                rows = self.connection.execute(
+                    """
+                    SELECT t.id AS track_id, t.title, t.album_id,
+                           a.title AS album_title, t.duration_ms,
+                           mf.id AS media_file_id, mf.path AS relative_path,
+                           mf.file_size, mf.modified_ns
+                      FROM tracks t
+                      JOIN albums a ON a.id = t.album_id
+                      JOIN media_files mf
+                        ON mf.id = t.preferred_media_file_id AND mf.track_id = t.id
+                      LEFT JOIN track_enrichment e ON e.track_id = t.id
+                     WHERE e.track_id IS NULL
+                        OR e.analyzer_name IS NOT 'essentia'
+                        OR e.source_media_file_id IS NOT mf.id
+                        OR e.source_media_file_path IS NOT mf.path
+                        OR mf.content_sha256 IS NULL
+                        OR e.source_sha256 IS NOT mf.content_sha256
+                     ORDER BY t.id
+                    """
+                ).fetchall()
+                return [self._track_from_row(row) for row in rows if row is not None]
+
             if options.album_id is not None:
                 album = self.connection.execute(
                     "SELECT 1 FROM albums WHERE id = ?", (options.album_id,)
@@ -329,6 +411,37 @@ class ReadOnlyLibrary:
         except sqlite3.Error as error:
             raise BatchError(
                 "selection", "DatabaseQueryFailed", f"Library lookup failed: {error}"
+            ) from error
+
+    def has_current_essentia(
+        self, track: Track, source_sha256: str
+    ) -> bool:
+        """Check actual source identity when the scanner's cached hash is absent/stale."""
+
+        if track.media_file_id is None or track.relative_path is None:
+            return False
+        try:
+            row = self.connection.execute(
+                """
+                SELECT 1
+                  FROM track_enrichment
+                 WHERE track_id = ?
+                   AND analyzer_name = 'essentia'
+                   AND source_media_file_id = ?
+                   AND source_media_file_path = ?
+                   AND source_sha256 = ?
+                """,
+                (
+                    track.track_id,
+                    track.media_file_id,
+                    track.relative_path,
+                    source_sha256,
+                ),
+            ).fetchone()
+            return row is not None
+        except sqlite3.Error as error:
+            raise BatchError(
+                "selection", "DatabaseQueryFailed", f"Enrichment lookup failed: {error}"
             ) from error
 
 
@@ -762,12 +875,25 @@ def peak_rss_bytes() -> int:
     return int(usage if sys.platform == "darwin" else usage * 1024)
 
 
+def suppress_essentia_logging(essentia: Any) -> None:
+    """Keep repeated native diagnostics out of logs; structured failures remain in reports."""
+
+    essentia.log.debugLevels = essentia.ENone
+    essentia.log.infoActive = False
+    essentia.log.warningActive = False
+    essentia.log.errorActive = False
+
+
 class EssentiaAnalyzer:
     """Pinned local Discogs-EffNet/MTG-Jamendo adapter; performs no downloads."""
 
     def __init__(self, models_dir: Path, ffmpeg: str = "ffmpeg"):
         try:
+            # Must be set before TensorFlow is imported by Essentia.
+            os.environ["TF_CPP_MIN_LOG_LEVEL"] = "3"
             import essentia
+
+            suppress_essentia_logging(essentia)
             import essentia.standard as es
             import numpy as np
 
@@ -1059,6 +1185,39 @@ class EssentiaAnalyzer:
         }
 
 
+def validate_options(options: BatchOptions) -> None:
+    has_explicit_selection = options.album_id is not None or bool(options.track_ids)
+    if options.auto_unscanned:
+        if has_explicit_selection:
+            raise BatchError(
+                "selection",
+                "InvalidSelection",
+                "automatic unscanned mode cannot be combined with Album or Track IDs",
+            )
+        if not options.import_enabled:
+            raise BatchError(
+                "selection",
+                "AutomaticImportRequired",
+                "automatic unscanned mode must import results so completed Tracks stay scanned",
+            )
+        if options.force:
+            raise BatchError(
+                "selection",
+                "AutomaticForceRejected",
+                "--force is only valid with an explicit Album or Track selection",
+            )
+    elif not has_explicit_selection or (options.album_id is not None and options.track_ids):
+        raise BatchError(
+            "selection",
+            "InvalidSelection",
+            "select exactly one Album, one or more explicit Track IDs, or automatic unscanned mode",
+        )
+    if len(set(options.track_ids)) != len(options.track_ids):
+        raise BatchError(
+            "selection", "InvalidSelection", "explicit Track IDs must not contain duplicates"
+        )
+
+
 class BatchRunner:
     def __init__(
         self,
@@ -1066,18 +1225,7 @@ class BatchRunner:
         analyzer: Any,
         importer: Any | None = None,
     ):
-        if (options.album_id is None and not options.track_ids) or (
-            options.album_id is not None and options.track_ids
-        ):
-            raise BatchError(
-                "selection",
-                "InvalidSelection",
-                "select exactly one Album or one or more explicit Track IDs",
-            )
-        if len(set(options.track_ids)) != len(options.track_ids):
-            raise BatchError(
-                "selection", "InvalidSelection", "explicit Track IDs must not contain duplicates"
-            )
+        validate_options(options)
         self.options = options
         self.analyzer = analyzer
         self.importer = importer
@@ -1233,6 +1381,25 @@ class BatchRunner:
                 f"Track {track.track_id} does not exist or has no current Preferred Media File",
             )
         snapshot = snapshot_source(self.music_dir, track.relative_path)
+        if self.options.auto_unscanned and self.library.has_current_essentia(
+            track, snapshot.sha256
+        ):
+            return {
+                "outcome": "ok",
+                "track_id": track.track_id,
+                "title": track.title,
+                "album_id": track.album_id,
+                "album_title": track.album_title,
+                "media_file_id": track.media_file_id,
+                "source_path": track.relative_path,
+                "source_sha256": snapshot.sha256,
+                "sidecar_path": None,
+                "sidecar_status": None,
+                "analysis": "already-scanned",
+                "import": "not-required",
+                "warnings": [],
+                "errors": [],
+            }
         source = AnalysisSource(
             track_id=track.track_id,
             media_file_id=track.media_file_id,
@@ -1417,10 +1584,21 @@ class BatchRunner:
                 records.append(failure)
             else:
                 records.append(record)
+            if self.options.auto_unscanned:
+                record = records[-1]
+                emit(
+                    f"Essentia auto-scan [{len(records)}/{len(selected)}] "
+                    f"Track {record['track_id']}: {record['analysis']}/"
+                    f"{record['import']}",
+                    logging.ERROR if record["outcome"] == "failed" else logging.INFO,
+                )
         summary = {
             "selected": len(records),
             "analyzed": sum(record["analysis"] == "analyzed" for record in records),
             "reused": sum(record["analysis"] == "reused" for record in records),
+            "already_scanned": sum(
+                record["analysis"] == "already-scanned" for record in records
+            ),
             "imported": sum(record["import"] == "imported" for record in records),
             "already_imported": sum(record["import"] == "already-imported" for record in records),
             "partial": sum(record["sidecar_status"] == "partial" for record in records),
@@ -1433,6 +1611,7 @@ class BatchRunner:
             "started_utc": started,
             "finished_utc": utc_now(),
             "selection": {
+                "mode": "auto-unscanned" if self.options.auto_unscanned else "explicit",
                 "album_id": self.options.album_id,
                 "track_ids": list(self.options.track_ids),
             },
@@ -1464,15 +1643,15 @@ def positive_int(value: str) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
-            "Analyze one explicitly selected Album or explicit Track IDs using only "
-            "current Preferred Media Files. No downloads or Media File writes."
+            "Analyze every unscanned current Preferred Media File by default, or one "
+            "explicitly selected Album/Track IDs. No downloads or Media File writes."
         )
     )
     parser.add_argument("--database", type=Path, required=True, help="real Library data/app.db")
     parser.add_argument("--music-dir", type=Path, required=True, help="Library Music folder (read-only)")
     parser.add_argument("--output-dir", type=Path, required=True, help="writable sidecar/state directory outside Music")
     parser.add_argument("--models-dir", type=Path, required=True, help="directory containing the four pinned model/metadata files")
-    selection = parser.add_mutually_exclusive_group(required=True)
+    selection = parser.add_mutually_exclusive_group(required=False)
     selection.add_argument("--album-id", type=positive_int, help="explicit Album ID from the real Library")
     selection.add_argument(
         "--track-id",
@@ -1481,53 +1660,104 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         help="explicit Track ID; repeat for multiple Tracks",
     )
+    parser.add_argument(
+        "--no-auto-scan",
+        action="store_true",
+        help="disable implicit whole-Library scanning when no Album/Track IDs are supplied",
+    )
     parser.add_argument("--import", dest="import_enabled", action="store_true", help="POST each ok/partial sidecar to the existing HTTP API")
     parser.add_argument("--base-url", default="http://127.0.0.1:8080", help="app base URL used only with --import")
     parser.add_argument("--request-timeout", type=float, default=30.0, help="HTTP timeout in seconds")
     parser.add_argument("--ffmpeg", default="ffmpeg", help="FFmpeg executable for EBU R128 loudness")
     parser.add_argument("--force", action="store_true", help="reanalyze and reimport even when resumable state is valid")
     parser.add_argument("--report", type=Path, help="structured report path (default: OUTPUT_DIR/batch-report.json)")
+    parser.add_argument(
+        "--log-file",
+        dest="log_path",
+        type=Path,
+        help="bounded rotating runner log (5 MiB plus two backups); native library chatter is suppressed",
+    )
     return parser
 
 
-def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+def run_command(args: argparse.Namespace) -> int:
+    has_explicit_selection = args.album_id is not None or bool(args.track_ids)
+    if not has_explicit_selection and args.no_auto_scan:
+        emit("Essentia auto-scan disabled; no explicit Album or Track IDs selected.")
+        return 0
+    auto_unscanned = not has_explicit_selection
     try:
-        analyzer = EssentiaAnalyzer(args.models_dir, ffmpeg=args.ffmpeg)
         options = BatchOptions(
             database=args.database,
             music_dir=args.music_dir,
             output_dir=args.output_dir,
             album_id=args.album_id,
             track_ids=tuple(args.track_ids or ()),
-            import_enabled=args.import_enabled,
+            auto_unscanned=auto_unscanned,
+            # Automatic mode must advance the app's Track-level Enrichment;
+            # analysis-only automatic runs would select the same Tracks again.
+            import_enabled=args.import_enabled or auto_unscanned,
             force=args.force,
             base_url=args.base_url,
             request_timeout=args.request_timeout,
             report_path=args.report,
+            log_path=args.log_path,
         )
+        validate_options(options)
+        if options.log_path is not None:
+            configure_logging(
+                options.log_path,
+                options.music_dir,
+                (
+                    options.database,
+                    options.output_dir / "batch-state.json",
+                    options.report_path or options.output_dir / "batch-report.json",
+                ),
+            )
+        if auto_unscanned:
+            library = ReadOnlyLibrary(options.database)
+            try:
+                pending = library.select(options)
+            finally:
+                library.close()
+            if not pending:
+                emit(
+                    "Essentia auto-scan: no unscanned Tracks with a current "
+                    "Preferred Media File."
+                )
+                return 0
+        analyzer = EssentiaAnalyzer(args.models_dir, ffmpeg=args.ffmpeg)
         report = run_batch(options, analyzer)
     except (BatchError, OSError, sqlite3.Error, ValueError) as error:
-        print(f"essentia batch failed: {error}", file=sys.stderr)
+        emit(f"essentia batch failed: {error}", logging.ERROR)
         return 2
     summary = report["summary"]
-    print(
+    emit(
         "Essentia batch: "
         f"selected={summary['selected']} analyzed={summary['analyzed']} "
-        f"reused={summary['reused']} imported={summary['imported']} "
+        f"reused={summary['reused']} already_scanned={summary['already_scanned']} "
+        f"imported={summary['imported']} "
         f"already_imported={summary['already_imported']} partial={summary['partial']} "
         f"failed={summary['failed']}"
     )
-    print(f"Structured report: {args.report or args.output_dir / 'batch-report.json'}")
+    emit(f"Structured report: {args.report or args.output_dir / 'batch-report.json'}")
     for track in report["tracks"]:
         for error in track["errors"]:
             if track["outcome"] == "failed":
-                print(
+                emit(
                     f"Track {track['track_id']} failed at {error['stage']} "
                     f"({error['type']}): {error['message']}",
-                    file=sys.stderr,
+                    logging.ERROR,
                 )
     return 1 if summary["failed"] else 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        return run_command(args)
+    finally:
+        close_logging()
 
 
 if __name__ == "__main__":

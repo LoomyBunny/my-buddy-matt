@@ -3,6 +3,8 @@
 Date: 2026-12-27
 Code/deployment base: `2b806d11bc64f20ba0417ae23037fb398cadc5ca` (plus this handoff document)
 
+> **Procedure update — 2026-12-29:** The long `scripts/persistence_rehearsal.py` drill is no longer part of routine development deployment. Follow `docs/persistence-deployment.md` for direct container replacement and short, direct checks. Checks over 10 seconds need explicit maintainer approval and a large, direct impact. Deep rehearsals are optional only for approved high-risk schema/persistence work. Issue-specific historical gates below are not routine deployment procedure.
+
 ## 1. Current state — last verified
 
 ### Application and data
@@ -66,14 +68,14 @@ Code/deployment base: `2b806d11bc64f20ba0417ae23037fb398cadc5ca` (plus this hand
 - Decide whether to push the seven implementation commits or create an integration branch/tag for agents to use.
 - Create isolated worktrees from that same checkpoint.
 - Assign the file ownership and migration numbers below.
-- Record that no further live deployment occurs without a backup/rollback gate.
+- Record that high-risk live deployments require an approved backup/rollback gate; routine development updates follow the current direct, short-check procedure.
 
 ### Wave 1 — five independent implementation workstreams + two planning workstreams
 
 | ID | Workstream | Start now? | Dependency / scope |
 |---|---|---|---|
 | A | **#21 — player uses prepared Up Next** | **Yes** | Highest product priority. Own player/Queue behavior and its browser tests. |
-| B | **#23 — repeatable persistence/deployment automation** | **Yes** | Independent scripts, documentation, and new persistence tests. No further live deployment without this gate or an equivalent manual rehearsal. |
+| B | **#23 — repeatable persistence/deployment automation** | **Yes** | Independent scripts, documentation, and new persistence tests. High-risk live deployments require this gate or an equivalent approved rehearsal; routine development updates use the direct, short-check procedure. |
 | C | **Essentia recommendation-quality evaluation** | **Yes** | New evaluation harness and research report only; no production ranking changes and no whole-Library run. |
 | D | **Metadata review/correction vertical slice** | **Yes** | New source-aware correction workflow linked from `/metadata`; reserve migration **0017** if needed. |
 | E | **#8 — incremental container build performance** | **Yes, optional infrastructure** | Independent Dockerfile/build documentation work; do not change application behavior. |
@@ -192,7 +194,7 @@ A candidate container was already deployed manually at this base, but #24 remain
 1. **Checkpoint:** main integrator establishes the common base and worktrees.
 2. **Independent merges:** B, D, E, and C’s evaluation harness may integrate independently after review. A should be prioritized for product impact.
 3. **Playback contract:** merge A, then implement/merge G. Merge F before final acceptance if it touches shared tests.
-4. **Persistence gate:** no further live deployment until B or an equivalent documented manual rehearsal passes.
+4. **Persistence gate:** high-risk live deployments require B or an equivalent approved manual rehearsal; routine development updates follow the direct, short-check procedure instead.
 5. **Final playback gate:** run I/#24 after A + G + B.
 6. **Enrichment decision:** review C with the maintainer. Only an approved result unblocks H implementation.
 7. **Whole-Library action:** separate explicit maintainer decision after H, fresh backup, and acceptance of the estimated multi-day cost.
