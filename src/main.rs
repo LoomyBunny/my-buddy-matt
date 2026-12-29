@@ -15,7 +15,6 @@ async fn main() -> Result<()> {
 
     let config = Config::from_env()?;
     let pool = db::open(&config.data_dir).await?;
-    let worker_token = scan_lifecycle::begin_scan(&pool).await?;
     let scan_options = library::ScanOptions {
         batch_size: config.scan_batch_size,
         batch_delay: config.scan_batch_delay,
@@ -28,13 +27,19 @@ async fn main() -> Result<()> {
         test_gate_dir: config.test_up_next_gate_dir,
     };
     let mix_weights = mixes::MixWeights::from_env();
-    let scan_coordinator = Arc::new(library::ScanCoordinator::new(true));
+    let scan_scheduler = scan_lifecycle::ScanScheduler::new(
+        pool.clone(),
+        config.music_dir.clone(),
+        scan_options,
+        up_next_options,
+        mix_weights.clone(),
+        Arc::new(library::ScanCoordinator::new(false)),
+        config.scan_event_debounce,
+    );
     let state = Arc::new(routes::AppState {
         pool: pool.clone(),
         music_dir: config.music_dir.clone(),
-        scan_options: scan_options.clone(),
-        up_next_options: up_next_options.clone(),
-        scan_coordinator: scan_coordinator.clone(),
+        scan_scheduler: scan_scheduler.clone(),
         mix_cache: Arc::new(mixes::MixCache::new()),
         daily_artists_cache: Arc::new(routes::DailyArtistsCache::new()),
         mix_weights: mix_weights.clone(),
@@ -46,20 +51,12 @@ async fn main() -> Result<()> {
         .await
         .with_context(|| format!("failed to listen on port {}", config.port))?;
 
-    let scan_pool = pool;
-    let scan_music_dir = config.music_dir.clone();
-    tokio::spawn(async move {
-        scan_lifecycle::run_scan(
-            scan_pool,
-            scan_music_dir,
-            scan_options,
-            up_next_options,
-            mix_weights,
-            scan_coordinator,
-            worker_token,
-        )
-        .await;
-    });
+    let _library_watcher = scan_lifecycle::watch_library(&config.music_dir, scan_scheduler.clone())
+        .context("failed to initialize the persistent Library watcher")?;
+    scan_scheduler
+        .request()
+        .await
+        .context("failed to start the initial Library scan")?;
 
     tracing::info!(
         port = config.port,

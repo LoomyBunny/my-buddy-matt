@@ -354,13 +354,19 @@ async fn public_refill_handler_makes_zero_provider_transport_calls() {
     let state = Arc::new(AppState {
         pool: pool.clone(),
         music_dir: fixture.music_dir.clone(),
-        scan_options: ScanOptions {
-            batch_size: 25,
-            batch_delay: Duration::ZERO,
-            test_gate_dir: None,
-        },
-        up_next_options: up_next::UpNextOptions::default(),
-        scan_coordinator: Arc::new(ScanCoordinator::new(false)),
+        scan_scheduler: scan_lifecycle::ScanScheduler::new(
+            pool.clone(),
+            fixture.music_dir.clone(),
+            ScanOptions {
+                batch_size: 25,
+                batch_delay: Duration::ZERO,
+                test_gate_dir: None,
+            },
+            up_next::UpNextOptions::default(),
+            weights.clone(),
+            Arc::new(ScanCoordinator::new(false)),
+            Duration::ZERO,
+        ),
         mix_cache: Arc::new(MixCache::new()),
         daily_artists_cache: Arc::new(DailyArtistsCache::new()),
         mix_weights: weights.clone(),

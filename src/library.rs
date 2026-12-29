@@ -3,7 +3,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
@@ -31,25 +31,62 @@ pub struct ScanOptions {
     pub test_gate_dir: Option<PathBuf>,
 }
 
+#[derive(Debug, Default)]
+struct ScanCoordinatorState {
+    running: bool,
+    pending: bool,
+}
+
+/// Serializes Library scans and remembers requests that arrive during a scan.
+/// Derived-data preparation remains outside this guard, as before.
 pub struct ScanCoordinator {
-    running: AtomicBool,
+    state: Mutex<ScanCoordinatorState>,
 }
 
 impl ScanCoordinator {
     pub fn new(running: bool) -> Self {
         Self {
-            running: AtomicBool::new(running),
+            state: Mutex::new(ScanCoordinatorState {
+                running,
+                pending: false,
+            }),
         }
     }
 
-    pub fn try_start(&self) -> bool {
-        self.running
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
+    fn state(&self) -> MutexGuard<'_, ScanCoordinatorState> {
+        self.state.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// Claim a scan, or mark one as pending when another scan is running.
+    /// Returns true only to the caller that owns the new scan.
+    pub fn request(&self) -> bool {
+        let mut state = self.state();
+        if state.running {
+            state.pending = true;
+            false
+        } else {
+            state.running = true;
+            state.pending = false;
+            true
+        }
     }
 
     pub fn finish(&self) {
-        self.running.store(false, Ordering::SeqCst);
+        self.state().running = false;
+    }
+
+    /// Finish the active Library scan and atomically claim a queued follow-up.
+    /// A true result means the caller must start that follow-up before releasing
+    /// the coordinator again.
+    pub fn finish_and_take_pending(&self) -> bool {
+        let mut state = self.state();
+        state.running = false;
+        if !state.pending {
+            return false;
+        }
+        state.pending = false;
+        state.running = true;
+        true
     }
 }
 

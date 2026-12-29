@@ -15,7 +15,7 @@ use my_buddy_matt::musicbrainz::{
 };
 use my_buddy_matt::playback::{self, FullListenRequest};
 use my_buddy_matt::routes::{AppState, DailyArtistsCache};
-use my_buddy_matt::{db, library};
+use my_buddy_matt::{db, library, scan_lifecycle, up_next};
 use serde_json::{Value, json};
 use sqlx::{Row as _, SqlitePool};
 use tempfile::TempDir;
@@ -580,13 +580,19 @@ async fn start_app(fixture: &PilotFixture, service: MusicBrainzService) -> Runni
     let state = Arc::new(AppState {
         pool: fixture.pool.clone(),
         music_dir: fixture.music_dir.clone(),
-        scan_options: library::ScanOptions {
-            batch_size: 25,
-            batch_delay: Duration::ZERO,
-            test_gate_dir: None,
-        },
-        up_next_options: my_buddy_matt::up_next::UpNextOptions::default(),
-        scan_coordinator: Arc::new(library::ScanCoordinator::new(false)),
+        scan_scheduler: scan_lifecycle::ScanScheduler::new(
+            fixture.pool.clone(),
+            fixture.music_dir.clone(),
+            library::ScanOptions {
+                batch_size: 25,
+                batch_delay: Duration::ZERO,
+                test_gate_dir: None,
+            },
+            up_next::UpNextOptions::default(),
+            MixWeights::default(),
+            Arc::new(library::ScanCoordinator::new(false)),
+            Duration::ZERO,
+        ),
         mix_cache: Arc::new(MixCache::new()),
         daily_artists_cache: Arc::new(DailyArtistsCache::new()),
         mix_weights: MixWeights::default(),
