@@ -60,6 +60,7 @@ async fn app_database(data_dir: &Path) -> sqlx::SqlitePool {
 struct TestApp {
     child: Option<Child>,
     port: u16,
+    log_path: PathBuf,
 }
 
 impl TestApp {
@@ -69,13 +70,21 @@ impl TestApp {
 
     fn start_with_env(data_dir: &Path, music_dir: &Path, envs: &[(&str, &str)]) -> Self {
         let port = free_port();
+        // [DEBUG-flake] Capture server output beside the fixture database. Drop
+        // prints it only when the test panics, keeping passing CI runs quiet.
+        let log_path = data_dir.join(format!("server-{port}.log"));
+        let log_file = fs::File::create(&log_path).unwrap();
+        (&log_file)
+            .write_all(format!("DATA_DIR={data_dir:?} MUSIC_DIR={music_dir:?}\n").as_bytes())
+            .unwrap();
+        let log_file_err = log_file.try_clone().unwrap();
         let mut command = Command::new(BIN);
         command
             .env("DATA_DIR", data_dir)
             .env("MUSIC_DIR", music_dir)
             .env("PORT", port.to_string())
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit());
+            .stdout(Stdio::from(log_file))
+            .stderr(Stdio::from(log_file_err));
         for (key, value) in envs {
             command.env(key, value);
         }
@@ -84,6 +93,7 @@ impl TestApp {
         let app = Self {
             child: Some(child),
             port,
+            log_path,
         };
         app.wait_until_ready();
         app
@@ -284,6 +294,15 @@ impl Drop for TestApp {
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();
+        }
+        // [DEBUG-flake] Surface the failing server's actual error in CI output.
+        if std::thread::panicking()
+            && let Ok(log) = fs::read_to_string(&self.log_path)
+        {
+            eprintln!(
+                "\n----- server log: {} -----\n{log}",
+                self.log_path.display()
+            );
         }
     }
 }
