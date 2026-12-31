@@ -1,22 +1,23 @@
 #!/usr/bin/env python3
 """Offline, bounded Essentia recommendation-quality evaluation harness.
 
-The real-ranker adapter starts the existing application binary against two
-disposable SQLite copies. A test-only scan gate pauses each scanner before it
-walks Music. No Essentia import, inference, downloader, container, or external-
+The real-ranker adapter starts the existing application binary against five
+identical disposable SQLite copies. A test-only scan gate pauses each scanner
+before it walks Music. No Essentia import, inference, downloader, container, or external-
 network HTTP request is used; the real adapter makes loopback requests only.
 Unit tests inject a deterministic fake ranker instead.
 
 This module intentionally leaves the maintainer's go/no-go decision PENDING.
-A real run requires a decision record whose acceptance criteria were registered
-before any ranking response is collected.
+Its separate recommendation is derived only from pre-registered criteria. A real
+run requires a decision record whose acceptance criteria were registered before
+any ranking response is collected.
 """
 
 from __future__ import annotations
 
 import argparse
 import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 import hashlib
 import http.client
@@ -28,13 +29,14 @@ import re
 import shutil
 import socket
 import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
 import time
 from typing import Any, Callable, Iterable, Mapping
 
-HARNESS_VERSION = "1.0.0"
+HARNESS_VERSION = "1.1.0"
 MANIFEST_SCHEMA = "my-buddy-matt/essentia-evaluation-sample-v1"
 DECISION_SCHEMA = "my-buddy-matt/essentia-evaluation-decision-v1"
 REPORT_SCHEMA = "my-buddy-matt/essentia-evaluation-report-v1"
@@ -44,6 +46,45 @@ MAX_SAMPLE_TRACKS = 500
 MAX_CANDIDATE_POOL = 250
 SAFE_TEMP_ROOT = Path("/tmp/opencode")
 LOW_LEVEL_FIELDS = ("bpm", "musical_key", "energy", "lufs")
+SUMMARY_SUBSIGNAL_FIELDS = ("mfcc", "chroma", "spectral", "rhythm")
+SIMILARITY_PAIR_FIELDS = (
+    "mean_embedding",
+    "summary_mfcc",
+    "summary_chroma",
+    "summary_spectral_centroid",
+    "summary_spectral_rolloff",
+    "summary_bpm",
+    "summary_danceability",
+    "music_extractor_summary_fully_comparable",
+)
+MEAN_EMBEDDING_BYTES = 1280 * 4
+ARM_NAMES = ("off", "current", "embedding", "summary", "combined")
+BASELINE_ARM = "current"
+EXPERIMENTAL_ARMS = ("embedding", "summary", "combined")
+ARM_DIRECTORIES = {
+    "off": "sonic-off",
+    "current": "sonic-current",
+    "embedding": "sonic-embedding",
+    "summary": "sonic-summary",
+    "combined": "sonic-combined",
+}
+DELTA_ARMS = {
+    "current_minus_off": ("current", "off"),
+    "embedding_minus_current": ("embedding", "current"),
+    "summary_minus_current": ("summary", "current"),
+    "combined_minus_current": ("combined", "current"),
+}
+DEFAULT_EVALUATION_WEIGHTS = {
+    "embedding": 0.60,
+    "summary": 0.25,
+    "sonic_combined": 0.15,
+}
+DEFAULT_SUMMARY_WEIGHTS = {
+    "mfcc": 0.25,
+    "chroma": 0.25,
+    "spectral": 0.25,
+    "rhythm": 0.25,
+}
 SIGNAL_METRICS = (
     "macro_recall_at_25",
     "micro_recall_at_25",
@@ -62,14 +103,20 @@ SIGNAL_NAMES = (
 )
 CRITERION_SIGNAL_NAMES = SIGNAL_NAMES[:2]
 SUPPORTED_CRITERION_METRICS = {
-    f"{prefix}.{signal}.{metric}"
-    for prefix in ("arms.off", "arms.current", "current_minus_off")
+    f"arms.{arm}.{signal}.{metric}"
+    for arm in ARM_NAMES
     for signal in CRITERION_SIGNAL_NAMES
     for metric in SIGNAL_METRICS
 }
 SUPPORTED_CRITERION_METRICS.update(
+    f"{delta}.{signal}.{metric}"
+    for delta in DELTA_ARMS
+    for signal in CRITERION_SIGNAL_NAMES
+    for metric in SIGNAL_METRICS
+)
+SUPPORTED_CRITERION_METRICS.update(
     f"arms.{arm}.{group}.{metric}"
-    for arm in ("off", "current")
+    for arm in ARM_NAMES
     for group, metrics in (
         (
             "artist_diversity",
@@ -80,22 +127,37 @@ SUPPORTED_CRITERION_METRICS.update(
                 "macro_unique_albums_per_track",
             ),
         ),
-        ("manual_preferences", ("preferred_higher_rate",)),
+        (
+            "manual_preferences",
+            ("preferred_higher_rate", "preferred_lower_rate", "equal_score_rate"),
+        ),
         (
             "missing_data",
             (
                 "cases_with_any_missing_low_level",
                 "all_low_level_missing_case_count",
-                "all_low_level_missing_ordering_match_count",
             ),
         ),
     )
     for metric in metrics
 )
 SUPPORTED_CRITERION_METRICS.update(
+    f"arms.{arm}.missing_data.all_low_level_missing_ordering_match_count"
+    for arm in ("off", "current")
+)
+SUPPORTED_CRITERION_METRICS.update(
+    f"arms.{arm}.missing_data.similarity_pair_coverage.{field}.coverage_percent"
+    for arm in ARM_NAMES
+    for field in SIMILARITY_PAIR_FIELDS
+)
+SUPPORTED_CRITERION_METRICS.update(
     f"coverage.{scope}.{metric}"
     for scope in ("library", "reviewed_sample", "candidate_pool_union")
-    for metric in ("current_enrichment_coverage_percent",)
+    for metric in (
+        "current_enrichment_coverage_percent",
+        "similarity_signals.mean_embedding.coverage_percent",
+        "similarity_signals.music_extractor_summary.coverage_percent",
+    )
 )
 SUPPORTED_CRITERION_METRICS.update(
     f"coverage.{scope}.low_level_descriptors.{field}.coverage_percent"
@@ -267,6 +329,23 @@ def read_only_connection(path: Path) -> sqlite3.Connection:
         raise EvaluationError(f"cannot open SQLite database read-only at {path}: {error}") from error
 
 
+def similarity_select_sql(connection: sqlite3.Connection) -> str:
+    """Read similarity columns when present; allow startup to migrate legacy DBs."""
+
+    columns = {
+        row[1] for row in connection.execute("PRAGMA table_info(track_enrichment)")
+    }
+    embedding = (
+        "e.mean_embedding" if "mean_embedding" in columns else "NULL AS mean_embedding"
+    )
+    summary = (
+        "e.music_extractor_summary_json"
+        if "music_extractor_summary_json" in columns
+        else "NULL AS music_extractor_summary_json"
+    )
+    return f"{embedding}, {summary}"
+
+
 def load_manifest(path: Path) -> dict[str, Any]:
     raw = mapping(load_json(path), "manifest")
     if raw.get("schema_version") != MANIFEST_SCHEMA:
@@ -320,14 +399,52 @@ def load_manifest(path: Path) -> dict[str, Any]:
     if not HEX_SHA256.fullmatch(binary_sha256):
         raise EvaluationError("ranking.binary_sha256 must be a lowercase SHA-256")
     weights = mapping(ranking.get("weights"), "ranking.weights")
+    raw_summary_weights = mapping(
+        weights.get("summary_weights", {}), "ranking.weights.summary_weights"
+    )
     normalized_weights = {
         "genre": number(weights.get("genre"), "ranking.weights.genre"),
         "history": number(weights.get("history"), "ranking.weights.history"),
         "sonic_current": number(weights.get("sonic_current"), "ranking.weights.sonic_current"),
+        "embedding": number(
+            weights.get("embedding", DEFAULT_EVALUATION_WEIGHTS["embedding"]),
+            "ranking.weights.embedding",
+        ),
+        "summary": number(
+            weights.get("summary", DEFAULT_EVALUATION_WEIGHTS["summary"]),
+            "ranking.weights.summary",
+        ),
+        "sonic_combined": number(
+            weights.get("sonic_combined", DEFAULT_EVALUATION_WEIGHTS["sonic_combined"]),
+            "ranking.weights.sonic_combined",
+        ),
+        "summary_weights": {
+            field: number(
+                raw_summary_weights.get(field, DEFAULT_SUMMARY_WEIGHTS[field]),
+                f"ranking.weights.summary_weights.{field}",
+            )
+            for field in SUMMARY_SUBSIGNAL_FIELDS
+        },
         "diversity": number(weights.get("diversity"), "ranking.weights.diversity"),
     }
     if normalized_weights["sonic_current"] <= 0:
         raise EvaluationError("ranking.weights.sonic_current must be greater than zero")
+    for field in ("embedding", "summary", "sonic_combined"):
+        if normalized_weights[field] <= 0:
+            raise EvaluationError(f"ranking.weights.{field} must be greater than zero")
+    if not math.isclose(
+        normalized_weights["sonic_combined"]
+        + normalized_weights["embedding"]
+        + normalized_weights["summary"],
+        1.0,
+        rel_tol=0.0,
+        abs_tol=1e-9,
+    ):
+        raise EvaluationError(
+            "combined tier weights sonic_combined + embedding + summary must sum to 1.0"
+        )
+    if sum(normalized_weights["summary_weights"].values()) <= 0:
+        raise EvaluationError("ranking.weights.summary_weights must have a positive total")
 
     cases_raw = array(raw.get("cases"), "cases")
     if not cases_raw or len(cases_raw) > MAX_CASES:
@@ -495,6 +612,28 @@ def load_pre_registered_decision(path: Path) -> dict[str, Any]:
         ):
             raise EvaluationError(f"{field}.value must be a finite number")
         text(criterion.get("rationale"), f"{field}.rationale")
+    criterion_metrics = {
+        criterion["metric"] for criterion in criteria
+    }
+    for arm in EXPERIMENTAL_ARMS:
+        manual_metric = f"arms.{arm}.manual_preferences.preferred_higher_rate"
+        if manual_metric not in criterion_metrics:
+            raise EvaluationError(
+                f"acceptance_threshold.criteria must pre-register {manual_metric} "
+                "for the manual listening assessment"
+            )
+        quality_prefixes = (
+            f"arms.{arm}.explicit_feedback_primary.",
+            f"{arm}_minus_current.explicit_feedback_primary.",
+        )
+        if not any(
+            metric.startswith(quality_prefixes)
+            for metric in criterion_metrics
+        ):
+            raise EvaluationError(
+                f"acceptance_threshold.criteria must pre-register an explicit-feedback "
+                f"quality criterion for {arm} or {arm}_minus_current"
+            )
     text(threshold.get("rationale"), "acceptance_threshold.rationale")
     registration = mapping(raw.get("pre_registration"), "pre_registration")
     text(registration.get("registered_by"), "pre_registration.registered_by")
@@ -514,12 +653,71 @@ class ArmSpec:
     music_dir: Path
     scan_gate_dir: Path
     log_path: Path
-    weights: Mapping[str, float]
+    weights: Mapping[str, Any]
     sonic_weight: float
     binary_sha256: str | None = None
+    embedding_weight: float = 0.0
+    summary_weight: float = 0.0
+    summary_weights: Mapping[str, float] = field(
+        default_factory=lambda: dict(DEFAULT_SUMMARY_WEIGHTS)
+    )
 
 
 RankerFactory = Callable[[ArmSpec], Any]
+
+
+def evaluation_arm_weights(weights: Mapping[str, Any]) -> dict[str, dict[str, float]]:
+    """Return the exact sonic/embedding/summary tier for every evaluation arm."""
+
+    return {
+        "off": {"sonic": 0.0, "embedding": 0.0, "summary": 0.0},
+        "current": {
+            "sonic": weights["sonic_current"],
+            "embedding": 0.0,
+            "summary": 0.0,
+        },
+        "embedding": {
+            "sonic": weights["sonic_current"],
+            "embedding": weights["embedding"],
+            "summary": 0.0,
+        },
+        "summary": {
+            "sonic": weights["sonic_current"],
+            "embedding": 0.0,
+            "summary": weights["summary"],
+        },
+        "combined": {
+            "sonic": weights["sonic_combined"],
+            "embedding": weights["embedding"],
+            "summary": weights["summary"],
+        },
+    }
+
+
+def ranker_environment(
+    weights: Mapping[str, Any],
+    *,
+    sonic_weight: float,
+    embedding_weight: float = 0.0,
+    summary_weight: float = 0.0,
+    summary_weights: Mapping[str, float] | None = None,
+) -> dict[str, str]:
+    """Set every ranking weight explicitly; never inherit similarity settings."""
+
+    subweights = summary_weights or DEFAULT_SUMMARY_WEIGHTS
+    return {
+        "MIX_GENRE_WEIGHT": str(weights["genre"]),
+        "MIX_HISTORY_WEIGHT": str(weights["history"]),
+        "MIX_SONIC_WEIGHT": str(sonic_weight),
+        "MIX_EMBEDDING_WEIGHT": str(embedding_weight),
+        "MIX_SUMMARY_WEIGHT": str(summary_weight),
+        "MIX_SUMMARY_MFCC_WEIGHT": str(subweights["mfcc"]),
+        "MIX_SUMMARY_CHROMA_WEIGHT": str(subweights["chroma"]),
+        "MIX_SUMMARY_SPECTRAL_WEIGHT": str(subweights["spectral"]),
+        "MIX_SUMMARY_RHYTHM_WEIGHT": str(subweights["rhythm"]),
+        "MIX_DIVERSITY_WEIGHT": str(weights["diversity"]),
+        "MIX_SIZE": str(TOP_K),
+    }
 
 
 def _one_row(connection: sqlite3.Connection, sql: str, parameters: Iterable[Any], field: str) -> sqlite3.Row:
@@ -816,9 +1014,174 @@ def _model_provenance(value: str | None) -> tuple[dict[str, Any], list[str]]:
     return result, issues
 
 
+def _finite_number(value: Any) -> bool:
+    return (
+        not isinstance(value, bool)
+        and isinstance(value, (int, float))
+        and math.isfinite(float(value))
+    )
+
+
+def _finite_array(value: Any) -> bool:
+    return (
+        isinstance(value, list)
+        and bool(value)
+        and all(_finite_number(item) for item in value)
+    )
+
+
+def _float32_values(values: Any) -> tuple[float, ...] | None:
+    """Mirror Rust's f64-as-f32 conversion for production HPCP comparisons."""
+
+    if not isinstance(values, list) or not values:
+        return None
+    try:
+        packed = struct.pack(f"<{len(values)}f", *values)
+        converted = struct.unpack(f"<{len(values)}f", packed)
+    except (OverflowError, struct.error, TypeError, ValueError):
+        return None
+    return converted if all(math.isfinite(value) for value in converted) else None
+
+
+def _summary_path(value: Any, path: tuple[str, ...]) -> Any:
+    current = value
+    for component in path:
+        if not isinstance(current, dict) or component not in current:
+            return None
+        current = current[component]
+    return current
+
+
+def similarity_input_metrics(
+    entry: Mapping[str, Any], embedding_model_sha256: Any
+) -> dict[str, Any]:
+    """Measure valid per-track inputs; pair comparability is evaluated separately."""
+
+    issues: list[str] = []
+    raw_embedding = entry.get("mean_embedding")
+    embedding_valid = False
+    if raw_embedding is not None:
+        if not isinstance(raw_embedding, bytes) or len(raw_embedding) != MEAN_EMBEDDING_BYTES:
+            issues.append("mean_embedding must be a 5120-byte float32 BLOB")
+        else:
+            values = struct.unpack("<1280f", raw_embedding)
+            if not all(math.isfinite(value) for value in values):
+                issues.append("mean_embedding contains a non-finite value")
+            elif not any(value != 0.0 for value in values):
+                issues.append("mean_embedding is zero and receives neutral similarity")
+            elif not isinstance(embedding_model_sha256, str) or not HEX_SHA256.fullmatch(
+                embedding_model_sha256
+            ):
+                issues.append("mean_embedding has no valid embedding model SHA-256")
+            else:
+                embedding_valid = True
+
+    raw_summary = entry.get("music_extractor_summary_json")
+    parsed_summary, summary_error = parse_database_json(raw_summary)
+    if summary_error is not None:
+        issues.append(f"music_extractor_summary_json is invalid: {summary_error}")
+        parsed_summary = None
+    mfcc_values = _summary_path(parsed_summary, ("lowlevel", "mfcc", "mean"))
+    chroma_values = _summary_path(parsed_summary, ("tonal", "hpcp", "mean"))
+    mfcc_array = _finite_array(mfcc_values)
+    chroma_array = _finite_array(chroma_values)
+    chroma_float32 = _float32_values(chroma_values) if chroma_array else None
+    chroma_nonzero = bool(
+        chroma_float32 and any(value != 0 for value in chroma_float32)
+    )
+    spectral_centroid = _finite_number(
+        _summary_path(parsed_summary, ("lowlevel", "spectral_centroid", "mean"))
+    )
+    spectral_rolloff = _finite_number(
+        _summary_path(parsed_summary, ("lowlevel", "spectral_rolloff", "mean"))
+    )
+    bpm = _finite_number(_summary_path(parsed_summary, ("rhythm", "bpm")))
+    danceability = _finite_number(
+        _summary_path(parsed_summary, ("rhythm", "danceability"))
+    )
+    subsignals = {
+        "mfcc": mfcc_array,
+        "chroma": chroma_array and chroma_nonzero,
+        "spectral": spectral_centroid or spectral_rolloff,
+        "rhythm": bpm or danceability,
+    }
+    if chroma_array and not chroma_nonzero:
+        issues.append("chroma/HPCP is zero or non-finite after float32 conversion")
+    if raw_summary is not None and not any(subsignals.values()):
+        issues.append("music_extractor_summary_json has no usable similarity sub-signals")
+    return {
+        "mean_embedding_valid": embedding_valid,
+        "embedding_model_sha256": embedding_model_sha256 if embedding_valid else None,
+        "music_extractor_summary_valid": any(subsignals.values()),
+        "summary_subsignals": subsignals,
+        "summary_pair_features": {
+            "mfcc_dimensions": len(mfcc_values) if mfcc_array else None,
+            "chroma_dimensions": len(chroma_values) if chroma_array else None,
+            "chroma_nonzero": chroma_nonzero,
+            "spectral_centroid": spectral_centroid,
+            "spectral_rolloff": spectral_rolloff,
+            "bpm": bpm,
+            "danceability": danceability,
+        },
+        "similarity_issues": issues,
+    }
+
+
+def similarity_pair_counts(
+    anchor: Mapping[str, Any], candidates: Iterable[Mapping[str, Any]]
+) -> dict[str, int]:
+    """Count anchor/candidate pairs production can compare without neutral fallback."""
+
+    anchor_summary = anchor.get("summary_pair_features", {})
+
+    def embedding_pair(candidate: Mapping[str, Any]) -> bool:
+        return bool(
+            anchor.get("mean_embedding_valid")
+            and candidate.get("mean_embedding_valid")
+            and anchor.get("embedding_model_sha256")
+            == candidate.get("embedding_model_sha256")
+        )
+
+    def vector_pair(candidate: Mapping[str, Any], field: str) -> bool:
+        other = candidate.get("summary_pair_features", {})
+        dimensions = anchor_summary.get(f"{field}_dimensions")
+        if dimensions is None or dimensions != other.get(f"{field}_dimensions"):
+            return False
+        return field != "chroma" or bool(
+            anchor_summary.get("chroma_nonzero") and other.get("chroma_nonzero")
+        )
+
+    def scalar_pair(candidate: Mapping[str, Any], field: str) -> bool:
+        return bool(
+            anchor_summary.get(field)
+            and candidate.get("summary_pair_features", {}).get(field)
+        )
+
+    counts = {field: 0 for field in SIMILARITY_PAIR_FIELDS}
+    for candidate in candidates:
+        components = {
+            "mean_embedding": embedding_pair(candidate),
+            "summary_mfcc": vector_pair(candidate, "mfcc"),
+            "summary_chroma": vector_pair(candidate, "chroma"),
+            "summary_spectral_centroid": scalar_pair(candidate, "spectral_centroid"),
+            "summary_spectral_rolloff": scalar_pair(candidate, "spectral_rolloff"),
+            "summary_bpm": scalar_pair(candidate, "bpm"),
+            "summary_danceability": scalar_pair(candidate, "danceability"),
+        }
+        for field, comparable in components.items():
+            counts[field] += comparable
+        counts["music_extractor_summary_fully_comparable"] += all(
+            comparable
+            for field, comparable in components.items()
+            if field != "mean_embedding"
+        )
+    return counts
+
+
 def load_track_metadata(connection: sqlite3.Connection, track_ids: Iterable[int]) -> dict[int, dict[str, Any]]:
     ids = sorted(set(track_ids))
     metadata: dict[int, dict[str, Any]] = {}
+    similarity_columns = similarity_select_sql(connection)
     for offset in range(0, len(ids), 200):
         chunk = ids[offset : offset + 200]
         if not chunk:
@@ -830,7 +1193,8 @@ def load_track_metadata(connection: sqlite3.Connection, track_ids: Iterable[int]
             "preferred.id AS playable_media_file_id, "
             "e.analyzer_name, e.analyzer_version, e.model_version, "
             "e.source_media_file_id AS enrichment_source_media_file_id, e.source_sha256, "
-            "e.bpm, e.musical_key, e.energy, e.lufs, e.genre_scores_json, e.provenance_json "
+            "e.bpm, e.musical_key, e.energy, e.lufs, e.genre_scores_json, e.provenance_json, "
+            f"{similarity_columns} "
             "FROM tracks t JOIN albums a ON a.id = t.album_id "
             "JOIN artists ar ON ar.id = a.album_artist_id "
             "LEFT JOIN media_files preferred ON preferred.id = t.preferred_media_file_id "
@@ -908,6 +1272,17 @@ def load_track_metadata(connection: sqlite3.Connection, track_ids: Iterable[int]
         )
         entry["model_provenance"] = provenance if entry["current_enrichment"] else {}
         entry["provenance_issues"] = provenance_issues if entry["current_enrichment"] else []
+        similarity_entry = dict(entry)
+        if not entry["current_enrichment"]:
+            similarity_entry["mean_embedding"] = None
+            similarity_entry["music_extractor_summary_json"] = None
+        embedding_sha256 = provenance.get("models", {}).get("embedding", {}).get("sha256")
+        entry.update(
+            similarity_input_metrics(
+                similarity_entry,
+                embedding_sha256 if entry["current_enrichment"] else None,
+            )
+        )
     return metadata
 
 
@@ -921,6 +1296,11 @@ def new_coverage() -> dict[str, Any]:
         "genre_any_scores": 0,
         "genre_valid_87": 0,
         "genre_invalid_or_incomplete": 0,
+        "similarity_covered": {
+            "mean_embedding": 0,
+            "music_extractor_summary": 0,
+        },
+        "summary_subsignal_covered": {field: 0 for field in SUMMARY_SUBSIGNAL_FIELDS},
         "issues": [],
     }
 
@@ -944,9 +1324,22 @@ def update_coverage(coverage: dict[str, Any], entry: Mapping[str, Any]) -> None:
         coverage["genre_valid_87"] += 1
     else:
         coverage["genre_invalid_or_incomplete"] += 1
+    for signal, field in (
+        ("mean_embedding", "mean_embedding_valid"),
+        ("music_extractor_summary", "music_extractor_summary_valid"),
+    ):
+        if entry.get(field, False):
+            coverage["similarity_covered"][signal] += 1
+    for field, covered in entry.get(
+        "summary_subsignals", {field: False for field in SUMMARY_SUBSIGNAL_FIELDS}
+    ).items():
+        if covered:
+            coverage["summary_subsignal_covered"][field] += 1
     if entry.get("genre_issue"):
         coverage["issues"].append({"track_id": entry["id"], "issue": entry["genre_issue"]})
     for issue in entry.get("provenance_issues", []):
+        coverage["issues"].append({"track_id": entry["id"], "issue": issue})
+    for issue in entry.get("similarity_issues", []):
         coverage["issues"].append({"track_id": entry["id"], "issue": issue})
 
 
@@ -971,6 +1364,22 @@ def finish_coverage(coverage: dict[str, Any]) -> dict[str, Any]:
         "valid_coverage_percent": 100.0 * coverage["genre_valid_87"] / playable if playable else None,
         "semantics": "experimental independent multi-label sigmoid scores; not low-level descriptors or ground truth",
     }
+    coverage["similarity_signals"] = {}
+    for signal in ("mean_embedding", "music_extractor_summary"):
+        covered = coverage["similarity_covered"][signal]
+        coverage["similarity_signals"][signal] = {
+            "covered": covered,
+            "missing": playable - covered,
+            "coverage_percent": 100.0 * covered / playable if playable else None,
+        }
+    coverage["similarity_signals"]["summary_subsignals"] = {}
+    for field in SUMMARY_SUBSIGNAL_FIELDS:
+        covered = coverage["summary_subsignal_covered"][field]
+        coverage["similarity_signals"]["summary_subsignals"][field] = {
+            "covered": covered,
+            "missing": playable - covered,
+            "coverage_percent": 100.0 * covered / playable if playable else None,
+        }
     coverage["issue_count_before_truncation"] = len(coverage["issues"])
     coverage["issues"] = coverage["issues"][:100]
     return coverage
@@ -982,7 +1391,8 @@ def library_coverage(connection: sqlite3.Connection) -> dict[str, Any]:
     rows = connection.execute(
         "SELECT t.id, t.preferred_media_file_id, preferred.id AS playable_media_file_id, "
         "e.analyzer_name, e.source_media_file_id AS enrichment_source_media_file_id, "
-        "e.bpm, e.musical_key, e.energy, e.lufs, e.genre_scores_json, e.provenance_json "
+        "e.bpm, e.musical_key, e.energy, e.lufs, e.genre_scores_json, e.provenance_json, "
+        f"{similarity_select_sql(connection)} "
         "FROM tracks t JOIN media_files preferred ON preferred.id = t.preferred_media_file_id "
         "AND preferred.track_id = t.id LEFT JOIN track_enrichment e ON e.track_id = t.id"
     )
@@ -1021,6 +1431,20 @@ def library_coverage(connection: sqlite3.Connection) -> dict[str, Any]:
         # provenance for every row. Evaluated-pool provenance is collected from
         # load_track_metadata instead.
         entry["provenance_issues"] = []
+        provenance, _ = _model_provenance(
+            entry["provenance_json"] if entry["current_enrichment"] else None
+        )
+        similarity_entry = dict(entry)
+        if not entry["current_enrichment"]:
+            similarity_entry["mean_embedding"] = None
+            similarity_entry["music_extractor_summary_json"] = None
+        embedding_sha256 = provenance.get("models", {}).get("embedding", {}).get("sha256")
+        entry.update(
+            similarity_input_metrics(
+                similarity_entry,
+                embedding_sha256 if entry["current_enrichment"] else None,
+            )
+        )
         update_coverage(coverage, entry)
     coverage["total_tracks"] = logical_track_count
     return finish_coverage(coverage)
@@ -1339,8 +1763,8 @@ def prepare_evaluation(
     }
     base_path = output_dir / "prepared" / "ranking-base.db"
     arm_paths = {
-        "off": output_dir / "sonic-off" / "data" / "app.db",
-        "current": output_dir / "sonic-current" / "data" / "app.db",
+        arm: output_dir / ARM_DIRECTORIES[arm] / "data" / "app.db"
+        for arm in ARM_NAMES
     }
     identical_hash = copy_and_holdout(snapshot_path, base_path, arm_paths, holdout)
     if frozen_source_state(source_path) != source_state_before:
@@ -1558,16 +1982,26 @@ def manual_preference_metrics(
         alternative = comparison["alternative_track_id"]
         preferred_position = positions[preferred]
         alternative_position = positions[alternative]
+        preferred_score = scores.get(preferred)
+        alternative_score = scores.get(alternative)
+        if not _finite_number(preferred_score) or not _finite_number(alternative_score):
+            raise EvaluationError(
+                "manual comparison Tracks must have finite numeric scores"
+            )
+        scores_equal = preferred_score == alternative_score
+        if scores_equal:
+            outcome = "equal_score"
+        elif preferred_position < alternative_position:
+            outcome = "preferred_higher"
+        else:
+            outcome = "preferred_lower"
         results.append(
             {
                 **copy.deepcopy(comparison),
                 "preferred_position": preferred_position,
                 "alternative_position": alternative_position,
-                "outcome": "preferred_higher" if preferred_position < alternative_position else "preferred_lower",
-                "scores_equal": (
-                    scores.get(preferred) is not None
-                    and scores.get(preferred) == scores.get(alternative)
-                ),
+                "outcome": outcome,
+                "scores_equal": scores_equal,
             }
         )
     return results
@@ -1579,6 +2013,7 @@ def missing_data_metrics(
     candidate_ids = list(case["candidate_track_ids"])
     anchor = metadata[case["current_track_id"]]
     candidates = [metadata[track_id] for track_id in candidate_ids]
+    pair_counts = similarity_pair_counts(anchor, candidates)
     # An empty candidate pool is not evidence of neutral ordering.
     all_missing = bool(candidates) and all(
         len(entry["missing_low_level"]) == len(LOW_LEVEL_FIELDS)
@@ -1594,8 +2029,25 @@ def missing_data_metrics(
         "candidates_without_valid_87_class_scores": sum(
             not entry["genre_valid_87"] for entry in candidates
         ),
+        "anchor_missing_similarity_inputs": [
+            signal
+            for signal, field in (
+                ("mean_embedding", "mean_embedding_valid"),
+                ("music_extractor_summary", "music_extractor_summary_valid"),
+            )
+            if not anchor.get(field, False)
+        ],
+        "candidate_missing_similarity_counts": {
+            signal: sum(not entry.get(field, False) for entry in candidates)
+            for signal, field in (
+                ("mean_embedding", "mean_embedding_valid"),
+                ("music_extractor_summary", "music_extractor_summary_valid"),
+            )
+        },
+        "candidate_pair_count": len(candidates),
+        "candidate_similarity_pair_counts": pair_counts,
         "all_low_level_missing": all_missing,
-        "policy": "production uses neutral 0.5 per missing low-level transition field; missing data never excludes a Track",
+        "policy": "production uses neutral 0.5 per missing low-level or similarity sub-signal; missing data never excludes a Track",
     }
 
 
@@ -1610,6 +2062,10 @@ def validate_ranker_response(
     ids: list[int] = []
     for index, value in enumerate(tracks):
         track = mapping(value, f"{arm}.tracks[{index}]")
+        if not _finite_number(track.get("score")):
+            raise EvaluationError(
+                f"{arm}.tracks[{index}].score must be a finite number"
+            )
         ids.append(integer(track.get("id"), f"{arm}.tracks[{index}].id"))
     if len(ids) != len(set(ids)):
         raise EvaluationError(f"{arm} returned duplicate Track IDs for {case['case_id']}")
@@ -1674,6 +2130,22 @@ def aggregate_signal(signal_metrics: Iterable[Mapping[str, Any]]) -> dict[str, A
     }
 
 
+def paired_manual_outcome(
+    baseline: str, experimental: str, *, win: str, loss: str
+) -> str:
+    """Pair decisive preferences without turning score ties into tie-break wins."""
+
+    if baseline == experimental:
+        return "same"
+    if "equal_score" in (baseline, experimental):
+        return "indecisive"
+    if baseline == "preferred_lower" and experimental == "preferred_higher":
+        return win
+    if baseline == "preferred_higher" and experimental == "preferred_lower":
+        return loss
+    return "indecisive"
+
+
 def build_case_metrics(
     case: Mapping[str, Any],
     responses: Mapping[str, Mapping[str, Any]],
@@ -1683,7 +2155,7 @@ def build_case_metrics(
     metadata: Mapping[int, Mapping[str, Any]],
 ) -> dict[str, Any]:
     arms: dict[str, Any] = {}
-    for arm in ("off", "current"):
+    for arm in ARM_NAMES:
         ranking = rankings[arm]
         explicit = ranking_metrics(
             ranking, derived["explicit_positive_track_ids"], derived["explicit_negative_track_ids"]
@@ -1700,24 +2172,44 @@ def build_case_metrics(
             ),
             "missing_data": missing_data_metrics(case, metadata),
         }
-    all_missing = arms["off"]["missing_data"]["all_low_level_missing"]
-    arms["off"]["missing_data"]["all_missing_ordering_matches_current"] = (
-        rankings["off"] == rankings["current"] if all_missing else None
-    )
-    arms["current"]["missing_data"]["all_missing_ordering_matches_current"] = (
-        rankings["off"] == rankings["current"] if all_missing else None
-    )
+    for arm in ARM_NAMES:
+        all_missing = arms[arm]["missing_data"]["all_low_level_missing"]
+        matches_baseline = (
+            rankings[arm] == rankings[BASELINE_ARM]
+            if all_missing and arm == "off"
+            else None
+        )
+        arms[arm]["missing_data"]["all_missing_ordering_matches_baseline"] = matches_baseline
+        if arm in ("off", "current"):
+            # Preserve the original report field for existing consumers.
+            arms[arm]["missing_data"]["all_missing_ordering_matches_current"] = (
+                rankings["off"] == rankings["current"] if all_missing else None
+            )
     manual_pairs = []
     for index, comparison in enumerate(labels["manual_comparisons"]):
         off_outcome = arms["off"]["manual_preferences"][index]["outcome"]
         current_outcome = arms["current"]["manual_preferences"][index]["outcome"]
-        if off_outcome == current_outcome:
-            paired = "same"
-        elif current_outcome == "preferred_higher":
-            paired = "current_win"
-        else:
-            paired = "current_loss"
+        paired = paired_manual_outcome(
+            off_outcome,
+            current_outcome,
+            win="current_win",
+            loss="current_loss",
+        )
         manual_pairs.append({"comparison_index": index, "paired_outcome": paired})
+    manual_pairs_vs_baseline: dict[str, list[dict[str, Any]]] = {}
+    for arm in EXPERIMENTAL_ARMS:
+        pairs = []
+        for index, comparison in enumerate(labels["manual_comparisons"]):
+            baseline_outcome = arms[BASELINE_ARM]["manual_preferences"][index]["outcome"]
+            arm_outcome = arms[arm]["manual_preferences"][index]["outcome"]
+            paired = paired_manual_outcome(
+                baseline_outcome,
+                arm_outcome,
+                win=f"{arm}_win",
+                loss=f"{arm}_loss",
+            )
+            pairs.append({"comparison_index": index, "paired_outcome": paired})
+        manual_pairs_vs_baseline[arm] = pairs
     return {
         "case_id": case["case_id"],
         "genre_stratum": case["genre_stratum"],
@@ -1738,6 +2230,7 @@ def build_case_metrics(
         "mix_play_context_rule": "valid own-Mix Session and membership; same anchor; cross-selection labels are supporting only and excluded from general Full Listen metrics",
         "arms": arms,
         "manual_preference_pairs": manual_pairs,
+        "manual_preference_pairs_vs_baseline": manual_pairs_vs_baseline,
     }
 
 
@@ -1755,12 +2248,32 @@ def aggregate_report_metrics(case_metrics: list[Mapping[str, Any]]) -> dict[str,
             )
         },
     }
-    for arm in ("off", "current"):
+    for arm in ARM_NAMES:
         arms = [case["arms"][arm] for case in case_metrics]
         manual = [item for values in arms for item in values["manual_preferences"]]
+        preferred_higher = sum(
+            item["outcome"] == "preferred_higher" for item in manual
+        )
+        preferred_lower = sum(
+            item["outcome"] == "preferred_lower" for item in manual
+        )
+        equal_score = sum(item["outcome"] == "equal_score" for item in manual)
+        decisive_comparisons = preferred_higher + preferred_lower
         diversity = [values["artist_diversity"] for values in arms]
         missing = [values["missing_data"] for values in arms]
         all_missing = [values for values in missing if values["all_low_level_missing"]]
+        ordering_field = (
+            "all_missing_ordering_matches_current"
+            if arm in ("off", "current")
+            else None
+        )
+        candidate_pair_count = sum(values["candidate_pair_count"] for values in missing)
+        pair_counts = {
+            field: sum(
+                values["candidate_similarity_pair_counts"][field] for values in missing
+            )
+            for field in SIMILARITY_PAIR_FIELDS
+        }
         result["arms"][arm] = {
             "explicit_feedback_primary": aggregate_signal(
                 values["explicit_feedback"] for values in arms
@@ -1785,11 +2298,15 @@ def aggregate_report_metrics(case_metrics: list[Mapping[str, Any]]) -> dict[str,
             },
             "manual_preferences": {
                 "comparison_count": len(manual),
-                "preferred_higher": sum(item["outcome"] == "preferred_higher" for item in manual),
-                "preferred_lower": sum(item["outcome"] == "preferred_lower" for item in manual),
+                "decisive_comparison_count": decisive_comparisons,
+                "preferred_higher": preferred_higher,
+                "preferred_lower": preferred_lower,
+                "equal_score": equal_score,
                 "preferred_higher_rate": _ratio(
-                    sum(item["outcome"] == "preferred_higher" for item in manual), len(manual)
+                    preferred_higher, decisive_comparisons
                 ),
+                "preferred_lower_rate": _ratio(preferred_lower, decisive_comparisons),
+                "equal_score_rate": _ratio(equal_score, len(manual)),
             },
             "missing_data": {
                 "cases_with_any_missing_low_level": sum(
@@ -1798,9 +2315,28 @@ def aggregate_report_metrics(case_metrics: list[Mapping[str, Any]]) -> dict[str,
                     for values in missing
                 ),
                 "all_low_level_missing_case_count": len(all_missing),
-                "all_low_level_missing_ordering_match_count": sum(
-                    values["all_missing_ordering_matches_current"] is True for values in all_missing
+                "cases_with_any_missing_similarity": sum(
+                    bool(values["anchor_missing_similarity_inputs"])
+                    or any(values["candidate_missing_similarity_counts"].values())
+                    for values in missing
                 ),
+                "all_low_level_missing_ordering_match_count": (
+                    sum(values[ordering_field] is True for values in all_missing)
+                    if ordering_field is not None
+                    else None
+                ),
+                "similarity_pair_coverage": {
+                    field: {
+                        "comparable_pairs": pair_counts[field],
+                        "candidate_pairs": candidate_pair_count,
+                        "coverage_percent": (
+                            100.0 * pair_counts[field] / candidate_pair_count
+                            if candidate_pair_count
+                            else None
+                        ),
+                    }
+                    for field in SIMILARITY_PAIR_FIELDS
+                },
                 "candidate_pool_retention_verified_for_all_cases": True,
             },
         }
@@ -1810,43 +2346,61 @@ def aggregate_report_metrics(case_metrics: list[Mapping[str, Any]]) -> dict[str,
         "current_win": sum(pair["paired_outcome"] == "current_win" for pair in paired),
         "current_loss": sum(pair["paired_outcome"] == "current_loss" for pair in paired),
         "same": sum(pair["paired_outcome"] == "same" for pair in paired),
+        "indecisive": sum(pair["paired_outcome"] == "indecisive" for pair in paired),
     }
-    result["current_minus_off"] = {}
-    for signal in (
-        "explicit_feedback_primary",
-        "held_out_full_listens_supporting_only",
-        "same_anchor_cross_selection_mix_plays_supporting_only",
-    ):
-        result["current_minus_off"][signal] = {}
-        for metric in SIGNAL_METRICS:
-            off = result["arms"]["off"][signal][metric]
-            current = result["arms"]["current"][signal][metric]
-            result["current_minus_off"][signal][metric] = (
-                current - off if off is not None and current is not None else None
-            )
+    result["manual_preference_paired_vs_baseline"] = {}
+    for arm in EXPERIMENTAL_ARMS:
+        paired = [
+            pair
+            for case in case_metrics
+            for pair in case["manual_preference_pairs_vs_baseline"][arm]
+        ]
+        result["manual_preference_paired_vs_baseline"][arm] = {
+            "comparison_count": len(paired),
+            f"{arm}_win": sum(pair["paired_outcome"] == f"{arm}_win" for pair in paired),
+            f"{arm}_loss": sum(pair["paired_outcome"] == f"{arm}_loss" for pair in paired),
+            "same": sum(pair["paired_outcome"] == "same" for pair in paired),
+            "indecisive": sum(pair["paired_outcome"] == "indecisive" for pair in paired),
+        }
+    for delta, (arm, baseline) in DELTA_ARMS.items():
+        result[delta] = {}
+        for signal in SIGNAL_NAMES:
+            result[delta][signal] = {}
+            for metric in SIGNAL_METRICS:
+                baseline_value = result["arms"][baseline][signal][metric]
+                arm_value = result["arms"][arm][signal][metric]
+                result[delta][signal][metric] = (
+                    arm_value - baseline_value
+                    if baseline_value is not None and arm_value is not None
+                    else None
+                )
     return result
 
 
 LIMITATIONS = [
     "The bounded, manually reviewed pool is not a random or statistically representative sample of the whole Library; genre-stratum attestations do not prove representativeness.",
-    "Explicit feedback is sparse and self-selected. Held-out rows are removed globally from both ranking copies because current feedback is User/Target-scoped, not independently versioned per evaluation case. Album/Mix feedback is rejected because its selection context cannot be verified from the current row.",
+    "Explicit feedback is sparse and self-selected. Held-out rows are removed globally from every ranking copy because current feedback is User/Target-scoped, not independently versioned per evaluation case. Album/Mix feedback is rejected because its selection context cannot be verified from the current row.",
     "Recall/NDCG use unique Track IDs, not listen occurrences. After label derivation, every Host Full Listen for every labeled Track is automatically removed as label or history-only holdout; residual same-Track history is rejected. General Full Listen metrics exclude Mix Play occurrences to avoid double counting.",
     "Full Listens and Mix Plays are supporting retrieval evidence only, not proof of liking. General Full Listens must match the case selection and anchor. Mix Plays require their own valid Mix Session/membership and the same anchor; cross-selection Mix Plays are explicitly supporting-only and are not represented as same-context evidence.",
     "Mix Play Tracks belong to the selected Mix, which local-mix-v1 excludes from that Mix's recommendation context. Same-context Mix Play Recall/NDCG is therefore not meaningful; only explicitly labeled cross-selection supporting metrics are reported.",
-    "MIX_SONIC_WEIGHT=0 isolates anchored low-level transition scoring only. Experimental 87-class genre scores can still affect base genre affinity in BOTH arms, so this comparison does not isolate or validate genre inference.",
+    "MIX_SONIC_WEIGHT=0 isolates anchored low-level transition scoring only. Experimental 87-class genre scores can still affect base genre affinity in EVERY arm, so this comparison does not isolate or validate genre inference. The combined arm changes sonic, embedding, and summary weights together; its delta from current estimates the full tiered package, not an independent interaction effect.",
     "The evaluated endpoint is local-mix-v1, not the separately versioned local-up-next-v2 prepared Up Next ranker.",
-    "Only the scored/returned pool is bounded. The production endpoint loads all playable Library rows and stats before applying request exclusions for every case and arm, so DB I/O, memory, and runtime are not whole-Library-bounded; the 120-second request timeout can abort large runs.",
-    "Existing-binary initialization can migrate and update scan/Up Next state in the disposable copies. Byte identity is proven before startup and exact logical candidate-pool equality afterward. The checkpointed source and frozen snapshot remain unchanged, and both Music scans stay paused before traversal.",
+    "Only the scored/returned pool is bounded. The production endpoint loads all playable Library rows and stats before applying request exclusions for every case and arm, so DB I/O, memory, and runtime are not whole-Library-bounded; the 120-second request timeout can abort large runs. All five app children start before ranking and remain alive concurrently, multiplying resident memory and DB I/O by up to five.",
+    "Existing-binary initialization can migrate and update scan/Up Next state in the disposable copies. Byte identity is proven before startup and exact logical candidate-pool equality afterward. The checkpointed source and frozen snapshot remain unchanged, and every Music scan stays paused before traversal.",
     "Binary preflight uses empty disposable Music and proves only that the exact hashed artifact emits the gate. It is not proof against a malicious binary and does not independently verify read-only mounts or network isolation; those remain explicit maintainer safety gates.",
-    "All-missing ordering equality is consistent with neutral missing-data behavior but is not a proof for partially missing descriptors; the production unit test separately checks the neutral 0.5 transition value.",
-    "Manual comparisons are Track-level reviewer judgments, not blinded arm-level A/B preferences; reviewer expectations and small counts limit inference.",
+    "Sonic-control all-missing ordering equality is consistent with neutral transition behavior but is not a proof for partially missing descriptors. It is not computed for similarity arms because low-level missingness does not imply missing embedding or summary inputs; production unit tests separately check neutral values.",
+    "Manual comparisons are Track-level reviewer judgments, not blinded arm-level A/B preferences; reviewer expectations and small counts limit inference. Equal-score pairs are reported as ties and excluded from decisive preferred-higher/lower rates rather than resolved by deterministic position. A GO recommendation means only that every pre-registered criterion passed, including the required manual-preference criteria; it is not the maintainer's production decision.",
+    "Per-track embedding and summary coverage describe valid inputs, not model accuracy or pairwise comparability. Anchor/candidate pair counts separately expose model-hash matches, vector dimensions, nonzero chroma, and strictly fully comparable summary pairs. Missing or neutral inputs can make similarity-arm results uninformative; no missing coverage is silently treated as a quality failure or success.",
     "No statistical significance, causal, whole-Library quality, model-accuracy, or commercial-license conclusion is established by this harness.",
 ]
 
 
 def criterion_actual(report: Mapping[str, Any], path: str) -> float | int | None:
     root: Any = report
-    if path.startswith(("arms.", "current_minus_off.", "manual_preference_paired_")):
+    if (
+        path.startswith(("arms.", "manual_preference_paired_"))
+        or path.split(".", 1)[0] in DELTA_ARMS
+    ):
         root = report["metrics"]
     value = root
     for component in path.split("."):
@@ -1897,6 +2451,29 @@ def evaluate_criteria(
     return results
 
 
+def recommendation_from_criteria(
+    criteria_results: Iterable[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Recommend from frozen criteria only; never record the maintainer's decision."""
+
+    results = list(criteria_results)
+    if any(result["passed"] is False for result in results):
+        decision = "NO-GO"
+        basis = "At least one pre-registered acceptance criterion failed."
+    elif any(result["passed"] is None for result in results):
+        decision = "PENDING"
+        basis = "At least one pre-registered criterion is NOT_MEANINGFUL; collect sufficient evidence before deciding."
+    else:
+        decision = "GO"
+        basis = "Every pre-registered quality and manual-listening criterion passed."
+    return {
+        "decision": decision,
+        "status": "GENERATED_FROM_PRE_REGISTERED_CRITERIA",
+        "basis": basis,
+        "maintainer_decision_required": True,
+    }
+
+
 def build_report(
     prepared: Mapping[str, Any],
     decision: Mapping[str, Any],
@@ -1934,6 +2511,17 @@ def build_report(
         "cases": prepared["labels"],
         "derived_label_sets": prepared["derived_labels"],
     }
+    arm_weights = evaluation_arm_weights(manifest["ranking"]["weights"])
+    ranker_arms = {
+        arm: ranker_environment(
+            manifest["ranking"]["weights"],
+            sonic_weight=tier["sonic"],
+            embedding_weight=tier["embedding"],
+            summary_weight=tier["summary"],
+            summary_weights=manifest["ranking"]["weights"]["summary_weights"],
+        )
+        for arm, tier in arm_weights.items()
+    }
     report = {
         "schema_version": REPORT_SCHEMA,
         "status": "METRICS_COMPLETE__MAINTAINER_DECISION_PENDING",
@@ -1965,8 +2553,8 @@ def build_report(
             "version_note": "Expected versions are bound to the reviewed source commit and binary hash; historical label versions are recorded separately.",
             "ranking_date": evaluation_date,
             "weights": manifest["ranking"]["weights"],
-            "arms": {"off": {"MIX_SONIC_WEIGHT": 0.0}, "current": {"MIX_SONIC_WEIGHT": manifest["ranking"]["weights"]["sonic_current"]}},
-            "candidate_pool_policy": "explicit reviewed IDs; all other playable Tracks are request exclusions; exact post-context/post-feedback sets verified in both arms",
+            "arms": ranker_arms,
+            "candidate_pool_policy": "explicit reviewed IDs; all other playable Tracks are request exclusions; exact post-context/post-feedback sets verified in every arm",
         },
         "model_provenance": prepared["model_provenance"],
         "sample_construction": manifest["sample"],
@@ -1988,6 +2576,7 @@ def build_report(
         report, decision["acceptance_threshold"]["criteria"]
     )
     report["decision"]["criteria_evaluation"] = criteria_results
+    report["recommendation"] = recommendation_from_criteria(criteria_results)
     report["decision"]["all_criteria_passed"] = (
         False
         if any(result["passed"] is False for result in criteria_results)
@@ -2023,7 +2612,8 @@ def render_markdown(report: Mapping[str, Any]) -> str:
         f"- Ranker: `{report['ranker']['name']}`",
         f"- Pre-registered decision SHA-256: `{report['decision']['pre_registered_decision_sha256']}`",
         f"- History-only Full Listen holdout IDs (removed, not labels): `{report['evaluation_labels']['history_only_full_listen_ids']}`",
-        "- **Go/no-go: PENDING — this report does not make a quality decision.**",
+        f"- **Generated recommendation: {report['recommendation']['decision']}** — {report['recommendation']['basis']}",
+        "- **Maintainer go/no-go: PENDING — the generated recommendation is not a production decision.**",
         "",
         "## Pre-registered acceptance threshold",
         "",
@@ -2039,29 +2629,37 @@ def render_markdown(report: Mapping[str, Any]) -> str:
             f"- `{criterion['metric']}` {criterion['operator']} `{criterion['value']}`; "
             f"actual `{result['actual']}`: **{result['status']}** — {criterion['rationale']}"
         )
+    arm_headers = " | ".join(ARM_NAMES)
     lines.extend(
         [
             "",
             "## Primary explicit-feedback results",
             "",
-            "Held-out explicit feedback is the primary signal. Recall/NDCG use unique Track IDs; label row counts are separate. Negative label avoidance uses all negative candidate labels as its denominator; top-25 violation/avoidance rates use returned slots only in cases with negative evidence. Negative signals are not positive relevance.",
+            "Held-out explicit feedback is the primary signal. Recall/NDCG use unique Track IDs; label row counts are separate. Negative label avoidance uses all negative candidate labels as its denominator; top-25 violation/avoidance rates use returned slots only in cases with negative evidence. Negative signals are not positive relevance. `current` is the current-transition baseline.",
             "",
-            "| Metric | Sonic off | Current sonic | Current − off |",
-            "|---|---:|---:|---:|",
+            f"| Metric | {arm_headers} |",
+            f"|---|{'---:|' * len(ARM_NAMES)}",
         ]
     )
-    for metric in (
+    primary_metrics = (
         "macro_recall_at_25",
         "micro_recall_at_25",
         "macro_ndcg_at_25",
         "micro_negative_label_avoidance_fraction",
         "micro_negative_top25_violation_rate",
         "micro_negative_top25_avoidance_rate",
-    ):
-        off = report["metrics"]["arms"]["off"]["explicit_feedback_primary"][metric]
-        current = report["metrics"]["arms"]["current"]["explicit_feedback_primary"][metric]
-        delta = current - off if off is not None and current is not None else None
-        lines.append(f"| {metric} | {_fmt(off)} | {_fmt(current)} | {_fmt(delta)} |")
+    )
+    for metric in primary_metrics:
+        values = [
+            report["metrics"]["arms"][arm]["explicit_feedback_primary"][metric]
+            for arm in ARM_NAMES
+        ]
+        lines.append(f"| {metric} | {' | '.join(_fmt(value) for value in values)} |")
+    lines.extend(["", "### Delta from baseline", "", "| Delta / metric | Value |", "|---|---:|"])
+    for delta in DELTA_ARMS:
+        for metric in ("macro_recall_at_25", "micro_recall_at_25", "macro_ndcg_at_25"):
+            value = report["metrics"][delta]["explicit_feedback_primary"][metric]
+            lines.append(f"| {delta} / {metric} | {_fmt(value)} |")
     lines.extend(
         [
             "",
@@ -2069,33 +2667,36 @@ def render_markdown(report: Mapping[str, Any]) -> str:
             "",
             "Full Listens and context-validated Mix Plays are not proof of liking. Mix Play occurrences are excluded from general Full Listen metrics; cross-selection Mix Plays are same-anchor supporting evidence only.",
             "",
-            "| Signal / metric | Sonic off | Current sonic |",
-            "|---|---:|---:|",
+            f"| Signal / metric | {arm_headers} |",
+            f"|---|{'---:|' * len(ARM_NAMES)}",
         ]
     )
     for signal in ("held_out_full_listens_supporting_only", "same_anchor_cross_selection_mix_plays_supporting_only"):
         for metric in ("macro_recall_at_25", "macro_ndcg_at_25"):
-            lines.append(
-                f"| {signal} / {metric} | {_fmt(report['metrics']['arms']['off'][signal][metric])} | {_fmt(report['metrics']['arms']['current'][signal][metric])} |"
-            )
+            values = [report["metrics"]["arms"][arm][signal][metric] for arm in ARM_NAMES]
+            lines.append(f"| {signal} / {metric} | {' | '.join(_fmt(value) for value in values)} |")
     lines.extend(
         [
             "",
             "## Artist diversity and manual preferences",
             "",
-            "| Metric | Sonic off | Current sonic |",
-            "|---|---:|---:|",
+            f"| Metric | {arm_headers} |",
+            f"|---|{'---:|' * len(ARM_NAMES)}",
         ]
     )
     for metric in ("macro_unique_artists", "macro_unique_artists_per_track", "macro_adjacent_same_artist_pairs"):
-        lines.append(
-            f"| {metric} | {_fmt(report['metrics']['arms']['off']['artist_diversity'][metric])} | {_fmt(report['metrics']['arms']['current']['artist_diversity'][metric])} |"
-        )
-    for arm in ("off", "current"):
+        values = [report["metrics"]["arms"][arm]["artist_diversity"][metric] for arm in ARM_NAMES]
+        lines.append(f"| {metric} | {' | '.join(_fmt(value) for value in values)} |")
+    for arm in ARM_NAMES:
         manual = report["metrics"]["arms"][arm]["manual_preferences"]
-        lines.append(
-            f"| {arm} manual preferred-higher rate | {_fmt(manual['preferred_higher_rate'])} ({manual['preferred_higher']}/{manual['comparison_count']}) | — |"
-        )
+        values = [
+            f"{_fmt(manual['preferred_higher_rate'])} "
+            f"({manual['preferred_higher']}/{manual['decisive_comparison_count']}); "
+            f"ties {manual['equal_score']}"
+            if item == arm else "—"
+            for item in ARM_NAMES
+        ]
+        lines.append(f"| {arm} manual preferred-higher rate | {' | '.join(values)} |")
     lines.extend(["", "## Coverage: low-level descriptors", ""])
     for scope in ("library", "reviewed_sample", "candidate_pool_union"):
         coverage = report["coverage"][scope]
@@ -2107,6 +2708,15 @@ def render_markdown(report: Mapping[str, Any]) -> str:
         for field, values in coverage["low_level_descriptors"].items():
             lines.append(
                 f"  - `{field}`: covered {values['covered']}, missing {values['missing']}, coverage {_fmt(values['coverage_percent'])}%."
+            )
+    lines.extend(["", "## Coverage: similarity inputs", ""])
+    for scope in ("library", "reviewed_sample", "candidate_pool_union"):
+        signals = report["coverage"][scope]["similarity_signals"]
+        for signal in ("mean_embedding", "music_extractor_summary"):
+            values = signals[signal]
+            lines.append(
+                f"- **{scope} / {signal}**: covered {values['covered']}, "
+                f"missing {values['missing']}, coverage {_fmt(values['coverage_percent'])}%."
             )
     lines.extend(["", "## Coverage: experimental 87-class genre inference", ""])
     for scope in ("library", "reviewed_sample", "candidate_pool_union"):
@@ -2126,13 +2736,22 @@ def render_markdown(report: Mapping[str, Any]) -> str:
             f"classifier `{record['models'].get('classifier', {}).get('sha256')}`; issues: {record['issues'] or 'none'}."
         )
     lines.extend(["", "## Missing-data behavior", ""])
-    for arm in ("off", "current"):
+    for arm in ARM_NAMES:
         missing = report["metrics"]["arms"][arm]["missing_data"]
+        pairs = missing["similarity_pair_coverage"]
+        embedding_pairs = pairs["mean_embedding"]
+        summary_pairs = pairs["music_extractor_summary_fully_comparable"]
         lines.append(
             f"- **{arm}**: any-missing cases {missing['cases_with_any_missing_low_level']}; "
             f"all-missing cases {missing['all_low_level_missing_case_count']}; "
-            f"all-missing ordering matches {missing['all_low_level_missing_ordering_match_count']}; "
+            f"sonic-control all-missing ordering matches {_fmt(missing['all_low_level_missing_ordering_match_count'])}; "
             f"candidate retention verified: {missing['candidate_pool_retention_verified_for_all_cases']}."
+        )
+        lines.append(
+            f"  - comparable anchor/candidate pairs: embedding {embedding_pairs['comparable_pairs']}/"
+            f"{embedding_pairs['candidate_pairs']} ({_fmt(embedding_pairs['coverage_percent'])}%); "
+            f"fully comparable summary {summary_pairs['comparable_pairs']}/"
+            f"{summary_pairs['candidate_pairs']} ({_fmt(summary_pairs['coverage_percent'])}%)."
         )
     lines.extend(["", "## Limitations", ""])
     lines.extend(f"- {limitation}" for limitation in report["limitations"])
@@ -2191,26 +2810,20 @@ def execute_evaluation(
         raise EvaluationError("pre-registered decision copy hash mismatch")
     weights = manifest["ranking"]["weights"]
     specs = {
-        "off": ArmSpec(
-            name="off",
-            data_dir=prepared["arm_paths"]["off"].parent,
+        arm: ArmSpec(
+            name=arm,
+            data_dir=prepared["arm_paths"][arm].parent,
             music_dir=prepared["music_dir"],
-            scan_gate_dir=output_dir / "sonic-off" / "scan-gate",
-            log_path=output_dir / "sonic-off" / "app.log",
+            scan_gate_dir=output_dir / ARM_DIRECTORIES[arm] / "scan-gate",
+            log_path=output_dir / ARM_DIRECTORIES[arm] / "app.log",
             weights=weights,
-            sonic_weight=0.0,
+            sonic_weight=tier["sonic"],
             binary_sha256=manifest["ranking"]["binary_sha256"],
-        ),
-        "current": ArmSpec(
-            name="current",
-            data_dir=prepared["arm_paths"]["current"].parent,
-            music_dir=prepared["music_dir"],
-            scan_gate_dir=output_dir / "sonic-current" / "scan-gate",
-            log_path=output_dir / "sonic-current" / "app.log",
-            weights=weights,
-            sonic_weight=weights["sonic_current"],
-            binary_sha256=manifest["ranking"]["binary_sha256"],
-        ),
+            embedding_weight=tier["embedding"],
+            summary_weight=tier["summary"],
+            summary_weights=weights["summary_weights"],
+        )
+        for arm, tier in evaluation_arm_weights(weights).items()
     }
     rankers: dict[str, Any] = {}
     rankings_record: list[dict[str, Any]] = []
@@ -2225,7 +2838,7 @@ def execute_evaluation(
             responses: dict[str, Any] = {}
             rankings: dict[str, list[int]] = {}
             record: dict[str, Any] = {"case_id": case_id, "request": request, "arms": {}}
-            for arm in ("off", "current"):
+            for arm in ARM_NAMES:
                 raw_response = rankers[arm].rank(copy.deepcopy(request))
                 response, ranking, ranking_date = validate_ranker_response(
                     raw_response, case, arm, manifest["ranking"]["expected_ranker_version"]
@@ -2236,7 +2849,7 @@ def execute_evaluation(
                 record["arms"][arm] = {"response": response, "track_ids": ranking}
                 if len(ranking_dates) > 1:
                     raise EvaluationError(
-                        "UTC ranking date changed during the paired run; discard it and rerun both arms together"
+                        "UTC ranking date changed during the run; discard it and rerun every arm together"
                     )
             rankings_record.append(record)
             case_metrics.append(
@@ -2359,16 +2972,20 @@ class AppRanker:
         environment["NO_PROXY"] = "127.0.0.1,localhost"
         environment["no_proxy"] = "127.0.0.1,localhost"
         environment.update(
+            ranker_environment(
+                spec.weights,
+                sonic_weight=spec.sonic_weight,
+                embedding_weight=spec.embedding_weight,
+                summary_weight=spec.summary_weight,
+                summary_weights=spec.summary_weights,
+            )
+        )
+        environment.update(
             {
                 "DATA_DIR": str(spec.data_dir),
                 "MUSIC_DIR": str(spec.music_dir),
                 "PORT": str(self.port),
                 "EXPECTED_AUTHORITIES": f"127.0.0.1:{self.port}",
-                "MIX_GENRE_WEIGHT": str(spec.weights["genre"]),
-                "MIX_HISTORY_WEIGHT": str(spec.weights["history"]),
-                "MIX_SONIC_WEIGHT": str(spec.sonic_weight),
-                "MIX_DIVERSITY_WEIGHT": str(spec.weights["diversity"]),
-                "MIX_SIZE": str(TOP_K),
                 "MY_BUDDY_MATT_TEST_SCAN_GATE_DIR": str(spec.scan_gate_dir),
                 # Defense in depth: any accidental external-service route in
                 # this child targets a closed loopback port, never a real host.
