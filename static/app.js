@@ -2,7 +2,10 @@
   "use strict";
 
   var player = document.getElementById("player");
-  var audio = document.getElementById("player-audio");
+  var audioElA = document.getElementById("player-audio");
+  var audioElB = document.getElementById("player-audio-prebuffer");
+  var audio = audioElA;
+  var prebufferAudio = audioElB;
   var toggle = document.getElementById("player-toggle");
   var trackLabel = document.getElementById("player-track");
   var artistsLabel = document.getElementById("player-artists");
@@ -218,8 +221,80 @@
   syncScanPanel(document.getElementById("scan-status"));
   syncActiveNavigation();
 
-  if (!audio || !toggle) {
+  if (!audioElA || !toggle) {
     return;
+  }
+
+  // Both audio elements share every listener. Handlers only run for the
+  // currently active element; events from the pre-buffer element are ignored
+  // until a swap makes it active.
+  function addAudioListener(event, handler) {
+    [audioElA, audioElB].forEach(function (el) {
+      if (!el) {
+        return;
+      }
+      el.addEventListener(event, function (e) {
+        if (el === audio) {
+          handler(e);
+        }
+      });
+    });
+  }
+
+  function swapAudioElements() {
+    if (!prebufferAudio) {
+      return false;
+    }
+    var oldAudio = audio;
+    audio = prebufferAudio;
+    prebufferAudio = oldAudio;
+    // Swap IDs so the active element always exposes id="player-audio".
+    // Existing browser tests and external integrations locate the active
+    // element by this ID; keeping it stable avoids breaking them.
+    audio.id = "player-audio";
+    prebufferAudio.id = "player-audio-prebuffer";
+    // Carry volume/mute state to the newly active element.
+    audio.volume = oldAudio.volume;
+    audio.muted = oldAudio.muted;
+    // Instrumentation: track swap count for browser test verification.
+    if (player) {
+      var swaps = Number(player.getAttribute("data-prebuffer-swaps") || "0");
+      player.setAttribute("data-prebuffer-swaps", String(swaps + 1));
+    }
+    return true;
+  }
+
+  function clearPrebuffer() {
+    if (!prebufferAudio) {
+      return;
+    }
+    prebufferAudio.removeAttribute("src");
+    prebufferAudio.removeAttribute("data-prebuffer-track-id");
+    prebufferAudio.preload = "none";
+    prebufferAudio.load();
+  }
+
+  function prebufferNextTrack(session, currentIndex) {
+    if (!prebufferAudio || !session || !session.active) {
+      return;
+    }
+    var nextIndex = currentIndex + 1;
+    if (nextIndex >= session.queue.length) {
+      clearPrebuffer();
+      return;
+    }
+    var nextTrack = session.queue[nextIndex];
+    if (!validTrack(nextTrack)) {
+      clearPrebuffer();
+      return;
+    }
+    if (prebufferAudio.getAttribute("data-prebuffer-track-id") === String(nextTrack.id)) {
+      return;
+    }
+    prebufferAudio.setAttribute("data-prebuffer-track-id", String(nextTrack.id));
+    prebufferAudio.preload = "auto";
+    prebufferAudio.src = nextTrack.url;
+    prebufferAudio.load();
   }
 
   var volumeStorageKey = "my-buddy-matt:volume";
@@ -376,7 +451,7 @@
     });
   }
 
-  audio.addEventListener("volumechange", function () {
+  addAudioListener("volumechange", function () {
     syncVolumeControls();
     persistVolumePreference();
   });
@@ -717,33 +792,44 @@
     if (!descriptor || !descriptor.get || !descriptor.set) {
       return;
     }
-    try {
-      Object.defineProperty(audio, "currentTime", {
-        configurable: true,
-        enumerable: descriptor.enumerable,
-        get: function () {
-          return descriptor.get.call(audio);
-        },
-        set: function (value) {
-          // The native setter changes the official playback position before
-          // firing seeking. Sample the old position first so a threshold
-          // crossed since the last timer/frame is not lost or replaced by the
-          // seek destination. All player and script-initiated seeks use this
-          // boundary; native seeking below retains the latest pre-seek frame.
-          if (!seeking && !audio.seeking) {
-            finishContentSample(currentPositionMs());
-          }
-          if (currentTrackPlayback) {
-            currentTrackPlayback.accumulating = false;
-          }
-          seeking = true;
-          descriptor.set.call(audio, value);
-        },
-      });
-    } catch (error) {
-      // Browsers that do not allow an instance override still use the explicit
-      // slider/reset/unload boundaries and pre-seek animation-frame sample.
-    }
+    [audioElA, audioElB].forEach(function (el) {
+      if (!el) {
+        return;
+      }
+      try {
+        Object.defineProperty(el, "currentTime", {
+          configurable: true,
+          enumerable: descriptor.enumerable,
+          get: function () {
+            return descriptor.get.call(el);
+          },
+          set: function (value) {
+            // Only the active element participates in listen tracking.
+            // The pre-buffer element's currentTime is never sampled.
+            if (el !== audio) {
+              descriptor.set.call(el, value);
+              return;
+            }
+            // The native setter changes the official playback position before
+            // firing seeking. Sample the old position first so a threshold
+            // crossed since the last timer/frame is not lost or replaced by the
+            // seek destination. All player and script-initiated seeks use this
+            // boundary; native seeking below retains the latest pre-seek frame.
+            if (!seeking && !audio.seeking) {
+              finishContentSample(currentPositionMs());
+            }
+            if (currentTrackPlayback) {
+              currentTrackPlayback.accumulating = false;
+            }
+            seeking = true;
+            descriptor.set.call(el, value);
+          },
+        });
+      } catch (error) {
+        // Browsers that do not allow an instance override still use the explicit
+        // slider/reset/unload boundaries and pre-seek animation-frame sample.
+      }
+    });
   }
 
   installCurrentTimeBoundary();
@@ -1085,6 +1171,7 @@
       ignoreNextPause = true;
       audio.pause();
     }
+    clearPrebuffer();
     seeking = false;
     currentTrackPlayback = null;
     syncControls();
@@ -1121,9 +1208,27 @@
     updateProgress(0);
 
     playbackGeneration += 1;
-    audio.src = currentTrack.url;
-    audio.load();
+
+    // Use the pre-buffered element when it holds this exact track. The swap
+    // makes the already-loading element active, eliminating the cold start.
+    // Track ID is the authoritative identity; src URLs are normalized by the
+    // browser (relative → absolute) so direct string comparison is unreliable.
+    var prebufferedId = prebufferAudio
+      ? prebufferAudio.getAttribute("data-prebuffer-track-id")
+      : null;
+    if (prebufferAudio && prebufferedId === String(currentTrack.id) &&
+        prebufferAudio.getAttribute("src")) {
+      swapAudioElements();
+    } else {
+      clearPrebuffer();
+      audio.src = currentTrack.url;
+      audio.load();
+    }
     startPlayback();
+
+    // Pre-buffer the next Queue track while this one plays.
+    prebufferNextTrack(session, index);
+
     if (session.genreActive) {
       prefetchGenreContinuation(session, session.generation);
     }
@@ -1692,6 +1797,7 @@
     currentTrackPlayback = null;
     seeking = false;
     playbackGeneration += 1;
+    clearPrebuffer();
     audio.removeAttribute("src");
     audio.load();
     clearError();
@@ -1839,7 +1945,7 @@
     });
   }
 
-  audio.addEventListener("loadstart", function () {
+  addAudioListener("loadstart", function () {
     if (currentTrackPlayback) {
       finishContentSample(currentTrackPlayback.lastPositionMs);
       currentTrackPlayback.buffering = true;
@@ -1850,7 +1956,7 @@
       syncControls();
     }
   });
-  audio.addEventListener("play", function () {
+  addAudioListener("play", function () {
     if (currentTrackPlayback) {
       currentTrackPlayback.buffering = audio.readyState < 3;
       currentTrackPlayback.lastPositionMs = currentPositionMs();
@@ -1859,7 +1965,7 @@
     setPlaybackState(audio.readyState >= 3 ? "playing" : "loading");
     syncControls();
   });
-  audio.addEventListener("playing", function () {
+  addAudioListener("playing", function () {
     if (currentTrackPlayback) {
       if (currentTrackPlayback.accumulating && !currentTrackPlayback.buffering) {
         sampleAccumulator(false);
@@ -1872,7 +1978,7 @@
       saveCandidateForConfirmedPlayback();
     }
   });
-  audio.addEventListener("pause", function () {
+  addAudioListener("pause", function () {
     if (ignoreNextPause) {
       ignoreNextPause = false;
       return;
@@ -1886,13 +1992,13 @@
     }
     syncControls();
   });
-  audio.addEventListener("ended", function () {
+  addAudioListener("ended", function () {
     if (!audio.ended || !currentTrackPlayback) {
       return;
     }
     advanceQueue();
   });
-  audio.addEventListener("waiting", function () {
+  addAudioListener("waiting", function () {
     if (currentTrackPlayback && !audio.paused && !audio.ended && !audio.error) {
       finishContentSample();
       currentTrackPlayback.buffering = true;
@@ -1901,13 +2007,13 @@
       syncControls();
     }
   });
-  audio.addEventListener("timeupdate", function () {
+  addAudioListener("timeupdate", function () {
     if (!seeking) {
       updateProgress();
     }
     sampleAccumulator(false);
   });
-  audio.addEventListener("loadedmetadata", function () {
+  addAudioListener("loadedmetadata", function () {
     var total = duration();
     if (currentTrackPlayback && total !== null && total > 0) {
       currentTrackPlayback.reportedDurationMs = Math.round(total * 1000);
@@ -1915,7 +2021,7 @@
     }
     syncControls();
   });
-  audio.addEventListener("durationchange", function () {
+  addAudioListener("durationchange", function () {
     var total = duration();
     if (currentTrackPlayback && total !== null && total > 0) {
       currentTrackPlayback.reportedDurationMs = Math.round(total * 1000);
@@ -1923,10 +2029,10 @@
     }
     syncControls();
   });
-  audio.addEventListener("ratechange", function () {
+  addAudioListener("ratechange", function () {
     sampleAccumulator(false);
   });
-  audio.addEventListener("seeking", function () {
+  addAudioListener("seeking", function () {
     if (currentTrackPlayback) {
       // Script seeks were already sampled by the currentTime setter. For a
       // native seek, retain only the latest pre-seek frame; currentTime may
@@ -1937,7 +2043,7 @@
     }
     seeking = true;
   });
-  audio.addEventListener("seeked", function () {
+  addAudioListener("seeked", function () {
     seeking = false;
     if (currentTrackPlayback) {
       currentTrackPlayback.lastPositionMs = currentPositionMs();
@@ -1948,7 +2054,7 @@
     }
     syncControls();
   });
-  audio.addEventListener("error", function () {
+  addAudioListener("error", function () {
     if (!currentTrackPlayback) {
       return;
     }

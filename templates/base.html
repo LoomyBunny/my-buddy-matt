@@ -34,7 +34,8 @@
 {% if !htmx %}
     </div>
     <footer id="player" class="player" aria-label="Player" data-playback-state="idle">
-      <audio id="player-audio" preload="metadata"></audio>
+      <audio id="player-audio" preload="auto"></audio>
+      <audio id="player-audio-prebuffer" preload="none" hidden aria-hidden="true"></audio>
       <div class="player-controls">
         <div id="player-thumbnail" class="player-thumbnail" aria-hidden="true"></div>
         <button id="player-toggle" class="player-icon-button" type="button" aria-label="Play" data-action="Play" disabled>
