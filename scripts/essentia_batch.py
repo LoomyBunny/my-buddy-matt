@@ -41,8 +41,9 @@ import unicodedata
 SCHEMA_VERSION = "my-buddy-matt/essentia-sidecar-v1"
 STATE_SCHEMA_VERSION = "my-buddy-matt/essentia-batch-state-v1"
 REPORT_SCHEMA_VERSION = "my-buddy-matt/essentia-batch-report-v1"
-RUNNER_VERSION = "1"
+RUNNER_VERSION = "2"
 GENRE_COUNT = 87
+EMBEDDING_DIMENSIONS = 1280
 USAGE = "personal-noncommercial-evaluation; no model redistribution"
 LICENSE_WARNING = (
     "Official MTG model-page and downloaded license notices conflict; "
@@ -239,6 +240,27 @@ def finite_number(value: Any) -> bool:
         and not isinstance(value, bool)
         and math.isfinite(value)
     )
+
+
+def compute_mean_embedding(embeddings: Any, np: Any) -> list[float]:
+    """Validate and average a frame-by-dimension Discogs-EffNet matrix."""
+
+    matrix = np.asarray(embeddings, dtype=np.float32)
+    if (
+        matrix.ndim != 2
+        or matrix.shape[0] < 1
+        or matrix.shape[1] != EMBEDDING_DIMENSIONS
+    ):
+        raise RuntimeError(
+            f"unexpected embedding shape {matrix.shape}; expected "
+            f"[frames, {EMBEDDING_DIMENSIONS}]"
+        )
+    if not np.isfinite(matrix).all():
+        raise RuntimeError("embedding matrix contains non-finite values")
+    mean = matrix.mean(axis=0, dtype=np.float32)
+    if not np.isfinite(mean).all():
+        raise RuntimeError("mean embedding contains non-finite values")
+    return mean.tolist()
 
 
 @dataclass
@@ -639,6 +661,7 @@ def validate_sidecar(sidecar: Any, expected_source_sha256: str) -> dict[str, Any
             "analyzer",
             "models",
             "status",
+            "mean_embedding",
             "genres",
             "low_level",
             "runtime",
@@ -657,6 +680,21 @@ def validate_sidecar(sidecar: Any, expected_source_sha256: str) -> dict[str, Any
         )
     if not isinstance(sidecar["created_utc"], str) or not sidecar["created_utc"]:
         raise BatchError("sidecar", "InvalidSidecar", "created_utc must be a nonempty string")
+    mean_embedding = sidecar.get("mean_embedding")
+    if mean_embedding is not None:
+        if not isinstance(mean_embedding, list) or len(mean_embedding) != EMBEDDING_DIMENSIONS:
+            raise BatchError(
+                "sidecar",
+                "InvalidSidecar",
+                f"mean_embedding must contain exactly {EMBEDDING_DIMENSIONS} values or be null",
+            )
+        for index, value in enumerate(mean_embedding):
+            if not finite_number(value):
+                raise BatchError(
+                    "sidecar",
+                    "InvalidSidecar",
+                    f"mean_embedding[{index}] must be a finite number",
+                )
 
     source = _require_object(sidecar["source"], "sidecar.source")
     _require_fields(
@@ -998,6 +1036,10 @@ class EssentiaAnalyzer:
                 "classifier_input": "model/Placeholder",
                 "classifier_output": "model/Sigmoid",
                 "aggregation": "arithmetic mean over embedding timestamps",
+                "mean_embedding": (
+                    f"{EMBEDDING_DIMENSIONS} float32 values; arithmetic mean over "
+                    "embedding timestamps; stored as little-endian BLOB"
+                ),
                 "threshold": self.threshold,
                 "loudness": "FFmpeg ebur128=peak=true",
             },
@@ -1072,6 +1114,7 @@ class EssentiaAnalyzer:
             )()
             source.duration_seconds = len(audio_16k) / 16000.0
             embeddings = self.embedding_model(audio_16k)
+            mean_embedding = compute_mean_embedding(embeddings, self.np)
             predictions = self.np.asarray(self.classifier_model(embeddings), dtype=float)
             if (
                 predictions.ndim != 2
@@ -1155,6 +1198,7 @@ class EssentiaAnalyzer:
                 "ffmpeg_version": self.ffmpeg_version,
             },
             "models": copy.deepcopy(MODEL_PROVENANCE),
+            "mean_embedding": mean_embedding,
             "genres": genres,
             "low_level": low_level,
             "runtime": {
@@ -1424,6 +1468,7 @@ class BatchRunner:
                 "status": analysis.get("status"),
                 "analyzer": analysis.get("analyzer"),
                 "models": analysis.get("models"),
+                "mean_embedding": analysis.get("mean_embedding"),
                 "genres": analysis.get("genres"),
                 "low_level": analysis.get("low_level"),
                 "runtime": analysis.get("runtime"),

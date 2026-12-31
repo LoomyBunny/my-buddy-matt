@@ -3457,7 +3457,9 @@ async fn enrichment_import_persists_valid_sidecar_and_rejects_invalid_sources() 
             .unwrap();
 
     let actual_sha = sha256_hex(&fixture.music_dir.join(&preferred_path));
-    let sidecar = build_valid_sidecar(&actual_sha);
+    let mut sidecar = build_valid_sidecar(&actual_sha);
+    sidecar["mean_embedding"] =
+        serde_json::json!((0..1280).map(|index| index as f64).collect::<Vec<_>>());
 
     // A conditional automatic import succeeds while the Track is unscanned.
     let import_body = serde_json::json!({
@@ -3500,9 +3502,19 @@ async fn enrichment_import_persists_valid_sidecar_and_rejects_invalid_sources() 
             .unwrap();
     assert_eq!(enrichment_rows, 1);
 
-    // The row is readable back with sonic descriptors and provenance.
-    let stored = sqlx::query_as::<_, (String, String, Option<f64>, Option<String>, String)>(
-        "SELECT analyzer_name, analyzer_version, bpm, musical_key, source_sha256 \
+    // The row is readable back with sonic descriptors, embedding, and provenance.
+    let stored = sqlx::query_as::<
+        _,
+        (
+            String,
+            String,
+            Option<f64>,
+            Option<String>,
+            String,
+            Option<Vec<u8>>,
+        ),
+    >(
+        "SELECT analyzer_name, analyzer_version, bpm, musical_key, source_sha256, mean_embedding \
          FROM track_enrichment WHERE track_id = ?",
     )
     .bind(track_id)
@@ -3514,6 +3526,16 @@ async fn enrichment_import_persists_valid_sidecar_and_rejects_invalid_sources() 
     assert_eq!(stored.2, Some(120.0));
     assert_eq!(stored.3.as_deref(), Some("C major"));
     assert_eq!(stored.4, actual_sha);
+    let mean_embedding = stored
+        .5
+        .expect("fresh analysis persists its mean embedding");
+    assert_eq!(mean_embedding.len(), 1280 * std::mem::size_of::<f32>());
+    for (index, chunk) in mean_embedding.chunks(4).enumerate() {
+        assert_eq!(
+            f32::from_le_bytes(chunk.try_into().expect("four-byte float")),
+            index as f32
+        );
+    }
 
     // Wrong SHA-256 is rejected.
     let wrong_sha_sidecar = build_valid_sidecar(&"0".repeat(64));
@@ -3603,7 +3625,24 @@ async fn enrichment_import_persists_valid_sidecar_and_rejects_invalid_sources() 
         unpinned_response.body
     );
 
-    // Failed imports did not create additional rows.
+    // A legacy sidecar without the optional field remains valid and stores NULL.
+    let legacy_body = serde_json::json!({
+        "media_file_id": preferred_id,
+        "sidecar": build_valid_sidecar(&actual_sha),
+    });
+    let legacy =
+        http_post_json(app.port, "/api/enrichment/import", &legacy_body.to_string()).unwrap();
+    assert_eq!(legacy.status, 201, "{}", legacy.body);
+    let legacy_mean = sqlx::query_scalar::<_, Option<Vec<u8>>>(
+        "SELECT mean_embedding FROM track_enrichment WHERE track_id = ?",
+    )
+    .bind(track_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(legacy_mean.is_none());
+
+    // Failed imports and the legacy replacement did not create additional rows.
     let enrichment_count = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM track_enrichment")
         .fetch_one(&pool)
         .await

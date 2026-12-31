@@ -464,7 +464,9 @@ cargo clippy --locked --all-targets -- -D warnings
 The Rust tests build a real migration-0015 DB with every old application table
 populated, upgrade through every current migration, and compare every existing
 row plus the old ledger prefix. Only reviewed new tables and ledger rows are
-allowed. They then seed feedback and populated per-User Metadata Corrections and
+allowed, plus migration 0020's reviewed nullable `track_enrichment.mean_embedding`
+column; that upgrade must preserve every older value and initialize the new
+column to NULL. They then seed feedback and populated per-User Metadata Corrections and
 prove repeated runs and close/reopen are idempotent. Another test populates every
 current table and repeats the current migrator. Explicit current migration/table
 expectations make a future unreviewed schema change fail. Snapshots include SQL

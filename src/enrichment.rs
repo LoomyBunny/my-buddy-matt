@@ -14,6 +14,8 @@ use crate::up_next;
 
 const SIDECAR_SCHEMA_VERSION: &str = "my-buddy-matt/essentia-sidecar-v1";
 const GENRE_COUNT: usize = 87;
+const MEAN_EMBDDING_DIMENSIONS: usize = 1280;
+const MEAN_EMBDDING_BYTES: usize = MEAN_EMBDDING_DIMENSIONS * std::mem::size_of::<f32>();
 
 /// Pinned model hashes from the local Essentia feasibility spike.
 /// Each role has its own pinned hash; the embedding extractor and classifier
@@ -104,6 +106,7 @@ struct ValidatedSidecar {
     lufs: Option<f64>,
     lra: Option<f64>,
     true_peak: Option<f64>,
+    mean_embedding: Option<Vec<u8>>,
     genre_scores_json: String,
     features_json: String,
     provenance_json: String,
@@ -239,9 +242,9 @@ pub async fn import_sidecar(
         "INSERT INTO track_enrichment (\
            track_id, analyzer_name, analyzer_version, model_version, \
            source_media_file_id, source_media_file_path, source_sha256, \
-           bpm, musical_key, energy, lufs, lra, true_peak, \
+           bpm, musical_key, energy, lufs, lra, true_peak, mean_embedding, \
            genre_scores_json, features_json, provenance_json, updated_at\
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \
            strftime('%Y-%m-%dT%H:%M:%fZ', 'now')) \
          ON CONFLICT(track_id) DO UPDATE SET \
            analyzer_name = excluded.analyzer_name, \
@@ -256,6 +259,7 @@ pub async fn import_sidecar(
            lufs = excluded.lufs, \
            lra = excluded.lra, \
            true_peak = excluded.true_peak, \
+           mean_embedding = excluded.mean_embedding, \
            genre_scores_json = excluded.genre_scores_json, \
            features_json = excluded.features_json, \
            provenance_json = excluded.provenance_json, \
@@ -274,6 +278,7 @@ pub async fn import_sidecar(
     .bind(sidecar.lufs)
     .bind(sidecar.lra)
     .bind(sidecar.true_peak)
+    .bind(sidecar.mean_embedding.as_deref())
     .bind(&sidecar.genre_scores_json)
     .bind(&sidecar.features_json)
     .bind(&sidecar.provenance_json)
@@ -459,6 +464,7 @@ fn validate_sidecar(sidecar: &Value) -> Result<ValidatedSidecar, ImportError> {
         None => (None, None, None),
     };
 
+    let mean_embedding = optional_mean_embedding(sidecar)?;
     let genre_scores_json = serde_json::to_string(&Value::Object(genre_scores))
         .map_err(|error| internal(error, "failed to serialize genre scores"))?;
     let features_json = serde_json::to_string(&json!({
@@ -483,6 +489,7 @@ fn validate_sidecar(sidecar: &Value) -> Result<ValidatedSidecar, ImportError> {
         lufs,
         lra,
         true_peak,
+        mean_embedding,
         genre_scores_json,
         features_json,
         provenance_json,
@@ -524,6 +531,39 @@ fn required_sha256(value: &Value, field: &str, path: &str) -> Result<String, Imp
         )));
     }
     Ok(hash.to_string())
+}
+
+fn optional_mean_embedding(sidecar: &Value) -> Result<Option<Vec<u8>>, ImportError> {
+    const PATH: &str = "sidecar.mean_embedding";
+
+    match sidecar.get("mean_embedding") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(values)) => {
+            if values.len() != MEAN_EMBDDING_DIMENSIONS {
+                return Err(invalid(format!(
+                    "{PATH} must contain exactly {MEAN_EMBDDING_DIMENSIONS} values or be null"
+                )));
+            }
+            let mut bytes = Vec::with_capacity(MEAN_EMBDDING_BYTES);
+            for (index, value) in values.iter().enumerate() {
+                let number = value
+                    .as_f64()
+                    .filter(|number| number.is_finite())
+                    .ok_or_else(|| invalid(format!("{PATH}[{index}] must be a finite number")))?;
+                let float = number as f32;
+                if !float.is_finite() {
+                    return Err(invalid(format!(
+                        "{PATH}[{index}] must be representable as a finite float32"
+                    )));
+                }
+                bytes.extend_from_slice(&float.to_le_bytes());
+            }
+            Ok(Some(bytes))
+        }
+        Some(_) => Err(invalid(format!(
+            "{PATH} must be an array of {MEAN_EMBDDING_DIMENSIONS} finite numbers or null"
+        ))),
+    }
 }
 
 fn optional_string<'a>(
@@ -582,7 +622,10 @@ where
 mod tests {
     use serde_json::{Value, json};
 
-    use super::{GENRE_COUNT, ImportError, normalize_component, validate_sidecar};
+    use super::{
+        GENRE_COUNT, ImportError, MEAN_EMBDDING_BYTES, MEAN_EMBDDING_DIMENSIONS,
+        normalize_component, validate_sidecar,
+    };
 
     fn model(name: &str) -> Value {
         let sha256 = match name {
@@ -646,6 +689,57 @@ mod tests {
         assert_eq!(validated.musical_key, None);
         assert_eq!(validated.energy, None);
         assert_eq!(validated.lufs, None);
+        assert!(validated.mean_embedding.is_none());
+    }
+
+    #[test]
+    fn parses_mean_embedding_as_little_endian_float32() {
+        let mut sidecar = valid_sidecar();
+        sidecar["mean_embedding"] = json!(
+            (0..MEAN_EMBDDING_DIMENSIONS)
+                .map(|index| index as f64)
+                .collect::<Vec<_>>()
+        );
+
+        let validated = validate_sidecar(&sidecar).expect("valid mean embedding");
+        let bytes = validated.mean_embedding.expect("embedding bytes");
+        assert_eq!(bytes.len(), MEAN_EMBDDING_BYTES);
+        for (index, chunk) in bytes.chunks(4).enumerate() {
+            assert_eq!(
+                f32::from_le_bytes(chunk.try_into().expect("four-byte float")),
+                index as f32
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_mean_embeddings() {
+        let mut short = valid_sidecar();
+        short["mean_embedding"] = json!(vec![0.0; MEAN_EMBDDING_DIMENSIONS - 1]);
+        assert!(matches!(
+            validate_sidecar(&short),
+            Err(ImportError::Invalid(message)) if message.contains("exactly 1280")
+        ));
+
+        let mut non_numeric = valid_sidecar();
+        non_numeric["mean_embedding"] = Value::Array(
+            (0..MEAN_EMBDDING_DIMENSIONS)
+                .map(|index| if index == 0 { json!("bad") } else { json!(0.0) })
+                .collect(),
+        );
+        assert!(matches!(
+            validate_sidecar(&non_numeric),
+            Err(ImportError::Invalid(message)) if message.contains("finite number")
+        ));
+
+        let mut out_of_range = valid_sidecar();
+        let mut values = vec![0.0; MEAN_EMBDDING_DIMENSIONS];
+        values[0] = 1e100;
+        out_of_range["mean_embedding"] = json!(values);
+        assert!(matches!(
+            validate_sidecar(&out_of_range),
+            Err(ImportError::Invalid(message)) if message.contains("finite float32")
+        ));
     }
 
     #[test]

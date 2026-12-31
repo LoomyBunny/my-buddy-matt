@@ -193,7 +193,7 @@ For explicit Tracks, use the same `--track-id` arguments as above. A sidecar ana
 }
 ```
 
-The actual `sidecar` contains the complete contract, all 87 scores, source SHA-256/duration, analyzer/runtime versions, and both model names/versions/URLs/hashes. The API independently rechecks the Preferred Media File and source hash and enforces its model allowlist. A successful import returns HTTP 201. The app upserts one active enrichment row per Track.
+The actual `sidecar` contains the complete contract, all 87 scores, source SHA-256/duration, analyzer/runtime versions, both model names/versions/URLs/hashes, and the 1280-value `mean_embedding` arithmetic mean over embedding timestamps. The API independently rechecks the Preferred Media File and source hash and enforces its model allowlist. A successful import returns HTTP 201. The app upserts one active enrichment row per Track and stores the mean embedding as a 5120-byte little-endian float32 BLOB in `track_enrichment.mean_embedding`. Legacy sidecars with the field missing or null remain importable and store NULL.
 
 ### Resume, retry, and force behavior
 
