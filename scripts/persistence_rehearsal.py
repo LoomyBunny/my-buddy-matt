@@ -384,7 +384,10 @@ class Drill:
     def __init__(self, work: Path, cleanup: bool, environment: dict[str, str] | None = None):
         self.work = work
         self.cleanup = cleanup
-        self.environment = environment or {}
+        # Persistence drills do not authorize Essentia inference or require its
+        # runtime mount. Callers can explicitly override this for a reviewed drill.
+        self.environment = {"ENRICHMENT_ENABLED": "0"}
+        self.environment.update(environment or {})
         self.token = uuid.uuid4().hex[:12]
         self.containers: set[str] = set()
         self.volumes: set[str] = set()
@@ -708,10 +711,12 @@ def history_api_state(base_url: str, allow_missing_metadata: bool = False) -> di
 
 
 def fixture_drill(args: argparse.Namespace, drill: Drill) -> None:
-    drill.environment = {
-        "MY_BUDDY_MATT_TEST_UP_NEXT_BATCH_SIZE": "2",
-        "MY_BUDDY_MATT_TEST_UP_NEXT_CANDIDATE_LIMIT": "2",
-    }
+    drill.environment.update(
+        {
+            "MY_BUDDY_MATT_TEST_UP_NEXT_BATCH_SIZE": "2",
+            "MY_BUDDY_MATT_TEST_UP_NEXT_CANDIDATE_LIMIT": "2",
+        }
+    )
     old_image = image_id(args.old_image)
     new_image = image_id(args.new_image)
     music = generate_music(drill.work)

@@ -328,6 +328,22 @@ async fn hash_file(path: &Path) -> Result<String, ImportError> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
+fn retain_payload_provenance(
+    object: &mut serde_json::Map<String, Value>,
+    payload_key: &str,
+    provenance_key: &str,
+    bytes: &[u8],
+) {
+    object.remove(payload_key);
+    object.insert(
+        provenance_key.to_string(),
+        json!({
+            "bytes": bytes.len(),
+            "sha256": format!("{:x}", Sha256::digest(bytes)),
+        }),
+    );
+}
+
 fn validate_sidecar(sidecar: &Value) -> Result<ValidatedSidecar, ImportError> {
     if required_string(sidecar, "schema_version", "sidecar")? != SIDECAR_SCHEMA_VERSION {
         return Err(invalid(format!(
@@ -480,17 +496,23 @@ fn validate_sidecar(sidecar: &Value) -> Result<ValidatedSidecar, ImportError> {
     }))
     .map_err(|error| internal(error, "failed to serialize enrichment features"))?;
     let mut provenance = sidecar.clone();
-    if let Some(summary_json) = &music_extractor_summary_json
-        && let Some(object) = provenance.as_object_mut()
-    {
-        object.remove("music_extractor_summary");
-        object.insert(
-            "music_extractor_summary_provenance".to_string(),
-            json!({
-                "bytes": summary_json.len(),
-                "sha256": format!("{:x}", Sha256::digest(summary_json.as_bytes())),
-            }),
-        );
+    if let Some(object) = provenance.as_object_mut() {
+        if let Some(embedding) = &mean_embedding {
+            retain_payload_provenance(
+                object,
+                "mean_embedding",
+                "mean_embedding_provenance",
+                embedding,
+            );
+        }
+        if let Some(summary_json) = &music_extractor_summary_json {
+            retain_payload_provenance(
+                object,
+                "music_extractor_summary",
+                "music_extractor_summary_provenance",
+                summary_json.as_bytes(),
+            );
+        }
     }
     let provenance_json = serde_json::to_string(&provenance)
         .map_err(|error| internal(error, "failed to serialize sidecar provenance"))?;
@@ -731,6 +753,7 @@ mod tests {
         GENRE_COUNT, ImportError, MEAN_EMBDDING_BYTES, MEAN_EMBDDING_DIMENSIONS,
         MUSIC_EXTRACTOR_SUMMARY_MAX_BYTES, normalize_component, validate_sidecar,
     };
+    use sha2::{Digest, Sha256};
 
     fn music_extractor_summary() -> Value {
         serde_json::from_str(include_str!(
@@ -814,7 +837,10 @@ mod tests {
         );
 
         let validated = validate_sidecar(&sidecar).expect("valid mean embedding");
-        let bytes = validated.mean_embedding.expect("embedding bytes");
+        let bytes = validated
+            .mean_embedding
+            .as_deref()
+            .expect("embedding bytes");
         assert_eq!(bytes.len(), MEAN_EMBDDING_BYTES);
         for (index, chunk) in bytes.chunks(4).enumerate() {
             assert_eq!(
@@ -822,6 +848,17 @@ mod tests {
                 index as f32
             );
         }
+        let provenance: Value =
+            serde_json::from_str(&validated.provenance_json).expect("provenance JSON");
+        assert!(provenance.get("mean_embedding").is_none());
+        assert_eq!(
+            provenance["mean_embedding_provenance"]["bytes"],
+            json!(MEAN_EMBDDING_BYTES)
+        );
+        assert_eq!(
+            provenance["mean_embedding_provenance"]["sha256"],
+            json!(format!("{:x}", Sha256::digest(bytes)))
+        );
     }
 
     #[test]

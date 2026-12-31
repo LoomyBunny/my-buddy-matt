@@ -1022,6 +1022,10 @@ def _finite_number(value: Any) -> bool:
     )
 
 
+def _finite_value(value: Any) -> int | float | None:
+    return value if _finite_number(value) else None
+
+
 def _finite_array(value: Any) -> bool:
     return (
         isinstance(value, list)
@@ -1089,21 +1093,21 @@ def similarity_input_metrics(
     chroma_nonzero = bool(
         chroma_float32 and any(value != 0 for value in chroma_float32)
     )
-    spectral_centroid = _finite_number(
+    spectral_centroid = _finite_value(
         _summary_path(parsed_summary, ("lowlevel", "spectral_centroid", "mean"))
     )
-    spectral_rolloff = _finite_number(
+    spectral_rolloff = _finite_value(
         _summary_path(parsed_summary, ("lowlevel", "spectral_rolloff", "mean"))
     )
-    bpm = _finite_number(_summary_path(parsed_summary, ("rhythm", "bpm")))
-    danceability = _finite_number(
+    bpm = _finite_value(_summary_path(parsed_summary, ("rhythm", "bpm")))
+    danceability = _finite_value(
         _summary_path(parsed_summary, ("rhythm", "danceability"))
     )
     subsignals = {
         "mfcc": mfcc_array,
         "chroma": chroma_array and chroma_nonzero,
-        "spectral": spectral_centroid or spectral_rolloff,
-        "rhythm": bpm or danceability,
+        "spectral": spectral_centroid is not None or spectral_rolloff is not None,
+        "rhythm": bpm is not None or danceability is not None,
     }
     if chroma_array and not chroma_nonzero:
         issues.append("chroma/HPCP is zero or non-finite after float32 conversion")
@@ -1152,9 +1156,9 @@ def similarity_pair_counts(
         )
 
     def scalar_pair(candidate: Mapping[str, Any], field: str) -> bool:
-        return bool(
-            anchor_summary.get(field)
-            and candidate.get("summary_pair_features", {}).get(field)
+        return (
+            anchor_summary.get(field) is not None
+            and candidate.get("summary_pair_features", {}).get(field) is not None
         )
 
     counts = {field: 0 for field in SIMILARITY_PAIR_FIELDS}
