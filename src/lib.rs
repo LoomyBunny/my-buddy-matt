@@ -1,3 +1,4 @@
+pub mod artwork;
 pub mod config;
 pub mod db;
 pub mod enrichment;
@@ -12,4 +13,5 @@ pub mod placeholder;
 pub mod playback;
 pub mod routes;
 pub mod scan_lifecycle;
+pub mod search;
 pub mod up_next;

@@ -1,35 +1,55 @@
 {% extends "base.html" %}
+{% block title %}Review Track Metadata — Track {{ view.track_id }}{% endblock %}
 {% block content %}
 <nav class="breadcrumbs" aria-label="Breadcrumb">
-  <a href="/metadata">Metadata Coverage</a> / <span>Track {{ view.track_id }} corrections</span>
+  <a href="/host-tools" hx-get="/host-tools" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">Host tools</a> /
+  <a href="/metadata" hx-get="/metadata" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">Metadata Coverage</a> /
+  <span>Track {{ view.track_id }} corrections</span>
 </nav>
-<section class="metadata-corrections" data-track-id="{{ view.track_id }}">
-  <h2>Review and correct Metadata</h2>
-  <p>Corrections are explicit, per-User overlays stored in this Instance. They do <strong>not</strong> retag or modify Media Files, change Track Identity, merge or split Tracks/Artists/Albums, alter listening history or saved Mixes, or replace sonic Enrichment. No network request or analysis is started by this page.</p>
-  <p>Corrections are scoped to <strong>{{ host_name }}</strong>. Original values remain visible below and in the append-only history. Missing or cleared values remain unknown/neutral; they never make a Track ineligible for recommendations.</p>
+<section class="metadata-corrections" data-track-id="{{ view.track_id }}" aria-labelledby="correction-page-title">
+  <header class="page-header">
+    <p class="page-kicker">Explicit per-User overlays</p>
+    <h1 id="correction-page-title" data-document-title="Review Track Metadata — Track {{ view.track_id }}">Review Track Metadata</h1>
+    <p class="page-description">Corrections change only <strong>{{ host_name }}</strong>'s view in this Instance. They never modify your files, listening history, saved Mixes, or which Tracks belong together. This page works offline and starts no network request or Enrichment run.</p>
+  </header>
   {% if !view.notice.is_empty() %}<p id="correction-notice" role="status">{{ view.notice }}</p>{% endif %}
   {% if !view.error.is_empty() %}<p id="correction-error" role="alert">{{ view.error }}</p>{% endif %}
 
-  <section class="correction-current-values">
-    <h3>Original and effective values</h3>
-    <table>
-      <thead><tr><th scope="col">Field</th><th scope="col">Original scanner value</th><th scope="col">Effective value for {{ host_name }}</th></tr></thead>
-      <tbody>
-        <tr><th scope="row">Title Tag</th><td>{{ view.original_title }}</td><td>{{ view.effective.title }}</td></tr>
-        <tr><th scope="row">Ordered Artist credits (display only)</th><td>{{ view.original_artist_names }}</td><td>{{ view.effective.artist_names }}</td></tr>
-        <tr><th scope="row">Album Tag (display only)</th><td>{{ view.original_album_title }}</td><td>{{ view.effective.album_title }}</td></tr>
-        <tr><th scope="row">Normalized genres</th><td>{{ view.original_genres }}</td><td>{% if view.effective.genres.is_empty() %}Unknown / neutral{% else %}{{ view.effective.genres|join(", ") }}{% endif %}</td></tr>
-      </tbody>
-    </table>
+  <dl class="correction-summary" aria-label="Current corrected values">
+    <div><dt>Title</dt><dd>{% if view.effective.title.is_empty() %}Unknown{% else %}{{ view.effective.title }}{% endif %}</dd></div>
+    <div><dt>Artists</dt><dd>{% if view.effective.artist_names.is_empty() %}Unknown{% else %}{{ view.effective.artist_names }}{% endif %}</dd></div>
+    <div><dt>Album</dt><dd>{% if view.effective.album_title.is_empty() %}Unknown{% else %}{{ view.effective.album_title }}{% endif %}</dd></div>
+    <div><dt>Genres</dt><dd>{% if view.effective.genres.is_empty() %}Unknown / neutral{% else %}{{ view.effective.genres|join(", ") }}{% endif %}</dd></div>
+  </dl>
+  <p>Missing or cleared values remain unknown and neutral; they never make a Track ineligible for recommendations. Open a section below only when you need its values, evidence, or editing controls.</p>
+
+  <details class="advanced-details correction-current-values">
+    <summary>Original and corrected values</summary>
+    <h3>Original and Effective Metadata</h3>
+    <p>Corrections are explicit, per-User overlays stored in this Instance. They do <strong>not</strong> retag or modify Media Files, change Track Identity, merge or split Tracks/Artists/Albums, alter listening history or saved Mixes, or replace sonic Enrichment.</p>
+    <div class="table-scroll" tabindex="0" role="region" aria-label="Original and effective metadata values">
+      <table>
+        <thead><tr><th scope="col">Field</th><th scope="col">Original scanner value</th><th scope="col">Effective value for {{ host_name }}</th></tr></thead>
+        <tbody>
+          <tr><th scope="row">Title Tag</th><td>{{ view.original_title }}</td><td>{{ view.effective.title }}</td></tr>
+          <tr><th scope="row">Ordered Artist credits (display only)</th><td>{{ view.original_artist_names }}</td><td>{{ view.effective.artist_names }}</td></tr>
+          <tr><th scope="row">Album Tag (display only)</th><td>{{ view.original_album_title }}</td><td>{{ view.effective.album_title }}</td></tr>
+          <tr><th scope="row">Normalized genres</th><td>{{ view.original_genres }}</td><td>{% if view.effective.genres.is_empty() %}Unknown / neutral{% else %}{{ view.effective.genres|join(", ") }}{% endif %}</td></tr>
+        </tbody>
+      </table>
+    </div>
     <p><strong>Track Identity (unchanged):</strong> <code>{{ view.identity_key }}</code><br>
     <strong>Preferred Media File core diagnostic:</strong> {{ view.core_diagnostic }}<br>
     <strong>Preferred Media File (read-only):</strong> <code>{{ view.preferred_path }}</code></p>
+    <p>The current scanner does not retain every raw per-file core Tag. It does not claim automatic raw core-Tag conflict comparison; retained identity diagnostics remain available here for manual review.</p>
     {% if !view.effective.corrected_fields.is_empty() %}
     <p>Active correction fields: {% for field in view.effective.corrected_fields %}<code>{{ field }}</code>{% if !loop.last %}, {% endif %}{% endfor %}</p>
     {% endif %}
-  </section>
+    <p><a href="/albums/{{ view.album_id }}/musicbrainz" hx-get="/albums/{{ view.album_id }}/musicbrainz" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">Open Album verification evidence, raw Tag observations, and attribution</a></p>
+  </details>
 
-  <section id="core-correction" class="correction-form-section">
+  <details id="core-correction" class="advanced-details correction-form-section">
+    <summary>Correct title, Artist, or Album</summary>
     <h3>Correct a core display Tag</h3>
     <p>Title, Artist credits, and Album corrections are display overlays only. In particular, they do not rewrite ordered Artist relations or the normalized Track Identity key; an identity repair requires a separate explicit design.</p>
     <form method="post" action="/metadata/corrections/{{ view.track_id }}" hx-post="/metadata/corrections/{{ view.track_id }}" hx-target="#content" hx-swap="outerHTML">
@@ -46,12 +66,13 @@
       </label>
       <label>Raw value <textarea name="raw_value" rows="2" maxlength="4096"></textarea></label>
       <label>Source / evidence <input name="source" value="manual-review" maxlength="128" required></label>
-      <label><input type="checkbox" name="supersede" value="true"> Intentionally supersede a different current correction (history is retained)</label>
-      <button type="submit">Store core correction</button>
+      <label class="checkbox-label"><input type="checkbox" name="supersede" value="true"> Intentionally supersede a different current correction (history is retained)</label>
+      <button type="submit" class="button button-primary">Store core correction</button>
     </form>
-  </section>
+  </details>
 
-  <section id="genre-correction" class="correction-form-section">
+  <details id="genre-correction" class="advanced-details correction-form-section">
+    <summary>Correct a genre</summary>
     <h3>Correct a normalized genre</h3>
     <p>Set adds or replaces that normalized genre in the effective per-User genre set. Clear removes that genre from the effective set. Other original genres and all scanner provenance remain intact. Blank and <code>unknown</code> are neutral, not exclusion reasons.</p>
     <form method="post" action="/metadata/corrections/{{ view.track_id }}" hx-post="/metadata/corrections/{{ view.track_id }}" hx-target="#content" hx-swap="outerHTML">
@@ -60,25 +81,31 @@
       <label>Operation <select name="operation"><option value="set">Set / add genre</option><option value="clear">Clear genre</option></select></label>
       <label>Raw genre value <input name="raw_value" maxlength="4096" required></label>
       <label>Source / evidence <input name="source" value="manual-review" maxlength="128" required></label>
-      <label><input type="checkbox" name="supersede" value="true"> Intentionally supersede a different current correction for this genre</label>
-      <button type="submit">Store genre correction</button>
+      <label class="checkbox-label"><input type="checkbox" name="supersede" value="true"> Intentionally supersede a different current correction for this genre</label>
+      <button type="submit" class="button button-primary">Store genre correction</button>
     </form>
-  </section>
+  </details>
 
-  <section id="identifier-correction" class="correction-form-section">
+  <details id="identifier-correction" class="advanced-details correction-form-section">
+    <summary>Identifiers and conflicts</summary>
     <h3>Review identifiers and conflicts</h3>
     <p>Original current and quarantined declarations are shown first. Import version 0 is pending; version 2 or later is incomplete, and both remain quarantined from effective coverage. A set correction overrides that identifier kind only in the effective per-User view; a clear removes the kind from that view. Neither operation verifies MusicBrainz, changes Track Identity, or deletes the original observations.</p>
+    <h4>Original raw identifier Tag observations</h4>
     {% if view.original_identifiers.is_empty() %}<p>No imported identifier observations. Missing identifiers remain neutral.</p>{% else %}
-    <table>
-      <thead><tr><th scope="col">Kind</th><th scope="col">Original raw value</th><th scope="col">Media File / import</th><th scope="col">State</th></tr></thead>
-      <tbody>{% for row in view.original_identifiers %}<tr><td>{{ row.kind }}</td><td><code>{{ row.value }}</code></td><td>{{ row.media_file_id }} / v{{ row.identifier_version }}</td><td>{% if row.identifier_version == 0 %}pending / quarantined; {% endif %}{% if row.identifier_version >= 2 %}incomplete / quarantined; {% endif %}{% if row.valid %}valid declaration{% else %}invalid{% endif %}{% if !row.validation_error.is_empty() %} — {{ row.validation_error }}{% endif %}</td></tr>{% endfor %}</tbody>
-    </table>
+    <div class="table-scroll" tabindex="0" role="region" aria-label="Original raw identifier Tag observations">
+      <table>
+        <thead><tr><th scope="col">Kind</th><th scope="col">Original raw value</th><th scope="col">Media File / import</th><th scope="col">State</th></tr></thead>
+        <tbody>{% for row in view.original_identifiers %}<tr><td>{{ row.kind }}</td><td><code>{{ row.value }}</code></td><td>{{ row.media_file_id }} / v{{ row.identifier_version }}</td><td>{% if row.identifier_version == 0 %}pending / quarantined; {% endif %}{% if row.identifier_version >= 2 %}incomplete / quarantined; {% endif %}{% if row.valid %}valid declaration{% else %}invalid{% endif %}{% if !row.validation_error.is_empty() %} — {{ row.validation_error }}{% endif %}</td></tr>{% endfor %}</tbody>
+      </table>
+    </div>
     {% endif %}
     <h4>Effective identifiers</h4>
     {% if view.identifiers.is_empty() %}<p>No effective identifiers; this is unknown/neutral, not a recommendation exclusion.</p>{% else %}
-    <table><thead><tr><th scope="col">Kind</th><th scope="col">Effective value</th><th scope="col">Source</th><th scope="col">Provenance</th></tr></thead>
-      <tbody>{% for row in view.identifiers %}<tr><td>{{ row.kind }}</td><td><code>{{ row.value }}</code></td><td>{{ row.source }}</td><td>{% if let Some(id) = row.correction_id.as_ref() %}correction {{ id }}{% else %}original Media File {% if let Some(id) = row.media_file_id.as_ref() %}{{ id }}{% endif %}{% endif %}{% if !row.valid %} (invalid){% endif %}</td></tr>{% endfor %}</tbody>
-    </table>
+    <div class="table-scroll" tabindex="0" role="region" aria-label="Effective identifiers and provenance">
+      <table><thead><tr><th scope="col">Kind</th><th scope="col">Effective value</th><th scope="col">Source</th><th scope="col">Provenance</th></tr></thead>
+        <tbody>{% for row in view.identifiers %}<tr><td>{{ row.kind }}</td><td><code>{{ row.value }}</code></td><td>{{ row.source }}</td><td>{% if let Some(id) = row.correction_id.as_ref() %}correction {{ id }}{% else %}original Media File {% if let Some(id) = row.media_file_id.as_ref() %}{{ id }}{% endif %}{% endif %}{% if !row.valid %} (invalid){% endif %}</td></tr>{% endfor %}</tbody>
+      </table>
+    </div>
     {% endif %}
     <form method="post" action="/metadata/corrections/{{ view.track_id }}" hx-post="/metadata/corrections/{{ view.track_id }}" hx-target="#content" hx-swap="outerHTML">
       <input type="hidden" name="field" value="identifier">
@@ -89,12 +116,13 @@
       <label>Operation <select name="operation"><option value="set">Set corrected identifier</option><option value="clear">Clear this identifier kind</option></select></label>
       <label>Raw value <input name="raw_value" maxlength="4096"></label>
       <label>Source / evidence <input name="source" value="manual-review" maxlength="128" required></label>
-      <label><input type="checkbox" name="supersede" value="true"> Intentionally supersede a different current correction for this kind</label>
-      <button type="submit">Store identifier correction</button>
+      <label class="checkbox-label"><input type="checkbox" name="supersede" value="true"> Intentionally supersede a different current correction for this kind</label>
+      <button type="submit" class="button button-primary">Store identifier correction</button>
     </form>
-  </section>
+  </details>
 
-  <section id="enrichment-correction" class="correction-form-section">
+  <details id="enrichment-correction" class="advanced-details correction-form-section">
+    <summary>Audio Enrichment and review notes</summary>
     <h3>Review sonic Enrichment</h3>
     <p><strong>Existing Enrichment:</strong> {{ view.enrichment }}</p>
     <p>This vertical slice stores a review note, not fabricated BPM/key/energy/genre values. The note does not change current/stale coverage or recommendation scoring. Actual Enrichment replacement requires the existing explicit sidecar import or a separate reviewed design.</p>
@@ -105,20 +133,23 @@
       <label>Operation <select name="operation"><option value="set">Save review note</option><option value="clear">Clear review note</option></select></label>
       <label>Raw review note <textarea name="raw_value" rows="2" maxlength="4096"></textarea></label>
       <label>Source / evidence <input name="source" value="manual-review" maxlength="128" required></label>
-      <label><input type="checkbox" name="supersede" value="true"> Intentionally supersede a different current review note</label>
-      <button type="submit">Store Enrichment review note</button>
+      <label class="checkbox-label"><input type="checkbox" name="supersede" value="true"> Intentionally supersede a different current review note</label>
+      <button type="submit" class="button button-primary">Store Enrichment review note</button>
     </form>
-  </section>
+  </details>
 
-  <section class="correction-history">
+  <details class="advanced-details correction-history">
+    <summary>Correction history and raw values</summary>
     <h3>Append-only correction history</h3>
     <p>Newest first; at most 100 rows are shown. Each row records its source, exact raw value, server-normalized value, User, and UTC timestamp. <code>supersedes</code> links an explicit replacement to the prior row.</p>
     {% if view.history.is_empty() %}<p>No corrections have been stored for this Track.</p>{% else %}
-    <table><thead><tr><th scope="col">Timestamp / User</th><th scope="col">Field / key / operation</th><th scope="col">Source</th><th scope="col">Raw value</th><th scope="col">Normalized value</th><th scope="col">Supersedes</th></tr></thead>
-      <tbody>{% for row in view.history %}<tr data-correction-id="{{ row.id }}"><td>{{ row.created_at }}<br>{{ row.user_name }}</td><td>{{ row.field }}<br><code>{{ row.value_key }}</code><br>{{ row.operation }}</td><td>{{ row.source }}</td><td>{{ row.raw_value }}</td><td>{{ row.normalized_value }}</td><td>{% if let Some(id) = row.supersedes_id.as_ref() %}{{ id }}{% else %}—{% endif %}</td></tr>{% endfor %}</tbody>
-    </table>
+    <div class="table-scroll" tabindex="0" role="region" aria-label="Append-only metadata correction history">
+      <table><thead><tr><th scope="col">Timestamp / User</th><th scope="col">Field / key / operation</th><th scope="col">Source</th><th scope="col">Raw value</th><th scope="col">Normalized value</th><th scope="col">Supersedes</th></tr></thead>
+        <tbody>{% for row in view.history %}<tr data-correction-id="{{ row.id }}"><td>{{ row.created_at }}<br>{{ row.user_name }}</td><td>{{ row.field }}<br><code>{{ row.value_key }}</code><br>{{ row.operation }}</td><td>{{ row.source }}</td><td>{{ row.raw_value }}</td><td>{{ row.normalized_value }}</td><td>{% if let Some(id) = row.supersedes_id.as_ref() %}{{ id }}{% else %}—{% endif %}</td></tr>{% endfor %}</tbody>
+      </table>
+    </div>
     {% endif %}
-  </section>
-  <p><a href="/metadata">Return to Metadata Coverage</a> · <a href="/tracks/{{ view.track_id }}">Open Track</a></p>
+  </details>
+  <p><a href="/metadata" hx-get="/metadata" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">Return to Metadata Coverage</a> · <a href="/tracks/{{ view.track_id }}" hx-get="/tracks/{{ view.track_id }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">Open Track</a></p>
 </section>
 {% endblock %}

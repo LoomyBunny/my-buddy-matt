@@ -685,7 +685,7 @@ def api_state(base_url: str, track_ids: list[int], mix_id: int | None, prepared:
     state = {
         "full_listens": request_json(base_url, "/api/full-listens?limit=100"),
         "sessions": request_json(base_url, "/api/playback-sessions?limit=100"),
-        "metadata": page(base_url, "/metadata"),
+        "metadata": page(base_url, "/metadata?issue=all"),
     }
     if mix_id is not None:
         state["mix_play_stats"] = request_json(base_url, f"/api/mixes/{mix_id}/play-stats")
@@ -699,7 +699,7 @@ def api_state(base_url: str, track_ids: list[int], mix_id: int | None, prepared:
 
 
 def history_api_state(base_url: str, allow_missing_metadata: bool = False) -> dict:
-    metadata_status, metadata_body = request(base_url, "/metadata", timeout=120)
+    metadata_status, metadata_body = request(base_url, "/metadata?issue=all", timeout=120)
     if metadata_status != 200 and not (allow_missing_metadata and metadata_status == 404):
         raise RehearsalError(f"GET /metadata returned HTTP {metadata_status}: {metadata_body[:500]!r}")
     return {

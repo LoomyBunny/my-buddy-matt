@@ -372,6 +372,9 @@ def input_revision(data_dir):
 
 
 def submit_form(browser, data_dir, section, raw_selector, value, expected, marker):
+    # Each HTMX response intentionally restores concise disclosures. Reopen only
+    # the section this explicit test action needs before interacting with it.
+    browser.execute("document.getElementById(arguments[0]).open = true;", section)
     raw = browser.find(f"#{section} {raw_selector}")
     browser.type(raw, value)
     button = browser.find(f"#{section} button[type='submit']")
@@ -435,7 +438,7 @@ def main():
             before_protected = protected_snapshot(data_dir)
             base = f"http://127.0.0.1:{port}"
             browser = Browser(driver_port, firefox)
-            browser.navigate(f"{base}/metadata")
+            browser.navigate(f"{base}/metadata?issue=all#details")
             wait_until(
                 lambda: "Metadata Coverage" in browser.source(), "coverage page"
             )
@@ -443,7 +446,7 @@ def main():
             browser.scroll(correction_link)
             browser.click(correction_link)
             wait_until(
-                lambda: "Review and correct Metadata" in browser.source(),
+                lambda: "Review Track Metadata" in browser.source(),
                 "correction page",
             )
             wait_until(
@@ -456,6 +459,7 @@ def main():
             browser.execute(
                 "document.querySelector('#player-status').textContent = 'playback-sentinel';"
             )
+            browser.execute("document.getElementById('core-correction').open = true;")
             core_key = browser.attribute(
                 browser.find("#core-correction input[name='idempotency_key']"), "value"
             )
@@ -499,6 +503,7 @@ def main():
 
             # HTMX must visibly swap validation/conflict fragments rather than
             # leaving the User with no explanation for a non-2xx response.
+            browser.execute("document.getElementById('core-correction').open = true;")
             conflict_raw = browser.find("#core-correction textarea[name='raw_value']")
             browser.type(conflict_raw, "Conflicting Browser Title")
             conflict_button = browser.find("#core-correction button[type='submit']")
@@ -541,7 +546,7 @@ def main():
             assert correction_count(data_dir) == 4
             assert input_revision(data_dir) == revision
 
-            browser.navigate(f"{base}/metadata")
+            browser.navigate(f"{base}/metadata?issue=all#details")
             wait_until(lambda: "Browser Title" in browser.source(), "corrected coverage")
             coverage = browser.source()
             assert metric_percentage(coverage, "genres") == "100.0%"

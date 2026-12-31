@@ -515,17 +515,18 @@ fn serves_empty_library_shell_and_creates_database() {
     assert!(page.body.contains("role=\"alert\""));
     assert!(page.body.contains("/static/htmx.min.js"));
     assert!(page.body.contains("/static/app.js"));
-    assert!(page.body.contains("href=\"/metadata\""));
+    assert!(page.body.contains("href=\"/host-tools\""));
+    assert!(!page.body.contains("data-nav=\"metadata\""));
+    assert!(!page.body.contains("data-nav=\"credits\""));
 
     let metadata = app.get("/metadata");
     assert_eq!(metadata.status, 200);
     assert!(metadata.body.contains("Metadata Coverage"));
-    assert!(
-        metadata
-            .body
-            .contains("No available logical Tracks are present")
-    );
+    assert!(metadata.body.contains("No playable Tracks are present"));
     assert!(metadata.body.contains("performs no network requests"));
+    assert!(metadata.body.contains("class=\"metadata-review-list\""));
+    assert!(!metadata.body.contains("<table"));
+    assert!(!metadata.body.contains("id=\"details\""));
     assert_eq!(app.get("/metadata?issue=unknown").status, 400);
     assert!(
         !page.body.contains("http://") && !page.body.contains("https://"),
@@ -717,6 +718,7 @@ fn assert_play_triggers_expose_identity(body: &str) {
             "data-track-album=",
             "data-track-duration-ms=",
             "data-album-placeholder=",
+            "aria-label=",
         ] {
             assert!(
                 tag.contains(attribute),
@@ -741,8 +743,25 @@ fn recent_session_ids(body: &str) -> Vec<&str> {
         .collect()
 }
 
+fn recent_full_listen_ids(body: &str) -> Vec<i64> {
+    const MARKER: &str = "data-full-listen-id=\"";
+    body.match_indices(MARKER)
+        .map(|(index, _)| {
+            let value = &body[index + MARKER.len()..];
+            let end = value
+                .find('"')
+                .expect("Full Listen ID attribute should end");
+            value[..end]
+                .parse()
+                .expect("Full Listen ID should be numeric")
+        })
+        .collect()
+}
+
 fn recent_session_section<'a>(body: &'a str, session_id: &str) -> &'a str {
-    let marker = format!("<li class=\"recent-session\" data-session-id=\"{session_id}\"");
+    let marker = format!(
+        "<li class=\"recent-session\" id=\"recent-session-{session_id}\" data-session-id=\"{session_id}\""
+    );
     let start = body
         .find(&marker)
         .unwrap_or_else(|| panic!("could not find Recent Session {session_id:?} in:\n{body}"));
@@ -756,7 +775,7 @@ fn recent_session_section<'a>(body: &'a str, session_id: &str) -> &'a str {
 }
 
 fn recent_full_listen_titles(section: &str) -> Vec<&str> {
-    const MARKER: &str = "<li class=\"recent-full-listen\">";
+    const MARKER: &str = "<li class=\"recent-full-listen\"";
     section
         .match_indices(MARKER)
         .map(|(index, _)| {
@@ -770,7 +789,7 @@ fn recent_full_listen_titles(section: &str) -> Vec<&str> {
 }
 
 fn recent_full_listen_crossings(section: &str) -> Vec<&str> {
-    const ROW_MARKER: &str = "<li class=\"recent-full-listen\">";
+    const ROW_MARKER: &str = "<li class=\"recent-full-listen\"";
     const TIME_MARKER: &str = "<time datetime=\"";
     section
         .match_indices(ROW_MARKER)
@@ -988,7 +1007,11 @@ fn scans_supported_formats_and_browses_library_via_htmx() {
 
     let htmx_artist_page = http_get_hx(app.port, &artist_href).unwrap();
     assert_eq!(htmx_artist_page.status, 200);
-    assert!(htmx_artist_page.body.contains("<main id=\"content\">"));
+    assert!(
+        htmx_artist_page
+            .body
+            .contains("<main id=\"content\" hx-history-elt>")
+    );
     assert!(!htmx_artist_page.body.contains("<!doctype html>"));
     assert!(htmx_artist_page.body.contains("Album flac"));
 
@@ -2035,34 +2058,56 @@ async fn recent_session_preserves_album_start_when_starting_track_is_skipped() {
         "only the two qualifying auto-played Tracks are recorded; no Track Skip row exists"
     );
 
-    for path in ["/recent", "/", "/mixes"] {
+    for path in ["/recent", "/"] {
         let page = app.get(path);
         assert_eq!(page.status, 200, "{path}: {}", page.body);
-        assert_eq!(recent_session_ids(&page.body), vec!["album-session"]);
-        let section = recent_session_section(&page.body, "album-session");
-        assert!(section.contains(">Shared Album</a>"), "{path}: {section}");
-        assert!(section.contains("Album"), "{path}: {section}");
-        assert!(section.contains("Starting Track:"), "{path}: {section}");
-        assert!(section.contains(">First Song</a>"), "{path}: {section}");
+        assert!(recent_session_ids(&page.body).is_empty(), "{path}");
+        assert_eq!(count_occurrences(&page.body, "class=\"recent-track\""), 2);
+        let post = page.body.find(">Post Album Song</a>").unwrap();
+        let second = page.body.find(">Second Song</a>").unwrap();
         assert!(
-            section.contains("+2 autoplay Full Listens"),
-            "{path}: {section}"
+            post < second,
+            "default history should be reverse chronological"
         );
-        assert!(section.contains("Full Listen Tracks (2)"));
-        assert_eq!(
-            recent_full_listen_titles(section),
-            vec!["Second Song", "Post Album Song"],
-            "{path}: {section}"
-        );
-        assert!(!section.contains("Track Skip"));
-        assert!(!section.contains("data-play-id="));
-        assert!(!section.contains(">progress<"));
-        assert!(!section.contains(">skipped<"));
+        assert!(page.body.contains("Other Artist"));
+        assert!(page.body.contains("Other Album · Autoplay"));
+        assert!(page.body.contains("Full Listen details"));
+        assert!(page.body.contains("data-local-datetime"));
+        assert!(page.body.contains("title=\"2026-12-25T11:00:00.000Z\""));
     }
+
+    let grouped = app.get("/recent?view=sessions");
+    assert_eq!(grouped.status, 200);
+    assert_eq!(recent_session_ids(&grouped.body), vec!["album-session"]);
+    let section = recent_session_section(&grouped.body, "album-session");
+    assert!(section.contains(">Shared Album</a>"), "{section}");
+    assert!(section.contains("Album"), "{section}");
+    assert!(section.contains("Starting Track"), "{section}");
+    assert!(section.contains(">First Song</a>"), "{section}");
+    assert!(section.contains("2 autoplay Full Listens"), "{section}");
+    assert!(section.contains("Session &amp; Full Listen details (2)"));
+    assert_eq!(
+        recent_full_listen_titles(section),
+        vec!["Second Song", "Post Album Song"],
+        "{section}"
+    );
+    assert!(!section.contains("Track Skip"));
+    assert!(!section.contains("data-play-id="));
+    assert!(!section.contains(">progress<"));
+    assert!(!section.contains(">skipped<"));
+
+    let mixes = app.get("/mixes");
+    assert!(!mixes.body.contains("data-session-id="));
+    assert!(!mixes.body.contains("class=\"recent-track\""));
+
     let fragment = http_get_hx(app.port, "/recent").unwrap();
     assert_eq!(fragment.status, 200);
     assert!(!fragment.body.contains("<!doctype html>"));
-    assert_eq!(recent_session_ids(&fragment.body), vec!["album-session"]);
+    assert_eq!(
+        count_occurrences(&fragment.body, "class=\"recent-track\""),
+        2
+    );
+    assert!(recent_session_ids(&fragment.body).is_empty());
     pool.close().await;
 }
 
@@ -2227,6 +2272,24 @@ fn player_volume_controls_are_available_before_selection_and_outside_htmx_swaps(
     assert!(page.body.contains("data-player-icon=\"skip\""));
     assert!(page.body.contains("data-player-icon=\"play\""));
     assert!(page.body.contains("data-player-icon=\"pause\""));
+    assert!(page.body.contains("id=\"player-expand\""));
+    assert!(page.body.contains("id=\"player-details\""));
+    assert!(
+        page.body
+            .contains("<details id=\"player-queue\" class=\"player-queue\">")
+    );
+    assert!(
+        page.body
+            .contains("id=\"player-queue-toggle\" aria-label=\"Up Next, 0 Tracks\"")
+    );
+    assert!(
+        page.body
+            .contains("id=\"player-queue-list\" aria-label=\"Up Next Tracks\" hidden")
+    );
+    assert!(
+        page.body.find("id=\"player-details\"").unwrap()
+            < page.body.find("id=\"player-queue\"").unwrap()
+    );
     assert!(!page.body.contains(">Play</button>"));
     assert!(!page.body.contains(">Skip Track</button>"));
 
@@ -2606,19 +2669,56 @@ async fn migration_0007_deletes_raw_history_and_preserves_library_mixes_and_enri
 // ---------------------------------------------------------------------------
 
 fn mix_card_section<'a>(body: &'a str, kind: &str) -> &'a str {
-    let marker = format!("data-mix-kind=\"{kind}\"");
-    let start = body
+    let marker = format!("id=\"mix-candidate-{kind}\"");
+    let marker_start = body
         .find(&marker)
         .unwrap_or_else(|| panic!("mix card {kind:?} not found in page"));
+    let start = body[..marker_start]
+        .rfind("<article")
+        .expect("mix card should be an article");
     let end = body[start..]
-        .find("</section>")
+        .find("</article>")
         .expect("mix card should have a closing tag")
         + start;
     &body[start..end]
 }
 
+fn mix_detail_section<'a>(body: &'a str, kind: &str) -> &'a str {
+    let marker = format!("data-selected-mix-kind=\"{kind}\"");
+    let marker_start = body
+        .find(&marker)
+        .unwrap_or_else(|| panic!("selected mix detail {kind:?} not found in page"));
+    let start = body[..marker_start]
+        .rfind("<section")
+        .expect("mix detail should be a section");
+    let mut depth = 0usize;
+    let mut cursor = start;
+    loop {
+        let open = body[cursor..]
+            .find("<section")
+            .map(|offset| cursor + offset);
+        let close = body[cursor..]
+            .find("</section>")
+            .map(|offset| cursor + offset);
+        match (open, close) {
+            (Some(open_at), Some(close_at)) if open_at < close_at => {
+                depth += 1;
+                cursor = open_at + "<section".len();
+            }
+            (_, Some(close_at)) => {
+                depth = depth.saturating_sub(1);
+                cursor = close_at + "</section>".len();
+                if depth == 0 {
+                    return &body[start..cursor];
+                }
+            }
+            (_, None) => panic!("mix detail should have a closing tag"),
+        }
+    }
+}
+
 fn mix_track_ids(body: &str, kind: &str) -> Vec<i64> {
-    let section = mix_card_section(body, kind);
+    let section = mix_detail_section(body, kind);
     const MARKER: &str = "data-track-id=\"";
     section
         .match_indices(MARKER)
@@ -2872,25 +2972,54 @@ async fn mixes_page_renders_four_candidates_and_saves_nothing_before_play() {
 
     let page = app.get("/mixes");
     assert_eq!(page.status, 200);
+    assert_eq!(count_occurrences(&page.body, "data-mix-kind="), 4);
+    assert_eq!(
+        count_occurrences(&page.body, "class=\"mix-card-artwork\""),
+        4
+    );
+    assert_eq!(count_occurrences(&page.body, "data-selected-mix-kind="), 1);
+    assert_eq!(count_occurrences(&page.body, "class=\"mix-track-list\""), 1);
+    assert_eq!(
+        count_occurrences(&page.body, ">Play first Track</button>"),
+        4
+    );
+    assert!(page.body.contains("2 Tracks"));
+    assert!(page.body.contains(">Details</summary>"));
+    assert!(page.body.contains(">Advanced</summary>"));
+    assert!(page.body.contains("generation_key"));
+    assert!(!page.body.contains("Recent Sessions"));
+    assert_eq!(app.get("/mixes?candidate=unknown").status, 400);
+
     for kind in ["popular_30", "popular_90", "deep_cuts", "discovery"] {
+        assert!(
+            page.body.contains(&format!("id=\"mix-candidate-{kind}\"")),
+            "page should render the stable {kind} Mix anchor"
+        );
         assert!(
             page.body.contains(&format!("data-mix-kind=\"{kind}\"")),
             "page should render the {kind} Mix card"
         );
-    }
-
-    // No listening history yet: Popular/Deep Cuts have zero eligible tracks
-    // but are filled with available tracks to reach MIX_SIZE. Discovery has
-    // both tracks as eligible. All four mixes show both tracks.
-    for kind in ["popular_30", "popular_90", "deep_cuts", "discovery"] {
-        let ids = mix_track_ids(&page.body, kind);
+        let candidate_page = app.get(&format!("/mixes?candidate={kind}"));
+        assert_eq!(candidate_page.status, 200);
+        let ids = mix_track_ids(&candidate_page.body, kind);
         assert_eq!(
             ids.len(),
             2,
             "{kind} should show both tracks (eligible + fill)"
         );
+        assert_eq!(
+            count_occurrences(&candidate_page.body, "data-selected-mix-kind="),
+            1
+        );
     }
-    let discovery_ids = mix_track_ids(&page.body, "discovery");
+    let discovery_page = app.get("/mixes?candidate=discovery");
+    assert_eq!(discovery_page.status, 200);
+    assert!(
+        discovery_page
+            .body
+            .contains("href=\"/mixes?candidate=discovery#mix-candidate-discovery\"")
+    );
+    let discovery_ids = mix_track_ids(&discovery_page.body, "discovery");
     assert_eq!(
         discovery_ids.len(),
         2,
@@ -2901,14 +3030,21 @@ async fn mixes_page_renders_four_candidates_and_saves_nothing_before_play() {
     assert_play_triggers_expose_identity(&page.body);
     assert_eq!(
         count_occurrences(&page.body, "data-play-mix"),
-        0,
-        "an unsaved Candidate must not offer a saved-Mix Queue before confirmed playback"
+        1,
+        "only the selected Candidate detail offers full-context Play Mix"
     );
+    let (candidate_summaries, selected_detail) = page
+        .body
+        .split_once("<section class=\"mix-candidate-detail\"")
+        .unwrap();
+    assert!(!candidate_summaries.contains("data-play-mix"));
+    assert!(selected_detail.contains("data-play-mix data-mix-generation-key="));
+    assert!(selected_detail.contains(">Play Mix</button>"));
     assert!(page.body.contains("data-track-artists=\"Alpha Artist\""));
     assert!(page.body.contains("data-track-album=\"Alpha Album\""));
     assert!(page.body.contains("data-track-artists=\"Beta Artist\""));
     assert!(page.body.contains("data-track-album=\"Beta Album\""));
-    let generation_key = mix_generation_key(&page.body, "discovery");
+    let generation_key = mix_generation_key(&discovery_page.body, "discovery");
     assert!(!generation_key.is_empty());
     assert!(page.body.contains("Candidate only · not saved"));
 
@@ -2936,13 +3072,19 @@ async fn mixes_page_renders_four_candidates_and_saves_nothing_before_play() {
     assert_eq!(genre_count, 3, "Rock, Indie, and Jazz should be stored");
     pool.close().await;
 
-    for path in ["/recent", "/", "/mixes"] {
+    for path in ["/recent", "/"] {
         let page = app.get(path);
         assert_eq!(page.status, 200, "{path}: {}", page.body);
-        assert!(page.body.contains("No Recent Sessions yet"), "{path}");
+        assert!(page.body.contains("No Full Listens yet"), "{path}");
         assert!(page.body.contains("data-recent-empty"), "{path}");
         assert!(recent_session_ids(&page.body).is_empty(), "{path}");
     }
+    let sessions = app.get("/recent?view=sessions");
+    assert!(sessions.body.contains("No Recent Sessions yet"));
+    assert!(sessions.body.contains("data-recent-empty"));
+    let mixes = app.get("/mixes");
+    assert!(!mixes.body.contains("data-recent-empty"));
+    assert!(!mixes.body.contains("Recent Sessions"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2965,7 +3107,7 @@ async fn mix_candidate_save_is_separate_and_mix_plays_are_session_scoped() {
 
     let app = TestApp::start(&fixture.data_dir, &fixture.music_dir);
     app.wait_until_mixes_ready();
-    let page = app.get("/mixes");
+    let page = app.get("/mixes?candidate=discovery");
     assert_eq!(page.status, 200);
     let generation_key = mix_generation_key(&page.body, "discovery");
     let discovery_ids = mix_track_ids(&page.body, "discovery");
@@ -3210,6 +3352,11 @@ async fn mix_candidate_save_is_separate_and_mix_plays_are_session_scoped() {
     assert_eq!(detail.status, 200);
     assert!(detail.body.contains(&format!("Saved Mix #{mix_id}")));
     assert!(detail.body.contains("immutable snapshot"));
+    assert!(detail.body.contains("<details class=\"track-details\">"));
+    assert!(detail.body.contains("<details class=\"mix-inputs\">"));
+    assert!(!detail.body.contains("<details class=\"mix-inputs\" open>"));
+    assert!(detail.body.contains("generation_key"));
+    assert!(detail.body.contains("Saved flow score"));
     assert!(detail.body.contains("data-mix-play-count=\"2\""));
     assert!(
         detail
@@ -3220,7 +3367,7 @@ async fn mix_candidate_save_is_separate_and_mix_plays_are_session_scoped() {
     assert!(detail.body.contains("Alpha Song"));
     assert!(detail.body.contains("Beta Song"));
     assert!(!detail.body.contains("Gamma Song"));
-    let recent = app.get("/recent");
+    let recent = app.get("/recent?view=sessions");
     assert_eq!(
         recent_session_ids(&recent.body),
         vec!["outside-session", "mix-session"],
@@ -3229,7 +3376,9 @@ async fn mix_candidate_save_is_separate_and_mix_plays_are_session_scoped() {
     assert!(!recent.body.contains("empty-mix-session"));
     let outside_section = recent_session_section(&recent.body, "outside-session");
     assert!(outside_section.contains(">Alpha Song</a>"));
-    assert!(outside_section.contains(" - Alpha Artist + 0</span>"));
+    assert!(!outside_section.contains("+0"));
+    assert!(outside_section.contains("Alpha Artist"));
+    assert!(outside_section.contains("Manual start"));
     assert_eq!(
         recent_full_listen_titles(outside_section),
         vec!["Alpha Song"]
@@ -3240,10 +3389,10 @@ async fn mix_candidate_save_is_separate_and_mix_plays_are_session_scoped() {
     assert!(mix_section.contains(mix_title), "{mix_section}");
     assert!(mix_section.contains(&format!("/mixes/{mix_id}")));
     assert!(mix_section.contains("Mix"));
-    assert!(mix_section.contains("Starting Track:"));
+    assert!(mix_section.contains("Starting Track"));
     assert!(mix_section.contains(">Alpha Song</a>"));
-    assert!(mix_section.contains("+2 autoplay Full Listens"));
-    assert!(mix_section.contains("Full Listen Tracks (3)"));
+    assert!(mix_section.contains("2 autoplay Full Listens"));
+    assert!(mix_section.contains("Session &amp; Full Listen details (3)"));
     assert_eq!(
         recent_full_listen_titles(mix_section),
         vec!["Alpha Song", "Beta Song", "Gamma Song"],
@@ -3263,14 +3412,9 @@ async fn mix_candidate_save_is_separate_and_mix_plays_are_session_scoped() {
 
     let page_after = app.get("/mixes");
     assert!(page_after.body.contains(&format!("Saved Mix #{mix_id}")));
-    assert_eq!(
-        recent_session_ids(&page_after.body),
-        vec!["outside-session", "mix-session"]
-    );
-    assert_eq!(
-        recent_full_listen_titles(recent_session_section(&page_after.body, "mix-session")),
-        vec!["Alpha Song", "Beta Song", "Gamma Song"]
-    );
+    assert!(recent_session_ids(&page_after.body).is_empty());
+    assert!(!page_after.body.contains("Recent Sessions"));
+    assert!(!page_after.body.contains("class=\"recent-track\""));
     assert_eq!(app.get("/mixes/999999").status, 404);
     pool.close().await;
 }
@@ -3326,36 +3470,39 @@ async fn mix_eligibility_windows_respect_full_listen_timestamps() {
     // Session is stored, so it remains Discovery-eligible.
     pool.close().await;
 
-    // First /mixes call after fixture setup; the candidate cache is cold.
-    let page = app.get("/mixes");
-    assert_eq!(page.status, 200);
+    // The first candidate call after fixture setup fills the shared cache.
+    // Each following request renders only its selected candidate's Tracks.
+    let popular_30_page = app.get("/mixes?candidate=popular_30");
+    assert_eq!(popular_30_page.status, 200);
 
     // With fill behaviour, every mix contains all 4 library tracks:
     // eligible tracks ranked first, then fill tracks appended.
     // Verify eligible tracks appear in the correct leading positions.
-
-    let popular_30 = mix_track_ids(&page.body, "popular_30");
+    let popular_30 = mix_track_ids(&popular_30_page.body, "popular_30");
     assert_eq!(popular_30.len(), 4, "filled to all available tracks");
     assert_eq!(
         popular_30[0], recent_id,
         "10-day-old Full Listen ranks first in Popular 30"
     );
 
-    let popular_90 = mix_track_ids(&page.body, "popular_90");
+    let popular_90_page = app.get("/mixes?candidate=popular_90");
+    let popular_90 = mix_track_ids(&popular_90_page.body, "popular_90");
     assert_eq!(popular_90.len(), 4, "filled to all available tracks");
     assert!(
         popular_90[..2].contains(&recent_id) && popular_90[..2].contains(&mid_id),
         "both 10-day and 60-day Full Listens rank in the top 2 for Popular 90"
     );
 
-    let deep_cuts = mix_track_ids(&page.body, "deep_cuts");
+    let deep_cuts_page = app.get("/mixes?candidate=deep_cuts");
+    let deep_cuts = mix_track_ids(&deep_cuts_page.body, "deep_cuts");
     assert_eq!(deep_cuts.len(), 4, "filled to all available tracks");
     assert_eq!(
         deep_cuts[0], old_id,
         "120-day-old Full Listen ranks first in Deep Cuts"
     );
 
-    let discovery = mix_track_ids(&page.body, "discovery");
+    let discovery_page = app.get("/mixes?candidate=discovery");
+    let discovery = mix_track_ids(&discovery_page.body, "discovery");
     assert_eq!(discovery.len(), 4, "filled to all available tracks");
     assert_eq!(
         discovery[0], fresh_id,
@@ -3388,12 +3535,12 @@ async fn mix_fill_behavior_pads_short_eligible_pools_with_available_tracks() {
     insert_full_listen_at(&pool, user_id, heard_id, &rfc3339_days_ago(10), 600, 1000).await;
     pool.close().await;
 
-    let page = app.get("/mixes");
-    assert_eq!(page.status, 200);
+    let popular_30_page = app.get("/mixes?candidate=popular_30");
+    assert_eq!(popular_30_page.status, 200);
 
     // Popular 30 has only 1 eligible track but MIX_SIZE=4, so it fills
     // with 3 more available tracks.
-    let popular_30 = mix_track_ids(&page.body, "popular_30");
+    let popular_30 = mix_track_ids(&popular_30_page.body, "popular_30");
     assert_eq!(
         popular_30.len(),
         4,
@@ -3406,7 +3553,8 @@ async fn mix_fill_behavior_pads_short_eligible_pools_with_available_tracks() {
 
     // Discovery has 4 eligible tracks (all except Track 0), which already
     // meets MIX_SIZE=4, so no fill is needed.
-    let discovery = mix_track_ids(&page.body, "discovery");
+    let discovery_page = app.get("/mixes?candidate=discovery");
+    let discovery = mix_track_ids(&discovery_page.body, "discovery");
     assert_eq!(
         discovery.len(),
         4,
@@ -3432,12 +3580,12 @@ async fn mixes_genre_off_comparison_still_renders_all_four_candidates() {
     let app = TestApp::start(&fixture.data_dir, &fixture.music_dir);
     app.wait_until_mixes_ready();
 
-    let with_genre = app.get("/mixes");
+    let with_genre = app.get("/mixes?candidate=discovery");
     assert_eq!(with_genre.status, 200);
     assert!(with_genre.body.contains("Compare without genre"));
     assert!(!mix_track_ids(&with_genre.body, "discovery").is_empty());
 
-    let without_genre = app.get("/mixes?genre=off");
+    let without_genre = app.get("/mixes?candidate=discovery&genre=off");
     assert_eq!(without_genre.status, 200);
     assert!(without_genre.body.contains("Include genre"));
     for kind in ["popular_30", "popular_90", "deep_cuts", "discovery"] {
@@ -3460,6 +3608,47 @@ async fn mixes_genre_off_comparison_still_renders_all_four_candidates() {
     let refresh_default = http_request(app.port, "POST", "/mixes/refresh", &[], None).unwrap();
     assert_eq!(refresh_default.status, 303);
     assert_eq!(refresh_default.header("location"), Some("/mixes"));
+    let refresh_selected = http_request(
+        app.port,
+        "POST",
+        "/mixes/refresh?candidate=discovery&genre=off",
+        &[],
+        None,
+    )
+    .unwrap();
+    assert_eq!(refresh_selected.status, 303);
+    assert_eq!(
+        refresh_selected.header("location"),
+        Some("/mixes?candidate=discovery&genre=off#mix-candidate-discovery")
+    );
+
+    let htmx_refresh = http_request(
+        app.port,
+        "POST",
+        "/mixes/refresh?candidate=discovery&genre=off",
+        &[("HX-Request", "true")],
+        None,
+    )
+    .unwrap();
+    assert_eq!(htmx_refresh.status, 200, "{}", htmx_refresh.body);
+    assert_eq!(htmx_refresh.header("location"), None);
+    assert!(
+        htmx_refresh
+            .body
+            .contains("<main id=\"content\" hx-history-elt>")
+    );
+    assert!(htmx_refresh.body.contains("Include genre"));
+    assert!(
+        htmx_refresh
+            .body
+            .contains("data-selected-mix-kind=\"discovery\"")
+    );
+    assert_eq!(
+        count_occurrences(&htmx_refresh.body, "data-selected-mix-kind="),
+        1
+    );
+    assert!(!htmx_refresh.body.contains("<!doctype html>"));
+    assert!(!htmx_refresh.body.contains("<footer id=\"player\""));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3868,10 +4057,10 @@ async fn mix_selector_ignores_enrichment_from_non_preferred_source() {
     let ok = http_post_json(app.port, "/api/enrichment/import", &import_body.to_string()).unwrap();
     assert_eq!(ok.status, 201);
 
-    // The Mix candidate shows sonic descriptors from the enrichment.
-    let page = app.get("/mixes");
+    // The selected Mix candidate shows sonic descriptors inside Track Details.
+    let page = app.get("/mixes?candidate=discovery");
     assert_eq!(page.status, 200);
-    let discovery_section = mix_card_section(&page.body, "discovery");
+    let discovery_section = mix_detail_section(&page.body, "discovery");
     assert!(
         discovery_section.contains("120.0 BPM"),
         "candidate should show enriched BPM when source matches preferred"
@@ -3891,16 +4080,15 @@ async fn mix_selector_ignores_enrichment_from_non_preferred_source() {
     assert_eq!(refresh.status, 303);
 
     // The Mix candidate must NOT show sonic descriptors from the stale source.
-    let page_after = app.get("/mixes");
+    let page_after = app.get("/mixes?candidate=discovery");
     assert_eq!(page_after.status, 200);
-    let discovery_after = mix_card_section(&page_after.body, "discovery");
+    let discovery_after = mix_detail_section(&page_after.body, "discovery");
     assert!(
         !discovery_after.contains("120.0 BPM"),
         "candidate must not show enrichment from a non-preferred source"
     );
     assert!(
-        discovery_after.contains("BPM: Unknown")
-            || discovery_after.contains("BPM: Unknown".to_string().as_str()),
+        discovery_after.contains("<dt>BPM</dt><dd>Unknown</dd>"),
         "sonic descriptors should be neutral (Unknown) when source is stale"
     );
 
@@ -3932,14 +4120,19 @@ fn dashboard_and_navigation_routes_render_discovery_shell() {
         "id=\"library-search\"",
         "name=\"q\"",
         "Search Artists, Albums, and Tracks",
-        "Recent Sessions",
+        "data-search-form",
+        "data-search-status",
+        "data-search-error",
+        "Continue listening",
         "Daily Mixes",
-        "Random Artists",
+        "Play something",
         "id=\"sidebar\"",
         "id=\"nav-toggle\"",
         "href=\"/library\"",
+        "href=\"/search\"",
         "href=\"/artists\"",
         "href=\"/albums\"",
+        "href=\"/host-tools\"",
         "id=\"player-thumbnail\"",
     ] {
         assert!(
@@ -3959,21 +4152,49 @@ fn dashboard_and_navigation_routes_render_discovery_shell() {
                 .body
                 .contains(&format!("data-mix-kind=\"{kind}\""))
         );
+        assert!(dashboard.body.contains(&format!(
+            "href=\"/mixes?candidate={kind}#mix-candidate-{kind}\""
+        )));
+        assert!(dashboard.body.contains(&format!(
+            "hx-get=\"/mixes?candidate={kind}#mix-candidate-{kind}\""
+        )));
     }
+    let mixes_position = dashboard.body.find("dashboard-mixes").unwrap();
+    let recent_position = dashboard.body.find("dashboard-recent").unwrap();
+    let search_position = dashboard.body.find("dashboard-search").unwrap();
+    assert!(mixes_position < recent_position && recent_position < search_position);
     assert!(!dashboard.body.contains("Your Library is empty"));
-    assert!(dashboard.body.contains("No Recent Sessions yet."));
-    assert!(dashboard.body.contains("No Artists in your Library yet."));
+    assert!(dashboard.body.contains("No Full Listens yet."));
+    assert!(!dashboard.body.contains("dashboard-discovery"));
+    assert!(!dashboard.body.contains("Random Artists"));
     assert_eq!(
         count_occurrences(&dashboard.body, "class=\"artist-card\""),
         0
     );
+    assert_eq!(
+        count_occurrences(&dashboard.body, "class=\"artist-chip\""),
+        0
+    );
 
-    for path in ["/", "/artists", "/albums"] {
+    for path in [
+        "/",
+        "/search",
+        "/artists",
+        "/albums",
+        "/host-tools",
+        "/credits",
+        "/metadata",
+    ] {
         let fragment = http_get_hx(app.port, path).unwrap();
         assert_eq!(fragment.status, 200, "HTMX route {path}");
-        assert!(fragment.body.contains("<main id=\"content\">"));
+        assert!(
+            fragment
+                .body
+                .contains("<main id=\"content\" hx-history-elt>")
+        );
         assert!(!fragment.body.contains("<!doctype html>"));
         assert!(!fragment.body.contains("id=\"sidebar\""));
+        assert!(!fragment.body.contains("id=\"player\""));
     }
 
     let library = app.get("/library");
@@ -4014,12 +4235,17 @@ fn home_search_returns_matching_artists_albums_and_tracks() {
     let response = app.get("/search?q=needle");
     assert_eq!(response.status, 200, "{}", response.body);
     for expected in [
+        "id=\"search-best-title\"",
         "id=\"search-artists-title\"",
         "id=\"search-albums-title\"",
         "id=\"search-tracks-title\"",
+        "id=\"search-status\"",
+        "5 results for",
         ">Needle Artist</a>",
         ">Needle Album</a>",
         ">Needle Track</a>",
+        ">First Album</a>",
+        ">First Track</a>",
     ] {
         assert!(
             response.body.contains(expected),
@@ -4029,9 +4255,15 @@ fn home_search_returns_matching_artists_albums_and_tracks() {
     }
     assert_eq!(
         count_occurrences(&response.body, "class=\"search-result\""),
-        3,
-        "only the matching Artist, Album, and Track should be returned:\n{}",
+        5,
+        "the Artist match should also reach that Artist's available Album and Track:\n{}",
         response.body
+    );
+    assert_eq!(count_occurrences(&response.body, "data-best-match"), 5);
+    assert_eq!(
+        count_occurrences(&response.body, "data-artwork"),
+        10,
+        "five category rows and five repeated Best Matches each expose artwork"
     );
     assert!(!response.body.contains("Unrelated"));
 
@@ -4047,12 +4279,26 @@ fn home_search_returns_matching_artists_albums_and_tracks() {
 
     let fragment = http_get_hx(app.port, "/search?q=needle").unwrap();
     assert_eq!(fragment.status, 200, "{}", fragment.body);
-    assert!(fragment.body.contains("<main id=\"content\">"));
+    assert!(
+        fragment
+            .body
+            .contains("<main id=\"content\" hx-history-elt>")
+    );
     assert!(!fragment.body.contains("<!doctype html>"));
     assert!(!fragment.body.contains("id=\"sidebar\""));
     assert_eq!(
         count_occurrences(&fragment.body, "class=\"search-result\""),
-        3
+        5
+    );
+    assert_eq!(count_occurrences(&fragment.body, "data-best-match"), 5);
+    assert_eq!(count_occurrences(&fragment.body, "data-artwork"), 10);
+
+    let album_browse = app.get("/albums?q=Needle");
+    assert_eq!(album_browse.status, 200);
+    assert!(album_browse.body.contains(">Needle Album</a>"));
+    assert!(
+        !album_browse.body.contains(">First Album</a>"),
+        "Albums browse is title-only; Artist expansion belongs to global search"
     );
 }
 
@@ -4095,7 +4341,7 @@ fn home_search_renders_blank_and_no_match_states() {
     assert!(
         response
             .body
-            .contains("No Artists, Albums, or Tracks match your search.")
+            .contains("No Artists, Albums, or Tracks match “absent”.")
     );
     assert_eq!(
         count_occurrences(&response.body, "class=\"search-result\""),
@@ -4105,7 +4351,11 @@ fn home_search_renders_blank_and_no_match_states() {
 
     let fragment = http_get_hx(app.port, "/search?q=absent").unwrap();
     assert_eq!(fragment.status, 200, "{}", fragment.body);
-    assert!(fragment.body.contains("<main id=\"content\">"));
+    assert!(
+        fragment
+            .body
+            .contains("<main id=\"content\" hx-history-elt>")
+    );
     assert!(fragment.body.contains("id=\"search-empty\""));
     assert!(!fragment.body.contains("<!doctype html>"));
 }
@@ -4139,14 +4389,26 @@ fn artist_grid_and_headers_render_deterministic_placeholders_and_player_metadata
         first_dashboard.body, second_dashboard.body,
         "daily artist selection should be stable across requests"
     );
-    let random_count = count_occurrences(&first_dashboard.body, "class=\"artist-card\"");
+    let random_count = count_occurrences(&first_dashboard.body, "class=\"artist-chip\"");
     assert!((6..=8).contains(&random_count));
+    assert_eq!(
+        count_occurrences(&first_dashboard.body, "class=\"dashboard-artist-row\""),
+        1,
+        "Random Artists should be one compact discovery row"
+    );
+    assert_eq!(
+        count_occurrences(&first_dashboard.body, "class=\"artist-card\""),
+        0
+    );
 
     let artists = app.get("/artists");
     assert_eq!(artists.status, 200);
     assert!(artists.body.contains("id=\"artist-search\""));
     assert!(artists.body.contains("for=\"artist-search\""));
+    assert!(artists.body.contains("action=\"/artists\""));
+    assert!(artists.body.contains("data-search-form"));
     assert_eq!(count_occurrences(&artists.body, "class=\"artist-card\""), 9);
+    assert_eq!(count_occurrences(&artists.body, "data-artwork"), 9);
     assert!(artists.body.contains("<svg"));
     assert!(
         artists
@@ -4157,7 +4419,11 @@ fn artist_grid_and_headers_render_deterministic_placeholders_and_player_metadata
 
     let artists_fragment = http_get_hx(app.port, "/artists").unwrap();
     assert_eq!(artists_fragment.status, 200);
-    assert!(artists_fragment.body.contains("<main id=\"content\">"));
+    assert!(
+        artists_fragment
+            .body
+            .contains("<main id=\"content\" hx-history-elt>")
+    );
     assert!(!artists_fragment.body.contains("<!doctype html>"));
     assert!(!artists_fragment.body.contains("id=\"sidebar\""));
     assert_eq!(
@@ -4165,37 +4431,127 @@ fn artist_grid_and_headers_render_deterministic_placeholders_and_player_metadata
         9
     );
 
-    // Issue #12 requires an Albums destination but explicitly defers album
-    // grid thumbnails and does not request album-grid search.
+    // Album browse is title-only, server-paginated, and uses local artwork.
     let albums = app.get("/albums");
     assert_eq!(albums.status, 200);
     assert_eq!(count_occurrences(&albums.body, "class=\"list-meta\""), 9);
     assert!(!albums.body.contains("album-card"));
-    assert!(!albums.body.contains("id=\"album-search\""));
+    assert!(albums.body.contains("id=\"album-search\""));
+    assert!(albums.body.contains("action=\"/albums\""));
+    assert!(albums.body.contains("data-search-form"));
+    assert!(albums.body.contains("list-artwork"));
+    assert_eq!(count_occurrences(&albums.body, "data-artwork"), 9);
     let albums_content = http_get_hx(app.port, "/albums").unwrap();
     assert_eq!(albums_content.status, 200);
-    assert!(!albums_content.body.contains("<svg"));
+    assert!(albums_content.body.contains("<svg"));
+    assert!(albums_content.body.contains("data-artwork"));
 
     let library = app.get("/library");
     let artist_href = link_to(&library.body, "Artist 0");
     let artist_page = app.get(&artist_href);
     assert!(artist_page.body.contains("artist-header-image"));
     assert!(artist_page.body.contains("<svg"));
+    let artist_artwork = app.get(&format!("{artist_href}/artwork"));
+    assert_eq!(artist_artwork.status, 200);
+    assert_eq!(
+        artist_artwork.header("content-type"),
+        Some("image/svg+xml; charset=utf-8")
+    );
+    assert_eq!(
+        artist_artwork.header("x-content-type-options"),
+        Some("nosniff")
+    );
+    assert_eq!(
+        artist_artwork.header("content-security-policy"),
+        Some("default-src 'none'; sandbox")
+    );
+    assert!(artist_artwork.body.contains("<svg"));
 
     let album_href = link_to(&artist_page.body, "Album 0");
     let album_page = app.get(&album_href);
     assert!(album_page.body.contains("album-header-image"));
     assert!(album_page.body.contains("data-album-placeholder=\"&lt;svg"));
+    let album_artwork = app.get(&format!("{album_href}/artwork"));
+    assert_eq!(album_artwork.status, 200);
+    assert_eq!(
+        album_artwork.header("content-type"),
+        Some("image/svg+xml; charset=utf-8")
+    );
+    assert!(album_artwork.body.contains("<svg"));
 
     let track_href = link_to(&album_page.body, "Track 0");
     let track_page = app.get(&track_href);
     assert!(track_page.body.contains("data-album-placeholder=\"&lt;svg"));
+    let track_artwork = app.get(&format!("{track_href}/artwork"));
+    assert_eq!(track_artwork.status, 200);
+    assert_eq!(
+        track_artwork.header("content-type"),
+        Some("image/svg+xml; charset=utf-8")
+    );
+    assert!(track_artwork.body.contains("<svg"));
+    let corrected_fallback = app.get(&format!(
+        "{track_href}/artwork?placeholder=Corrected%20Album"
+    ));
+    assert_eq!(corrected_fallback.status, 200);
+    assert!(corrected_fallback.body.contains("<svg"));
+    let excessive_fallback = app.get(&format!(
+        "{track_href}/artwork?placeholder={}",
+        "x".repeat(513)
+    ));
+    assert_eq!(
+        excessive_fallback.status, 400,
+        "an invalid fallback hint must not replace corrected inline art with a raw-title SVG"
+    );
 
     let mixes = app.get("/mixes");
     assert!(mixes.body.contains("data-album-placeholder=\"&lt;svg"));
 
     let javascript = app.get("/static/app.js");
     assert!(javascript.body.contains("data-album-placeholder"));
+    assert!(javascript.body.contains("function updateThumbnail(track)"));
+    assert!(
+        javascript
+            .body
+            .contains("function loadQueueTrack(index, trackPlaybackId, options, thumbnailUpdated)")
+    );
+    let manual_session_start = javascript
+        .body
+        .find("function beginManualSession")
+        .expect("manual Session starter");
+    let manual_session = &javascript.body[manual_session_start..];
+    let thumbnail_update = manual_session
+        .find("updateThumbnail(currentTrack)")
+        .expect("manual Session thumbnail update");
+    let loading_status = manual_session
+        .find("setPlaybackState(\"loading\", \"Starting \"")
+        .expect("manual Session loading status");
+    assert!(
+        thumbnail_update < loading_status,
+        "status listeners must observe the new Track artwork"
+    );
+    assert!(
+        javascript
+            .body
+            .contains("loadQueueTrack(0, session.startingTrackPlaybackId, options, true)")
+    );
+    for expected in [
+        "data-search-region-status",
+        "data-search-region-error",
+        "completeSearchSwap",
+        "matchingSearchRequest",
+        "htmx:beforeRequest",
+        "htmx:timeout",
+        "htmx:abort",
+        "htmx:sendAbort",
+        "ResizeObserver",
+        "--player-height",
+        "syncContentAnchor",
+    ] {
+        assert!(javascript.body.contains(expected), "missing {expected}");
+    }
+    assert!(!javascript.body.contains("filterArtistCards"));
+    assert!(javascript.body.contains("Intl.DateTimeFormat"));
+    assert!(javascript.body.contains("time[data-local-datetime]"));
     assert!(javascript.body.contains("/up-next"));
     assert!(
         !javascript.body.contains("/api/recommendations/local"),
@@ -4214,7 +4570,7 @@ fn artist_grid_and_headers_render_deterministic_placeholders_and_player_metadata
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn dashboard_recent_preview_is_limited_to_five_sessions() {
+async fn dashboard_continue_listening_is_limited_to_five_tracks() {
     let fixture = TestFixture::new();
     for (file, title, number) in [("track.flac", "Track", 1), ("other.flac", "Other Track", 2)] {
         write_tagged_flac(
@@ -4265,8 +4621,8 @@ async fn dashboard_recent_preview_is_limited_to_five_sessions() {
         assert_eq!(response.status, 201, "{}", response.body);
     }
 
-    // One Session has two Full Listens. Five dashboard Sessions therefore
-    // expand to six Tracks, proving the preview is not a flat Listen limit.
+    // One Session has two Full Listens. The dashboard preview remains a flat,
+    // reverse-chronological five-Track limit; Session grouping stays on /recent.
     let autoplay = full_listen_body(
         other_id,
         "track",
@@ -4289,31 +4645,56 @@ async fn dashboard_recent_preview_is_limited_to_five_sessions() {
 
     let dashboard = app.get("/");
     assert_eq!(dashboard.status, 200);
-    assert_eq!(count_occurrences(&dashboard.body, "data-session-id="), 5);
     assert_eq!(
-        count_occurrences(&dashboard.body, "class=\"recent-full-listen\""),
-        6
+        count_occurrences(&dashboard.body, "class=\"recent-track\""),
+        5
     );
-    assert!(dashboard.body.contains("Full Listen Tracks (2)"));
+    assert_eq!(count_occurrences(&dashboard.body, "data-session-id="), 0);
+    assert!(dashboard.body.contains("Continue listening"));
     assert!(dashboard.body.contains("href=\"/recent\""));
-    let grouped = recent_session_section(&dashboard.body, "dashboard-session-0");
+    assert!(dashboard.body.contains("Artist"));
+    assert!(dashboard.body.contains("Album · Autoplay"));
+    assert!(dashboard.body.contains("Full Listen details"));
+    let newest = dashboard.body.find(">Other Track</a>").unwrap();
+    let older = dashboard.body.find(">Track</a>").unwrap();
+    assert!(newest < older, "Continue Listening should be newest first");
+    let first_details = dashboard
+        .body
+        .find("<details class=\"recent-track-details\"")
+        .unwrap();
+    assert!(!dashboard.body[..first_details].contains(">2026-12-25T"));
+    assert!(dashboard.body[..first_details].contains("data-local-datetime"));
+    assert!(dashboard.body[..first_details].contains("title=\"2026-12-25T11:00:00.000Z\""));
+
+    let recent = app.get("/recent");
+    assert_eq!(count_occurrences(&recent.body, "class=\"recent-track\""), 8);
+    assert_eq!(count_occurrences(&recent.body, "data-session-id="), 0);
+    assert!(!recent.body.contains("+0"));
+
+    let grouped_page = app.get("/recent?view=sessions");
+    assert_eq!(count_occurrences(&grouped_page.body, "data-session-id="), 7);
+    assert_eq!(
+        count_occurrences(&grouped_page.body, "class=\"recent-full-listen\""),
+        8
+    );
+    let grouped = recent_session_section(&grouped_page.body, "dashboard-session-0");
     assert!(grouped.contains(">Track</a>"));
-    assert!(grouped.contains(" - Artist + 1</span>"));
+    assert!(grouped.contains("1 autoplay Full Listens"));
     assert_eq!(
         recent_full_listen_titles(grouped),
         vec!["Track", "Other Track"]
     );
 
-    let recent = app.get("/recent");
-    assert_eq!(count_occurrences(&recent.body, "data-session-id="), 7);
-    assert_eq!(
-        count_occurrences(&recent.body, "class=\"recent-full-listen\""),
-        8
-    );
     let mixes = app.get("/mixes");
-    assert_eq!(count_occurrences(&mixes.body, "data-session-id="), 7);
+    assert_eq!(count_occurrences(&mixes.body, "data-session-id="), 0);
+    assert_eq!(count_occurrences(&mixes.body, "class=\"recent-track\""), 0);
 
-    for body in [&dashboard.body, &recent.body, &mixes.body] {
+    for body in [
+        &dashboard.body,
+        &recent.body,
+        &grouped_page.body,
+        &mixes.body,
+    ] {
         assert!(!body.contains("data-play-id="));
         assert!(!body.contains("recent-event"));
         assert!(!body.contains(">full_listen<"));
@@ -4321,7 +4702,10 @@ async fn dashboard_recent_preview_is_limited_to_five_sessions() {
 
     let fragment = http_get_hx(app.port, "/").unwrap();
     assert_eq!(fragment.status, 200);
-    assert_eq!(count_occurrences(&fragment.body, "data-session-id="), 5);
+    assert_eq!(
+        count_occurrences(&fragment.body, "class=\"recent-track\""),
+        5
+    );
     assert!(!fragment.body.contains("id=\"sidebar\""));
     pool.close().await;
 }
@@ -4454,8 +4838,32 @@ fn player_status_markup_and_album_track_triggers_expose_identity() {
     assert!(
         musicbrainz_page
             .body
-            .contains("MusicBrainz / Picard pilot: Album flac")
+            .contains("MusicBrainz tools: Album flac")
     );
+    assert!(
+        musicbrainz_page
+            .body
+            .contains("name=\"confirmation\" value=\"purge\" required")
+    );
+    assert!(
+        musicbrainz_page
+            .body
+            .contains("Raw Tag observations and file provenance")
+    );
+    assert_eq!(
+        musicbrainz_page.body.matches("<form ").count(),
+        musicbrainz_page.body.matches("hx-post=").count()
+    );
+    let musicbrainz_fragment =
+        http_get_hx(app.port, &format!("/albums/{album_id}/musicbrainz")).unwrap();
+    assert_eq!(musicbrainz_fragment.status, 200);
+    assert!(
+        musicbrainz_fragment
+            .body
+            .contains("<main id=\"content\" hx-history-elt>")
+    );
+    assert!(!musicbrainz_fragment.body.contains("id=\"sidebar\""));
+    assert!(!musicbrainz_fragment.body.contains("id=\"player\""));
 
     let album_fragment = http_get_hx(app.port, &album_href).unwrap();
     assert_eq!(album_fragment.status, 200);
@@ -4885,13 +5293,14 @@ async fn recent_queries_use_explicit_cursor_pagination_beyond_one_hundred() {
         "/recent?cursor=v1.not-a-number",
         "/recent?cursor=v1.999999",
         "/recent?limit=101",
+        "/recent?view=unknown",
     ] {
         assert_eq!(app.get(path).status, 400, "invalid query: {path}");
     }
 
     // Follow the server-rendered HTMX links, rather than constructing cursors
-    // in the test, to prove HTML Recent also exposes all 205 Sessions.
-    let mut path = "/recent?limit=100".to_string();
+    // in the test, to prove Session-grouped HTML Recent exposes all 205 Sessions.
+    let mut path = "/recent?limit=100&view=sessions".to_string();
     let mut html_page_sizes = Vec::new();
     let mut html_session_ids = Vec::new();
     loop {
@@ -4902,16 +5311,16 @@ async fn recent_queries_use_explicit_cursor_pagination_beyond_one_hundred() {
         let ids = recent_session_ids(&response.body);
         html_page_sizes.push(ids.len());
         html_session_ids.extend(ids.into_iter().map(str::to_string));
-        if response.body.contains(">Older Sessions</a>") {
-            let next = link_to(&response.body, "Older Sessions").replace("&amp;", "&");
+        if response.body.contains(">Older</a>") {
+            let next = link_to(&response.body, "Older").replace("&amp;", "&");
             assert!(
                 response
                     .body
-                    .contains("hx-get=\"/recent?limit=100&amp;cursor=")
+                    .contains("hx-get=\"/recent?limit=100&amp;view=sessions&amp;cursor=")
             );
             path = next;
         } else {
-            assert!(response.body.contains(">Newest Sessions</a>"));
+            assert!(response.body.contains(">Newest</a>"));
             break;
         }
     }
@@ -4930,11 +5339,27 @@ async fn recent_queries_use_explicit_cursor_pagination_beyond_one_hundred() {
         Some("fixture-session-205")
     );
 
+    let track_page = app.get("/recent?limit=100");
+    let track_ids = recent_full_listen_ids(&track_page.body);
+    assert_eq!(track_ids.len(), 100);
+    assert_eq!(track_ids.first(), Some(&205));
+    assert!(recent_session_ids(&track_page.body).is_empty());
+    assert!(
+        track_page
+            .body
+            .contains("hx-get=\"/recent?limit=100&amp;cursor=")
+    );
+
     let fragment = http_get_hx(app.port, "/recent?limit=100").unwrap();
     assert_eq!(fragment.status, 200);
-    assert!(fragment.body.contains("<main id=\"content\">"));
+    assert!(
+        fragment
+            .body
+            .contains("<main id=\"content\" hx-history-elt>")
+    );
     assert!(!fragment.body.contains("<!doctype html>"));
     assert!(!fragment.body.contains("id=\"sidebar\""));
+    assert_eq!(recent_full_listen_ids(&fragment.body).len(), 100);
     assert!(
         fragment
             .body
@@ -5181,12 +5606,12 @@ async fn recent_cursor_uses_the_same_latest_full_listen_row_for_ordering() {
         duration,
         duration,
     );
-    assert_eq!(
-        put_full_listen(app.port, "middle-session", "middle-start", &middle)
-            .unwrap()
-            .status,
-        201
-    );
+    let middle_response =
+        put_full_listen(app.port, "middle-session", "middle-start", &middle).unwrap();
+    assert_eq!(middle_response.status, 201, "{}", middle_response.body);
+    let middle_id = serde_json::from_str::<serde_json::Value>(&middle_response.body).unwrap()["id"]
+        .as_i64()
+        .unwrap();
 
     let session: serde_json::Value =
         serde_json::from_str(&app.get("/api/playback-sessions/out-of-order-session").body).unwrap();
@@ -5223,17 +5648,25 @@ async fn recent_cursor_uses_the_same_latest_full_listen_row_for_ordering() {
 
     let rendered = app.get("/recent");
     assert_eq!(
-        recent_session_ids(&rendered.body),
+        recent_full_listen_ids(&rendered.body),
+        vec![newer_id, middle_id, older_id],
+        "default HTML history uses reverse-chronological Full Listens, not Session creation or row ID"
+    );
+    assert!(recent_session_ids(&rendered.body).is_empty());
+
+    let grouped = app.get("/recent?view=sessions");
+    assert_eq!(
+        recent_session_ids(&grouped.body),
         vec!["out-of-order-session", "middle-session"],
-        "HTML uses the latest Full Listen timestamp, not Session creation or greatest row ID"
+        "Session HTML uses the latest Full Listen timestamp, not Session creation or greatest row ID"
     );
     assert_eq!(
         recent_full_listen_crossings(recent_session_section(
-            &rendered.body,
+            &grouped.body,
             "out-of-order-session"
         )),
         vec!["2026-12-25T09:00:00.000Z", "2026-12-25T12:00:00.000Z"],
-        "the expandable Full Listens retain their ascending crossing order"
+        "the expandable Session Full Listens retain their ascending crossing order"
     );
     pool.close().await;
 }

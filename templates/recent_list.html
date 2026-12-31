@@ -3,30 +3,32 @@
 {% else %}
 <ol class="recent-list">
   {% for session in recent %}
-  <li class="recent-session" data-session-id="{{ session.id }}" aria-labelledby="recent-session-{{ session.id }}">
+  <li class="recent-session" id="recent-session-{{ session.id }}" data-session-id="{{ session.id }}" aria-labelledby="recent-session-title-{{ session.id }}">
     <header class="recent-session-header">
-      <h3 id="recent-session-{{ session.id }}">
-        <a href="{{ session.selection.url }}" hx-get="{{ session.selection.url }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">{{ session.selection.title }}</a>
-        {% if session.selection.kind.is_track() %}
-        <span class="recent-session-header-detail"> - {{ session.starting_track.artist_names }} + {{ session.autoplay_full_listen_count }}</span>
-        {% else %}
-        <span class="recent-session-header-detail"> &middot; {{ session.selection.kind.context_label() }} &middot; Starting Track: <a href="{{ session.starting_track.url }}" hx-get="{{ session.starting_track.url }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">{{ session.starting_track.title }}</a> &middot; +{{ session.autoplay_full_listen_count }} autoplay Full Listens</span>
-        {% endif %}
-      </h3>
-      <div class="recent-session-times">
-        <span>Session start <time datetime="{{ session.started_at }}">{{ session.started_at }}</time></span>
-        <span>Latest Full Listen <time datetime="{{ session.latest_full_listen_at }}">{{ session.latest_full_listen_at }}</time></span>
+      <div>
+        <h3 id="recent-session-title-{{ session.id }}">
+          <a href="{{ session.selection.url }}" hx-get="{{ session.selection.url }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">{{ session.selection.title }}</a>
+        </h3>
+        <span class="recent-session-header-detail">{{ session.selection.kind.context_label() }} · {{ session.full_listen_count }} Full Listens</span>
       </div>
+      <time datetime="{{ session.latest_full_listen_at }}" title="{{ session.latest_full_listen_at }}" data-local-datetime>{{ session.latest_full_listen_at_display() }}</time>
     </header>
     <details class="recent-session-listens">
-      <summary>Full Listen Tracks ({{ session.full_listen_count }})</summary>
+      <summary>Session &amp; Full Listen details ({{ session.full_listen_count }})</summary>
+      <dl class="recent-session-metadata">
+        <div><dt>Session start</dt><dd><time datetime="{{ session.started_at }}" title="{{ session.started_at }}" data-local-datetime>{{ session.started_at_display() }}</time> <code class="recent-exact-timestamp">{{ session.started_at }}</code></dd></div>
+        <div><dt>Latest Full Listen</dt><dd><time datetime="{{ session.latest_full_listen_at }}" title="{{ session.latest_full_listen_at }}" data-local-datetime>{{ session.latest_full_listen_at_display() }}</time> <code class="recent-exact-timestamp">{{ session.latest_full_listen_at }}</code></dd></div>
+        <div><dt>Starting Track</dt><dd><a href="{{ session.starting_track.url }}" hx-get="{{ session.starting_track.url }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">{{ session.starting_track.title }}</a> · {{ session.starting_track.artist_names }}</dd></div>
+        {% if session.autoplay_full_listen_count > 0 %}<div><dt>Autoplay</dt><dd>{{ session.autoplay_full_listen_count }} autoplay Full Listens</dd></div>{% endif %}
+      </dl>
       <ol class="recent-full-listen-list">
         {% for listen in session.full_listens %}
-        <li class="recent-full-listen">
+        <li class="recent-full-listen" data-full-listen-id="{{ listen.id }}">
           <a href="{{ listen.track.url }}" hx-get="{{ listen.track.url }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">{{ listen.track.title }}</a>
-          <span class="recent-full-listen-artist"> - {{ listen.track.artist_names }}</span>
+          <span class="recent-full-listen-artist"> · {{ listen.track.artist_names }}</span>
           <span class="recent-full-listen-context">{% if listen.is_autoplay %}Autoplay{% else %}Manual start{% endif %}</span>
-          <time datetime="{{ listen.crossed_at }}">{{ listen.crossed_at }}</time>
+          <time datetime="{{ listen.crossed_at }}" title="{{ listen.crossed_at }}" data-local-datetime>{{ listen.crossed_at_display() }}</time>
+          <code class="recent-exact-timestamp">{{ listen.crossed_at }}</code>
         </li>
         {% endfor %}
       </ol>

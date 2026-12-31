@@ -1,28 +1,16 @@
 {% extends "base.html" %}
+{% block title %}Home{% endblock %}
 {% block content %}
 <div class="dashboard">
-  <section class="dashboard-section dashboard-search" aria-labelledby="library-search-title">
-    <h2 id="library-search-title">Search your Library</h2>
-    <form class="search-box" action="/search" method="get" role="search" hx-get="/search" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">
-      <label for="library-search">Search Artists, Albums, and Tracks</label>
-      <div class="search-controls">
-        <input type="search" id="library-search" name="q" placeholder="Artist, album, or track..." autocomplete="off" maxlength="200" required>
-        <button type="submit">Search</button>
-      </div>
-    </form>
-  </section>
-
-  <section class="dashboard-section dashboard-recent" aria-labelledby="recent-title">
-    <div class="section-header">
-      <h2 id="recent-title">Recent Sessions</h2>
-      <a href="/recent" hx-get="/recent" hx-target="#content" hx-swap="outerHTML" hx-push-url="true" class="view-all">View all</a>
-    </div>
-    {% include "recent_list.html" %}
-  </section>
-
+  <header class="page-header" aria-labelledby="home-page-title">
+    <h1 id="home-page-title">Home</h1>
+  </header>
   <section class="dashboard-section dashboard-mixes" aria-labelledby="mixes-title">
     <div class="section-header">
-      <h2 id="mixes-title">Daily Mixes</h2>
+      <div>
+        <h2 id="mixes-title">Daily Mixes</h2>
+        <p class="section-intro">Play something picked from your local listening.</p>
+      </div>
       <a href="/mixes" hx-get="/mixes" hx-target="#content" hx-swap="outerHTML" hx-push-url="true" class="view-all">View all</a>
     </div>
     <div class="mix-preview-grid">
@@ -30,29 +18,43 @@
       <a href="{{ mix.url }}" hx-get="{{ mix.url }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true" class="mix-preview-card" data-mix-kind="{{ mix.kind.as_str() }}">
         <h3>{{ mix.kind_label }}</h3>
         <p class="mix-preview-desc">{{ mix.description }}</p>
-        <span class="mix-preview-count">View Mix</span>
+        <span class="mix-preview-count">Open Mix</span>
       </a>
       {% endfor %}
     </div>
   </section>
 
-  <section class="dashboard-section dashboard-artists" aria-labelledby="random-artists-title">
+  <section class="dashboard-section dashboard-recent" aria-labelledby="continue-listening-title">
+    <div class="section-header">
+      <h2 id="continue-listening-title">Continue listening</h2>
+      <a href="/recent" hx-get="/recent" hx-target="#content" hx-swap="outerHTML" hx-push-url="true" class="view-all">View all</a>
+    </div>
+    {% include "recent_tracks.html" %}
+  </section>
+
+  <section class="dashboard-section dashboard-search" aria-label="Search your Library">
+    {% include "search_form.html" %}
+  </section>
+
+  {% if !random_artists.is_empty() %}
+  <section class="dashboard-section dashboard-discovery" aria-labelledby="random-artists-title">
     <div class="section-header">
       <h2 id="random-artists-title">Random Artists</h2>
-      <a href="/artists" hx-get="/artists" hx-target="#content" hx-swap="outerHTML" hx-push-url="true" class="view-all">View all</a>
+      <a href="/artists" hx-get="/artists" hx-target="#content" hx-swap="outerHTML" hx-push-url="true" class="view-all">Discover more</a>
     </div>
-    {% if random_artists.is_empty() %}
-    <p class="empty-note">No Artists in your Library yet.</p>
-    {% else %}
-    <div class="artist-card-grid dashboard-artist-grid">
+    <div class="dashboard-artist-row">
       {% for artist in random_artists %}
-      <a href="/artists/{{ artist.id }}" hx-get="/artists/{{ artist.id }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true" class="artist-card">
-        <div class="artist-card-image">{{ artist.placeholder_svg|safe }}</div>
-        <span class="artist-card-name">{{ artist.name }}</span>
+      <a href="/artists/{{ artist.id }}" hx-get="/artists/{{ artist.id }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true" class="artist-chip">
+        <span class="artist-chip-image artwork-frame">
+          {{ artist.placeholder_svg|safe }}
+          <img class="artwork-image" src="/artists/{{ artist.id }}/artwork" alt="" loading="lazy" data-artwork onerror="this.hidden=true">
+        </span>
+        <span class="artist-chip-name">{{ artist.name }}</span>
+        <span class="artist-chip-meta">{{ artist.album_count }} Albums &middot; {{ artist.track_count }} Tracks</span>
       </a>
       {% endfor %}
     </div>
-    {% endif %}
   </section>
+  {% endif %}
 </div>
 {% endblock %}

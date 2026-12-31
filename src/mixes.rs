@@ -43,6 +43,11 @@ impl MixKind {
         }
     }
 
+    /// Stable HTML anchor shared by collection links and playback deep links.
+    pub fn anchor_id(self) -> String {
+        format!("mix-candidate-{}", self.as_str())
+    }
+
     #[allow(clippy::should_implement_trait)] // Preserve the existing Option-returning public API.
     pub fn from_str(value: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|kind| kind.as_str() == value)
@@ -287,6 +292,38 @@ pub struct SavedMix {
     pub weights_json: String,
     pub mix_play_count: i64,
     pub tracks: Vec<MixTrack>,
+}
+
+impl MixCandidate {
+    pub fn anchor_id(&self) -> String {
+        self.kind.anchor_id()
+    }
+
+    pub fn placeholder_svg(&self) -> String {
+        crate::placeholder::Placeholder::from_name(&self.kind_label).svg()
+    }
+
+    pub fn track_count(&self) -> usize {
+        self.tracks.len()
+    }
+
+    pub fn first_track(&self) -> Option<&MixTrack> {
+        self.tracks.first()
+    }
+
+    pub fn generation_json(&self) -> String {
+        json!({ "generation_key": &self.generation_key }).to_string()
+    }
+}
+
+impl SavedMix {
+    pub fn track_count(&self) -> usize {
+        self.tracks.len()
+    }
+
+    pub fn generation_json(&self) -> String {
+        json!({ "generation_key": &self.generation_key }).to_string()
+    }
 }
 
 #[derive(Debug)]

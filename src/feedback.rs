@@ -2,9 +2,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{Display, Formatter};
 use std::sync::Arc;
 
+use askama::Template;
 use axum::extract::State;
-use axum::http::StatusCode;
-use axum::response::{IntoResponse, Redirect, Response};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::{Form, Json};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -166,6 +167,10 @@ pub struct FeedbackRecord {
 pub struct FeedbackOutcome {
     pub changed: bool,
     pub feedback: Option<FeedbackRecord>,
+    /// The server-observed value before a change, used only to render an
+    /// accurate Undo form. This deliberately stays out of the JSON API.
+    #[serde(skip)]
+    pub previous_feedback: Option<FeedbackRecord>,
 }
 
 #[derive(Debug)]
@@ -414,9 +419,11 @@ async fn set_target_feedback(
         return Ok(FeedbackOutcome {
             changed: false,
             feedback: Some(existing.clone()),
+            previous_feedback: None,
         });
     }
 
+    let previous_feedback = existing.clone();
     let id = if let Some(existing) = existing {
         sqlx::query(
             "UPDATE recommendation_feedback SET \
@@ -467,6 +474,7 @@ async fn set_target_feedback(
     Ok(FeedbackOutcome {
         changed: true,
         feedback: Some(record),
+        previous_feedback,
     })
 }
 
@@ -487,6 +495,7 @@ async fn retract_target_feedback(
         return Ok(FeedbackOutcome {
             changed: false,
             feedback: None,
+            previous_feedback: None,
         });
     };
     sqlx::query("DELETE FROM recommendation_feedback WHERE id = ? AND user_id = ?")
@@ -503,6 +512,7 @@ async fn retract_target_feedback(
     Ok(FeedbackOutcome {
         changed: true,
         feedback: None,
+        previous_feedback: Some(existing),
     })
 }
 
@@ -734,6 +744,166 @@ pub struct FeedbackRequest {
     pub context: Option<String>,
     pub signal: String,
     pub return_to: Option<String>,
+    /// Opt in to the small HTMX Track-feedback response. Ordinary form posts
+    /// and existing JSON clients retain their original behavior.
+    pub fragment: Option<String>,
+    /// The Track whose controls are being replaced, independent of the action
+    /// target. In particular, an Artist exclusion sourced from Track S can be
+    /// allowed or undone while Track T is being viewed.
+    #[serde(skip_serializing)]
+    pub view_track_id: Option<i64>,
+    /// Current view context used for subsequently rendered controls. This is
+    /// deliberately separate from `context`, which restores the action target's
+    /// previous signal context during Undo.
+    #[serde(skip_serializing)]
+    pub view_context: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct FeedbackArtistView {
+    pub id: i64,
+    pub name: String,
+    pub excluded: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct FeedbackNotice {
+    pub message: String,
+    pub undo: Option<FeedbackRequest>,
+}
+
+#[derive(Clone, Debug)]
+pub struct FeedbackView {
+    pub track_id: i64,
+    pub context: String,
+    pub return_to: String,
+    /// Stable ASCII identity for this exact Track/context/return-path view.
+    /// HTMX integration can fence a response against the container that made
+    /// the request, even when a later page reuses the same numeric Track ID.
+    pub identity: String,
+    pub track_signal: Option<String>,
+    pub artists: Vec<FeedbackArtistView>,
+    pub notice: Option<FeedbackNotice>,
+}
+
+impl FeedbackView {
+    pub fn is_liked(&self) -> bool {
+        self.track_signal.as_deref() == Some("like")
+    }
+
+    pub fn is_disliked(&self) -> bool {
+        self.track_signal.as_deref() == Some("dislike")
+    }
+
+    pub fn is_not_interested(&self) -> bool {
+        self.track_signal.as_deref() == Some("not_interested")
+    }
+
+    pub fn has_track_feedback(&self) -> bool {
+        self.track_signal.is_some()
+    }
+
+    pub fn track_state_label(&self) -> &str {
+        match self.track_signal.as_deref() {
+            Some("like") => "Liked",
+            Some("dislike") => "Disliked",
+            Some("not_interested") => "Not interested",
+            Some(_) => "Feedback saved",
+            None => "No Track feedback",
+        }
+    }
+
+    pub fn state(&self) -> &str {
+        if self.notice.is_some() {
+            "success"
+        } else {
+            "idle"
+        }
+    }
+}
+
+#[derive(Template)]
+#[template(path = "feedback_fragment.html")]
+struct FeedbackFragmentTemplate {
+    feedback: FeedbackView,
+}
+
+#[derive(sqlx::FromRow)]
+struct FeedbackArtistRow {
+    id: i64,
+    name: String,
+}
+
+fn feedback_view_identity(track_id: i64, context: &str, return_to: &str) -> String {
+    let view = serde_json::to_vec(&(track_id, context, return_to))
+        .expect("Feedback view identity serialization cannot fail");
+    let mut hasher = Sha256::new();
+    hasher.update(b"my-buddy-matt/feedback-view/v1\0");
+    hasher.update(view);
+    format!("track-{}-{:x}", track_id, hasher.finalize())
+}
+
+/// Load all state needed by the compact Track controls. Artist exclusions are
+/// read by Artist ID, not by their original source Track, because an exclusion
+/// applies to that Artist across future candidates.
+pub async fn load_track_view(
+    pool: &SqlitePool,
+    user_id: i64,
+    track_id: i64,
+    context: &str,
+    return_to: &str,
+) -> Result<FeedbackView, FeedbackError> {
+    validate_id(track_id, "track_id")?;
+    let context = normalize_context(Some(context))?;
+    let return_to = safe_return_to(Some(return_to))?;
+    let album_artist = sqlx::query_as::<_, FeedbackArtistRow>(
+        "SELECT ar.id, ar.name FROM tracks t \
+         JOIN albums a ON a.id = t.album_id \
+         JOIN artists ar ON ar.id = a.album_artist_id WHERE t.id = ?",
+    )
+    .bind(track_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|error| internal(error, "failed to load feedback Track Artist"))?
+    .ok_or_else(|| FeedbackError::NotFound("source Track not found".to_string()))?;
+    let credited_artists = sqlx::query_as::<_, FeedbackArtistRow>(
+        "SELECT ar.id, ar.name FROM track_artists ta \
+         JOIN artists ar ON ar.id = ta.artist_id \
+         WHERE ta.track_id = ? ORDER BY ta.position, ar.name, ar.id",
+    )
+    .bind(track_id)
+    .fetch_all(pool)
+    .await
+    .map_err(|error| internal(error, "failed to load feedback Artist credits"))?;
+    let artist_rows = if credited_artists.is_empty() {
+        vec![album_artist]
+    } else {
+        credited_artists
+    };
+    let track_signal = track_feedback(pool, user_id, track_id)
+        .await?
+        .map(|record| record.signal);
+    let mut artists = Vec::with_capacity(artist_rows.len());
+    for artist in artist_rows {
+        let excluded = artist_feedback(pool, user_id, artist.id)
+            .await?
+            .is_some_and(|record| record.signal == "exclude_artist");
+        artists.push(FeedbackArtistView {
+            id: artist.id,
+            name: artist.name,
+            excluded,
+        });
+    }
+    let identity = feedback_view_identity(track_id, &context, &return_to);
+    Ok(FeedbackView {
+        track_id,
+        context,
+        return_to,
+        identity,
+        track_signal,
+        artists,
+        notice: None,
+    })
 }
 
 async fn primary_artist_for_track(pool: &SqlitePool, track_id: i64) -> Result<i64, FeedbackError> {
@@ -882,18 +1052,141 @@ pub async fn submit_json(
     Ok(Json(outcome))
 }
 
-/// Server-rendered form handler for POST /feedback. No player JavaScript is
-/// required; a successful action redirects back to a validated local page.
+fn notice_for_outcome(feedback: &FeedbackView, outcome: &FeedbackOutcome) -> FeedbackNotice {
+    let message = if !outcome.changed {
+        "No change needed; feedback is already up to date.".to_string()
+    } else {
+        match outcome
+            .feedback
+            .as_ref()
+            .map(|record| record.signal.as_str())
+        {
+            Some("like") => "Liked. Feedback saved.".to_string(),
+            Some("dislike") => {
+                "Disliked. This Track is excluded from future candidates.".to_string()
+            }
+            Some("not_interested") => {
+                "Not interested. This Track is excluded from future candidates.".to_string()
+            }
+            Some("exclude_artist") => "Artist excluded from future candidates.".to_string(),
+            Some(_) => "Feedback saved.".to_string(),
+            None => "Feedback cleared.".to_string(),
+        }
+    };
+
+    // Undo restores the server-observed previous row. When the action created a
+    // row, undo retracts that normalized row's actual target instead of guessing
+    // from the submitted fields. This distinction is essential for a
+    // track_id-only exclude_artist request: its actual target is an Artist, not
+    // the Track used to resolve that Artist.
+    let undo = if !outcome.changed {
+        None
+    } else if let Some(previous) = outcome.previous_feedback.as_ref() {
+        Some(FeedbackRequest {
+            track_id: previous.track_id,
+            artist_id: previous.artist_id,
+            source_track_id: previous.source_track_id,
+            anchor_track_id: previous.anchor_track_id,
+            context: Some(previous.context.clone()),
+            signal: previous.signal.clone(),
+            return_to: Some(feedback.return_to.clone()),
+            fragment: Some("track".to_string()),
+            view_track_id: Some(feedback.track_id),
+            view_context: Some(feedback.context.clone()),
+        })
+    } else {
+        outcome.feedback.as_ref().map(|actual| FeedbackRequest {
+            track_id: actual.track_id,
+            artist_id: actual.artist_id,
+            source_track_id: actual.source_track_id,
+            anchor_track_id: actual.anchor_track_id,
+            context: Some(actual.context.clone()),
+            signal: "retract".to_string(),
+            return_to: Some(feedback.return_to.clone()),
+            fragment: Some("track".to_string()),
+            view_track_id: Some(feedback.track_id),
+            view_context: Some(feedback.context.clone()),
+        })
+    };
+    FeedbackNotice { message, undo }
+}
+
+fn feedback_fragment_response(feedback: FeedbackView) -> Result<Response, Response> {
+    let identity = feedback.identity.clone();
+    let container = format!("track-feedback-{}", feedback.track_id);
+    let track_id = feedback.track_id.to_string();
+    let html = FeedbackFragmentTemplate { feedback }
+        .render()
+        .map(Html)
+        .map_err(|error| error_response(internal(error, "failed to render feedback fragment")))?;
+    let mut response = html.into_response();
+    for (name, value) in [
+        ("HX-Feedback-Identity", identity),
+        ("HX-Feedback-Container", container),
+        ("HX-Feedback-Track-ID", track_id),
+    ] {
+        let value = HeaderValue::from_str(&value).map_err(|error| {
+            error_response(internal(error, "invalid feedback response identity"))
+        })?;
+        response.headers_mut().insert(name, value);
+    }
+    Ok(response)
+}
+
+/// Server-rendered form handler for POST /feedback. Ordinary posts retain the
+/// local redirect. Opted-in HTMX posts receive only the fresh Track-feedback
+/// fragment, leaving the document, player, Session, and Queue untouched.
 pub async fn submit_form(
     State(state): State<Arc<crate::routes::AppState>>,
+    headers: HeaderMap,
     Form(request): Form<FeedbackRequest>,
-) -> Result<Redirect, Response> {
+) -> Result<Response, Response> {
     let return_to = safe_return_to(request.return_to.as_deref()).map_err(error_response)?;
+    if request
+        .fragment
+        .as_deref()
+        .is_some_and(|fragment| fragment != "track")
+    {
+        return Err(error_response(invalid("unknown feedback fragment")));
+    }
+    let fragment_view = if request.fragment.as_deref() == Some("track") {
+        let track_id = request.view_track_id.ok_or_else(|| {
+            error_response(invalid("Track feedback fragments require view_track_id"))
+        })?;
+        validate_id(track_id, "view_track_id").map_err(error_response)?;
+        let context = request.view_context.as_deref().ok_or_else(|| {
+            error_response(invalid("Track feedback fragments require view_context"))
+        })?;
+        let context = normalize_context(Some(context)).map_err(error_response)?;
+        Some((track_id, context))
+    } else {
+        None
+    };
+    let wants_fragment = request.fragment.as_deref() == Some("track")
+        && headers
+            .get("HX-Request")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.eq_ignore_ascii_case("true"));
     let user_id = host_id(&state.pool).await.map_err(error_response)?;
-    apply_request(&state.pool, &state.mix_cache, user_id, &request)
+    if let Some((track_id, context)) = fragment_view.as_ref() {
+        // Validate the viewed Track before committing an action for a different
+        // target. The post-write load below then supplies the fresh controls.
+        load_track_view(&state.pool, user_id, *track_id, context, &return_to)
+            .await
+            .map_err(error_response)?;
+    }
+    let outcome = apply_request(&state.pool, &state.mix_cache, user_id, &request)
         .await
         .map_err(error_response)?;
-    Ok(Redirect::to(&return_to))
+    if wants_fragment {
+        let (track_id, context) = fragment_view.expect("fragment view was validated above");
+        let mut feedback = load_track_view(&state.pool, user_id, track_id, &context, &return_to)
+            .await
+            .map_err(error_response)?;
+        feedback.notice = Some(notice_for_outcome(&feedback, &outcome));
+        return feedback_fragment_response(feedback);
+    }
+    Ok(Redirect::to(&return_to).into_response())
 }
 
 #[cfg(test)]

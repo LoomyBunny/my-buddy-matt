@@ -1,48 +1,88 @@
 {% extends "base.html" %}
+{% block title %}Daily Mixes{% endblock %}
 {% block content %}
 <nav class="breadcrumbs" aria-label="Breadcrumb">
   <a href="/library" hx-get="/library" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">Library</a>
   <span aria-hidden="true">/</span>
   <span>Daily Mixes</span>
 </nav>
-<section class="mixes-header">
+<header class="page-header mixes-header" aria-labelledby="mixes-page-title">
   <div>
-    <h2>Daily Mixes</h2>
-    <p>Four personal candidates generated from local Full Listens, embedded genres, and any available sonic Enrichment. Nothing is saved until you play a Track.</p>
+    <p class="page-kicker">Personal library</p>
+    <h1 id="mixes-page-title">Daily Mixes</h1>
+    <p class="page-description">Choose one of four personal candidates generated from local Full Listens, embedded genres, and available sonic Enrichment. Nothing is saved until confirmed playback.</p>
   </div>
   <div class="mix-actions">
     {% if genre_enabled %}
-    <a href="/mixes?genre=off">Compare without genre</a>
+    <a class="button button-secondary" href="/mixes?candidate={{ selected_candidate.as_str() }}&genre=off#{{ selected_candidate.anchor_id() }}" hx-get="/mixes?candidate={{ selected_candidate.as_str() }}&genre=off#{{ selected_candidate.anchor_id() }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">Compare without genre</a>
     {% else %}
-    <a href="/mixes">Include genre</a>
+    <a class="button button-secondary" href="/mixes?candidate={{ selected_candidate.as_str() }}#{{ selected_candidate.anchor_id() }}" hx-get="/mixes?candidate={{ selected_candidate.as_str() }}#{{ selected_candidate.anchor_id() }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">Include genre</a>
     {% endif %}
-    <form method="post" action="/mixes/refresh{% if !genre_enabled %}?genre=off{% endif %}">
-      <button type="submit">Refresh candidates</button>
+    <form method="post" action="/mixes/refresh?candidate={{ selected_candidate.as_str() }}{% if !genre_enabled %}&genre=off{% endif %}" hx-post="/mixes/refresh?candidate={{ selected_candidate.as_str() }}{% if !genre_enabled %}&genre=off{% endif %}" hx-target="#content" hx-swap="outerHTML">
+      <button type="submit" class="button button-primary">Refresh candidates</button>
     </form>
   </div>
-</section>
+</header>
 {% if candidates.is_empty() %}
 <p class="empty-note">No Mix candidates are available yet.</p>
 {% endif %}
-<div class="mix-grid">
+<div class="mix-grid" aria-label="Mix candidates">
   {% for candidate in candidates %}
-  <section class="mix-card" data-mix-kind="{{ candidate.kind.as_str() }}">
-    <header>
-      <h3>{{ candidate.kind_label }}</h3>
-    <span class="mix-day">{{ candidate.day }}</span>
-      <p class="mix-theme">Theme: <strong>{{ candidate.theme }}</strong></p>
+  <article class="mix-card{% if candidate.kind == selected_candidate %} selected{% endif %}" id="{{ candidate.anchor_id() }}" data-mix-kind="{{ candidate.kind.as_str() }}" aria-labelledby="{{ candidate.anchor_id() }}-title" tabindex="-1">
+    <div class="mix-card-artwork" aria-hidden="true">{{ candidate.placeholder_svg()|safe }}</div>
+    <div class="mix-card-summary">
+      <h3 id="{{ candidate.anchor_id() }}-title">{{ candidate.kind_label }}</h3>
       <p>{{ candidate.description }}</p>
+      <p class="mix-track-count">{{ candidate.track_count() }} Tracks</p>
       {% match candidate.saved_mix_id %}
-      {% when Some with (id) %}<a href="{{ candidate.saved_url }}">Saved Mix #{{ id }} · immutable snapshot</a>
+      {% when Some with (id) %}<a href="{{ candidate.saved_url }}" hx-get="{{ candidate.saved_url }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">Saved Mix #{{ id }} · immutable snapshot</a>
       {% when None %}<span class="mix-unsaved">Candidate only · not saved</span>
       {% endmatch %}
-    </header>
-    {% if candidate.tracks.is_empty() %}
-    <p class="empty-note">No Tracks currently meet this Mix’s eligibility rule. Build local listening history or add available Media Files.</p>
-    {% else %}
-    <ol class="mix-track-list">
-      {% for track in candidate.tracks %}
-      <li>
+    </div>
+    <div class="mix-card-actions">
+      <a class="mix-open button button-secondary" href="/mixes?candidate={{ candidate.kind.as_str() }}{% if !genre_enabled %}&genre=off{% endif %}#{{ candidate.anchor_id() }}" hx-get="/mixes?candidate={{ candidate.kind.as_str() }}{% if !genre_enabled %}&genre=off{% endif %}#{{ candidate.anchor_id() }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true"{% if candidate.kind == selected_candidate %} aria-current="page"{% endif %}>Open Mix</a>
+      {% match candidate.first_track() %}
+      {% when Some with (track) %}
+      <button type="button" class="track-play" data-play-track
+        data-track-id="{{ track.id }}"
+        data-track-url="{{ track.track_url }}"
+        data-track-title="{{ track.title }}"
+        data-track-artists="{{ track.artist_names }}"
+        data-track-album="{{ track.album_title }}"
+        data-track-duration-ms="{{ track.duration_ms }}"
+        data-album-placeholder="{{ track.album_placeholder_svg() }}"
+        data-mix-generation-key="{{ candidate.generation_key }}"
+        aria-label="Play first Track {{ track.title }} by {{ track.artist_names }} from {{ candidate.kind_label }}, Track ID {{ track.id }}">Play first Track</button>
+      {% when None %}
+      <span class="mix-unsaved">No Tracks available</span>
+      {% endmatch %}
+    </div>
+  </article>
+  {% endfor %}
+</div>
+
+{% for candidate in candidates %}
+{% if candidate.kind == selected_candidate %}
+<section class="mix-candidate-detail" id="mix-candidate-tracks" data-selected-mix-kind="{{ candidate.kind.as_str() }}" aria-labelledby="mix-candidate-detail-title">
+  <header class="mix-candidate-detail-header">
+    <div>
+      <h3 id="mix-candidate-detail-title">{{ candidate.kind_label }}</h3>
+      <p class="mix-theme">Theme: <strong>{{ candidate.theme }}</strong></p>
+      <p class="list-meta">Candidate for {{ candidate.day }} · {{ candidate.track_count() }} Tracks</p>
+    </div>
+    {% if !candidate.tracks.is_empty() %}
+    <p class="track-actions">
+      <button type="button" class="track-play context-play button button-primary" data-play-mix data-mix-generation-key="{{ candidate.generation_key }}"{% if let Some(id) = candidate.saved_mix_id %} data-mix-id="{{ id }}"{% endif %} aria-label="Play Mix {{ candidate.kind_label }}">Play Mix</button>
+    </p>
+    {% endif %}
+  </header>
+  {% if candidate.tracks.is_empty() %}
+  <p class="empty-note">No Tracks currently meet this Mix’s eligibility rule. Build local listening history or add available Media Files.</p>
+  {% else %}
+  <ol class="mix-track-list">
+    {% for track in candidate.tracks %}
+    <li>
+      <div class="mix-track-row">
         <button type="button" class="track-play" data-play-track
           data-track-id="{{ track.id }}"
           data-track-url="{{ track.track_url }}"
@@ -51,51 +91,44 @@
           data-track-album="{{ track.album_title }}"
           data-track-duration-ms="{{ track.duration_ms }}"
           data-album-placeholder="{{ track.album_placeholder_svg() }}"
-          data-mix-generation-key="{{ candidate.generation_key }}">Play</button>
-        <a href="/tracks/{{ track.id }}" hx-get="/tracks/{{ track.id }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">{{ track.title }}</a>
-        <span class="track-meta">{{ track.artist_names }} · {{ track.album_title }} · {{ track.duration_display }}</span>
-        <span class="track-meta">Genres: {{ track.genres_display }} · BPM: {{ track.bpm_display }} · Key: {{ track.key_display }} · Energy: {{ track.energy_display }} · Loudness: {{ track.lufs_display }}</span>
-        <span class="track-score">Flow score {{ track.score_display }}</span>
-        <details class="recommendation-feedback">
-          <summary>Recommendation feedback</summary>
-          <p>Likes boost this Track and related Artist/genre affinity. Dislikes and Not interested exclude it from future candidates until cleared.</p>
-          <form method="post" action="/feedback" hx-post="/feedback" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">
-            <input type="hidden" name="track_id" value="{{ track.id }}">
-            <input type="hidden" name="anchor_track_id" value="{{ track.id }}">
-            <input type="hidden" name="context" value="mix-candidate:{{ candidate.kind.as_str() }}">
-            <input type="hidden" name="return_to" value="/mixes{% if !genre_enabled %}?genre=off{% endif %}">
-            <button type="submit" name="signal" value="like">Like · more like this</button>
-            <button type="submit" name="signal" value="dislike">Dislike · less like this</button>
-            <button type="submit" name="signal" value="not_interested">Not interested</button>
-            <button type="submit" name="signal" value="retract">Clear Track feedback</button>
-          </form>
-          <form method="post" action="/feedback" hx-post="/feedback" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">
-            <input type="hidden" name="source_track_id" value="{{ track.id }}">
-            <input type="hidden" name="anchor_track_id" value="{{ track.id }}">
-            {% match track.primary_artist_id() %}
-            {% when Some with (artist_id) %}<input type="hidden" name="artist_id" value="{{ artist_id }}">
-            {% when None %}{% endmatch %}
-            <input type="hidden" name="context" value="mix-candidate:{{ candidate.kind.as_str() }}">
-            <input type="hidden" name="return_to" value="/mixes{% if !genre_enabled %}?genre=off{% endif %}">
-            <button type="submit" name="signal" value="exclude_artist">Exclude Artist</button>
-            <button type="submit" name="signal" value="retract">Allow Artist again</button>
-          </form>
-        </details>
-      </li>
-      {% endfor %}
-    </ol>
-    {% endif %}
-    <details class="mix-inputs">
-      <summary>Selection inputs and weights</summary>
-      <pre>{{ candidate.selection_inputs_json }}</pre>
-      <pre>{{ candidate.weights_json }}</pre>
-    </details>
-  </section>
-  {% endfor %}
-</div>
-<section class="recent-sessions" aria-labelledby="mixes-recent-title">
-  <h3 id="mixes-recent-title">Recent Sessions</h3>
-  <p><a href="/recent" hx-get="/recent" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">View all Recent Sessions</a></p>
-  {% include "recent_list.html" %}
+          data-mix-generation-key="{{ candidate.generation_key }}"
+          aria-label="Play Track {{ track.title }} by {{ track.artist_names }} from {{ candidate.kind_label }} Mix, Mix position {{ loop.index }}, Track ID {{ track.id }}">Play Track</button>
+        <div class="mix-track-identity">
+          <a href="/tracks/{{ track.id }}" hx-get="/tracks/{{ track.id }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">{{ track.title }}</a>
+          <span class="track-meta">{{ track.artist_names }} · {{ track.album_title }} · {{ track.duration_display }}</span>
+        </div>
+      </div>
+      <details class="track-details">
+        <summary>Details</summary>
+        <dl class="track-metadata">
+          <div><dt>Genres</dt><dd>{{ track.genres_display }}</dd></div>
+          <div><dt>BPM</dt><dd>{{ track.bpm_display }}</dd></div>
+          <div><dt>Key</dt><dd>{{ track.key_display }}</dd></div>
+          <div><dt>Energy</dt><dd>{{ track.energy_display }}</dd></div>
+          <div><dt>Loudness</dt><dd>{{ track.lufs_display }}</dd></div>
+          <div><dt>Flow score</dt><dd>{{ track.score_display }}</dd></div>
+        </dl>
+      </details>
+      <details class="recommendation-feedback" data-feedback-disclosure>
+        <summary>Recommendation feedback</summary>
+        <p>Likes boost this Track and related Artist/genre affinity. Dislikes and Not interested exclude it from future candidates until cleared.</p>
+        {% let feedback = self.feedback_for(track.id) %}
+        {% include "feedback.html" %}
+      </details>
+    </li>
+    {% endfor %}
+  </ol>
+  {% endif %}
+  <details class="mix-inputs">
+    <summary>Advanced</summary>
+    <h4>Generation</h4>
+    <pre>{{ candidate.generation_json() }}</pre>
+    <h4>Selection inputs</h4>
+    <pre>{{ candidate.selection_inputs_json }}</pre>
+    <h4>Weights</h4>
+    <pre>{{ candidate.weights_json }}</pre>
+  </details>
 </section>
+{% endif %}
+{% endfor %}
 {% endblock %}

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise server-rendered Recent Sessions in headless Firefox.
+"""Exercise track-centric Recent and optional Session grouping in headless Firefox.
 
 Uses the real application binary, temporary fixture-derived Ogg audio, SQLite
 fixtures, and the WebDriver REST API directly. No Python packages are required.
@@ -333,8 +333,15 @@ def recent_cards(browser, root="#content"):
           header: session.querySelector('h3').textContent.replace(/\s+/g, ' ').trim(),
           summary: session.querySelector('summary').textContent.replace(/\s+/g, ' ').trim(),
           open: session.querySelector('details').open,
+          metadata: Array.from(session.querySelectorAll('.recent-session-metadata > div')).map((row) => ({
+            term: row.querySelector('dt').textContent.trim(),
+            value: row.querySelector('dd').textContent.replace(/\s+/g, ' ').trim()
+          })),
           listens: Array.from(session.querySelectorAll('.recent-full-listen')).map((row) => ({
+            id: Number(row.getAttribute('data-full-listen-id')),
             title: row.querySelector('a').textContent.trim(),
+            artist: row.querySelector('.recent-full-listen-artist').textContent.replace(/\s+/g, ' ').trim(),
+            context: row.querySelector('.recent-full-listen-context').textContent.trim(),
             crossedAt: row.querySelector('time').getAttribute('datetime')
           }))
         }));
@@ -343,8 +350,26 @@ def recent_cards(browser, root="#content"):
     )
 
 
+def flat_recent_rows(browser):
+    return browser.execute(
+        r"""
+        return Array.from(document.querySelectorAll('.recent-track')).map((row) => ({
+          id: Number(row.getAttribute('data-full-listen-id')),
+          crossedAt: row.querySelector('time').getAttribute('datetime'),
+          title: row.querySelector('.recent-track-title').textContent.trim(),
+          artist: row.querySelector('.recent-track-artist').textContent.trim(),
+          context: row.querySelector('.recent-track-context').textContent.replace(/\s+/g, ' ').trim()
+        }));
+        """
+    )
+
+
 def card_by_id(cards, session_id):
     return next(card for card in cards if card["id"] == session_id)
+
+
+def metadata_value(card, term):
+    return next(row["value"] for row in card["metadata"] if row["term"] == term)
 
 
 def mark_player(browser):
@@ -532,36 +557,58 @@ def assert_context_cards(cards):
         "browser-album-session",
     ], cards[:3]
     track = card_by_id(cards, "browser-track-session")
-    assert track["header"] == "Manual Song - Manual Artist + 1", track
-    assert track["summary"] == "Full Listen Tracks (2)", track
+    assert track["header"] == "Manual Song", track
+    assert track["summary"] == "Session & Full Listen details (2)", track
+    assert metadata_value(track, "Starting Track") == "Manual Song · Manual Artist", track
+    assert metadata_value(track, "Autoplay") == "1 autoplay Full Listens", track
     assert [listen["title"] for listen in track["listens"]] == ["Manual Song", "Next Song"], track
+    assert [listen["crossedAt"] for listen in track["listens"]] == [
+        "2026-12-25T08:00:00.000Z", "2026-12-25T12:00:00.000Z"
+    ], track
+    assert [listen["context"] for listen in track["listens"]] == ["Manual start", "Autoplay"], track
+    assert all(listen["id"] > 0 for listen in track["listens"]), track
 
     album = card_by_id(cards, "browser-album-session")
-    assert album["header"] == (
-        "Browser Album · Album · Starting Track: Start Song · +2 autoplay Full Listens"
-    ), album
-    assert album["summary"] == "Full Listen Tracks (3)", album
+    assert album["header"] == "Browser Album", album
+    assert album["summary"] == "Session & Full Listen details (3)", album
+    assert metadata_value(album, "Starting Track") == "Start Song · Browser Artist", album
+    assert metadata_value(album, "Autoplay") == "2 autoplay Full Listens", album
     assert [listen["title"] for listen in album["listens"]] == [
         "Start Song", "Next Song", "Post Song"
     ], album
+    assert [listen["crossedAt"] for listen in album["listens"]] == [
+        "2026-12-25T10:00:00.000Z", "2026-12-25T10:02:00.000Z", "2026-12-25T10:03:00.000Z"
+    ], album
+    assert [listen["context"] for listen in album["listens"]] == [
+        "Manual start", "Autoplay", "Autoplay"
+    ], album
 
     mix = card_by_id(cards, "browser-mix-session")
-    assert mix["header"] == (
-        "Discovery · no Full Listen yet · Browser · Mix · Starting Track: Start Song · +2 autoplay Full Listens"
-    ), mix
-    assert mix["summary"] == "Full Listen Tracks (3)", mix
+    assert mix["header"] == "Discovery · no Full Listen yet · Browser", mix
+    assert mix["summary"] == "Session & Full Listen details (3)", mix
+    assert metadata_value(mix, "Starting Track") == "Start Song · Browser Artist", mix
+    assert metadata_value(mix, "Autoplay") == "2 autoplay Full Listens", mix
     assert [listen["title"] for listen in mix["listens"]] == [
         "Start Song", "Next Song", "Post Song"
     ], mix
+    assert [listen["crossedAt"] for listen in mix["listens"]] == [
+        "2026-12-25T11:01:00.000Z", "2026-12-25T11:02:00.000Z", "2026-12-25T11:03:00.000Z"
+    ], mix
+    assert all("Browser Artist" in listen["artist"] for listen in mix["listens"]), mix
 
 
 def exercise_browser(browser, app, data_dir, album_id, tracks):
-    # Empty states are server-rendered on every Recent surface.
+    # Empty states are server-rendered for track history and Session grouping.
     browser.navigate(f"{app.base_url}/recent")
     assert browser.execute("return Boolean(document.querySelector('[data-recent-empty]'));")
+    assert "No Full Listens yet" in browser.execute(
+        "return document.querySelector('[data-recent-empty]').textContent;"
+    )
+    browser.navigate(f"{app.base_url}/recent?view=sessions")
     assert "No Recent Sessions yet" in browser.execute(
         "return document.querySelector('[data-recent-empty]').textContent;"
     )
+    browser.navigate(f"{app.base_url}/recent")
     mark_player(browser)
     browser.click(".sidebar-nav a[href='/']")
     wait_until(lambda: browser.execute("return location.pathname === '/' && Boolean(document.querySelector('.dashboard'));"), "empty dashboard")
@@ -571,7 +618,8 @@ def exercise_browser(browser, app, data_dir, album_id, tracks):
     browser.click(".sidebar-nav a[href='/mixes']")
     wait_until(lambda: browser.execute("return location.pathname === '/mixes';"), "empty Mixes")
     assert_htmx_player(browser)
-    assert browser.execute("return Boolean(document.querySelector('.recent-sessions [data-recent-empty]'));")
+    assert browser.execute("return !document.querySelector('[data-recent-empty]');")
+    assert browser.execute("return !document.body.textContent.includes('Recent Sessions');")
 
     with database(data_dir) as connection:
         tracks = track_rows(connection)
@@ -579,18 +627,50 @@ def exercise_browser(browser, app, data_dir, album_id, tracks):
         seed_context_sessions(app, tracks, mix_id)
         seed_pagination_sessions(connection, tracks)
 
-    # Dashboard limits Sessions, preserves the four Mix previews, and links to
-    # the complete Recent page through HTMX.
+    # Dashboard limits Continue Listening to five Tracks, preserves the four Mix
+    # previews, and links to track-centric Recent through HTMX.
     browser.navigate(f"{app.base_url}/")
-    dashboard_cards = recent_cards(browser, ".dashboard-recent")
-    assert len(dashboard_cards) == 5, dashboard_cards
+    assert browser.execute("return document.querySelectorAll('.dashboard-recent .recent-track').length") == 5
     assert browser.execute("return document.querySelectorAll('.mix-preview-card').length") == 4
     assert browser.execute("return document.querySelector('.dashboard-recent .view-all').getAttribute('href')") == "/recent"
     mark_player(browser)
     browser.click(".dashboard-recent .view-all")
     wait_until(
-        lambda: browser.execute("return location.pathname === '/recent' && location.search === '';"),
+        lambda: browser.execute("return location.pathname === '/recent' && location.search === '';")
+        and browser.execute("return document.querySelectorAll('.recent-track').length") == 25,
         "dashboard view-all HTMX navigation",
+    )
+    assert_htmx_player(browser)
+    assert browser.execute("return document.querySelectorAll('.recent-session').length") == 0
+    local_time = browser.execute(
+        "const time = document.querySelector('.recent-track-header time');"
+        "return {exact: time.getAttribute('datetime'), title: time.title,"
+        " text: time.textContent, localized: time.hasAttribute('data-local-datetime')};"
+    )
+    assert local_time["localized"] and local_time["exact"] == local_time["title"], local_time
+    assert local_time["text"] != local_time["exact"], local_time
+    expected_flat = api(app, "/api/full-listens?limit=25")["full_listens"]
+    actual_flat = flat_recent_rows(browser)
+    assert [(row["id"], row["crossedAt"]) for row in actual_flat] == [
+        (row["id"], row["crossed_at"]) for row in expected_flat
+    ], "flat Recent must exactly match reverse-chronological IDs and timestamps, including ties"
+    for older, newer in zip(actual_flat, actual_flat[1:]):
+        if older["crossedAt"] == newer["crossedAt"]:
+            assert older["id"] > newer["id"], (older, newer)
+    for actual, expected in zip(actual_flat, expected_flat):
+        track = expected["track"]
+        assert actual["title"] == track["title"]
+        assert actual["artist"] == track["artist_names"]
+        prefix = f"Mix #{expected['mix_id']} · " if expected["mix_id"] is not None else ""
+        attribution = "Autoplay" if expected["is_autoplay"] else "Manual start"
+        assert actual["context"] == f"{prefix}{track['album_title']} · {attribution}", (actual, expected)
+
+    # The optional Session view retains grouping, attribution, and disclosures.
+    browser.click(".recent-view-switch a[href='/recent?view=sessions']")
+    wait_until(
+        lambda: browser.execute("return location.search === '?view=sessions';")
+        and len(recent_cards(browser)) == 25,
+        "Session view HTMX navigation",
     )
     assert_htmx_player(browser)
     cards = recent_cards(browser)
@@ -629,18 +709,18 @@ def exercise_browser(browser, app, data_dir, album_id, tracks):
     )
     assert focus["active"] and focus["visible"] and focus["outline"] >= 2, focus
 
-    # Mix-embedded Recent uses the same grouped Sessions, not a flat feed.
+    # Mixes is a Mix picker and no longer embeds Recent Sessions.
     mark_player(browser)
     browser.click(".sidebar-nav a[href='/mixes']")
-    wait_until(lambda: browser.execute("return location.pathname === '/mixes';"), "Mix-embedded Recent")
+    wait_until(lambda: browser.execute("return location.pathname === '/mixes';"), "Mix picker")
     assert_htmx_player(browser)
-    mix_cards = recent_cards(browser, ".recent-sessions")
-    assert len(mix_cards) == 12, len(mix_cards)
-    assert_context_cards(mix_cards)
+    assert browser.execute("return document.querySelectorAll('.mix-card').length") == 4
+    assert browser.execute("return document.querySelectorAll('[data-selected-mix-kind]').length") == 1
+    assert browser.execute("return document.querySelectorAll('.recent-session, .recent-track').length") == 0
 
     # Follow real rendered keyset links beyond 100 Sessions. The second page is
     # an HTMX swap, preserves the player, and has no duplicate/omitted IDs.
-    browser.navigate(f"{app.base_url}/recent?limit=100")
+    browser.navigate(f"{app.base_url}/recent?limit=100&view=sessions")
     first_cards = recent_cards(browser)
     assert len(first_cards) == 100, len(first_cards)
     assert_context_cards(first_cards)
@@ -660,7 +740,7 @@ def exercise_browser(browser, app, data_dir, album_id, tracks):
     assert not browser.execute("return Boolean(document.querySelector('.recent-pagination a[rel=\"next\"]'));")
     browser.click(".recent-pagination a[rel='first']")
     wait_until(
-        lambda: browser.execute("return location.search === '?limit=100';") and len(recent_cards(browser)) == 100,
+        lambda: browser.execute("return location.search === '?limit=100&view=sessions';") and len(recent_cards(browser)) == 100,
         "newest Recent Session page",
     )
     assert_htmx_player(browser)
@@ -746,17 +826,21 @@ def exercise_browser(browser, app, data_dir, album_id, tracks):
     browser.click(".sidebar-nav a[href='/recent']")
     wait_until(
         lambda: browser.execute("return location.pathname === '/recent' && location.search === '';")
+        and browser.execute("return document.querySelectorAll('.recent-track').length") > 0,
+        "real skipped-start Full Listen in Recent",
+    )
+    browser.click(".recent-view-switch a[href='/recent?view=sessions']")
+    wait_until(
+        lambda: browser.execute("return location.search === '?view=sessions';")
         and len(recent_cards(browser)) > 0
         and recent_cards(browser)[0]["id"] == session_id,
-        "real skipped-start Session in Recent",
+        "real skipped-start Session in Recent Session view",
     )
     assert_htmx_player(browser)
     assert_exact_zero_volume(browser)
     real_card = recent_cards(browser)[0]
-    assert real_card["header"] == (
-        "Browser Album · Album · Starting Track: Start Song · +1 autoplay Full Listens"
-    ), real_card
-    assert real_card["summary"] == "Full Listen Tracks (1)", real_card
+    assert real_card["header"] == "Browser Album", real_card
+    assert real_card["summary"] == "Session & Full Listen details (1)", real_card
     assert [listen["title"] for listen in real_card["listens"]] == ["Next Song"], real_card
     assert real_card["listens"][0]["title"] != "Start Song"
     assert browser.execute("return document.querySelectorAll('[data-play-id], .recent-event').length") == 0
@@ -853,12 +937,12 @@ def main():
             browser = Browser(driver_port, os.environ.get("FIREFOX"))
             exercise_browser(browser, app, data_dir, album_id, tracks)
             print(
-                "Recent Sessions browser acceptance passed: empty states, manual "
-                "Track/Album/Mix headers, counts, latest-Full-Listen ordering, "
-                "keyboard disclosures, post-context grouping, dashboard limits/links, "
-                "Mix embeds, HTMX keyset pagination beyond 100, responsive layout, "
-                "real explicit-skip/auto-Full-Listen grouping, no Skip/raw rows, "
-                "and exact-zero volume persistence."
+                "Recent browser acceptance passed: empty states, localized "
+                "track-centric history, manual Track/Album/Mix Session grouping, "
+                "attribution, keyboard disclosures, dashboard limits/links, "
+                "Mix picker without Recent embeds, HTMX keyset pagination beyond 100, "
+                "responsive layout, real explicit-skip/auto-Full-Listen grouping, "
+                "no Skip/raw rows, and exact-zero volume persistence."
             )
         except Exception:
             print_log(app_log, "application log")

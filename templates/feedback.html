@@ -1,0 +1,100 @@
+<section id="track-feedback-{{ feedback.track_id }}" class="recommendation-feedback track-feedback" data-feedback data-feedback-identity="{{ feedback.identity }}" data-feedback-track-id="{{ feedback.track_id }}" data-feedback-context="{{ feedback.context }}" data-feedback-state="{{ feedback.state() }}" aria-busy="false" aria-labelledby="track-feedback-title-{{ feedback.track_id }}">
+  <h3 id="track-feedback-title-{{ feedback.track_id }}">Recommendation feedback</h3>
+  <p class="feedback-current">Current Track feedback: <strong>{{ feedback.track_state_label() }}</strong>.</p>
+  {% for artist in feedback.artists %}
+  {% if artist.excluded %}<p class="feedback-current">Artist excluded: <strong>{{ artist.name }}</strong>.</p>{% endif %}
+  {% endfor %}
+  <div class="feedback-primary" role="group" aria-label="Quick recommendation feedback">
+    {% if !feedback.is_liked() %}
+    <form method="post" action="/feedback" hx-post="/feedback" hx-target="#track-feedback-{{ feedback.track_id }}" hx-swap="outerHTML" hx-sync="#track-feedback-{{ feedback.track_id }}:queue last" hx-disabled-elt="#track-feedback-{{ feedback.track_id }} button" data-feedback-form>
+      <input type="hidden" name="track_id" value="{{ feedback.track_id }}">
+      <input type="hidden" name="anchor_track_id" value="{{ feedback.track_id }}">
+      <input type="hidden" name="context" value="{{ feedback.context }}">
+      <input type="hidden" name="return_to" value="{{ feedback.return_to }}">
+      <input type="hidden" name="fragment" value="track">
+      <input type="hidden" name="view_track_id" value="{{ feedback.track_id }}">
+      <input type="hidden" name="view_context" value="{{ feedback.context }}">
+      <button type="submit" class="feedback-button" name="signal" value="like">Like</button>
+    </form>
+    {% endif %}
+    {% if !feedback.is_not_interested() %}
+    <form method="post" action="/feedback" hx-post="/feedback" hx-target="#track-feedback-{{ feedback.track_id }}" hx-swap="outerHTML" hx-sync="#track-feedback-{{ feedback.track_id }}:queue last" hx-disabled-elt="#track-feedback-{{ feedback.track_id }} button" data-feedback-form>
+      <input type="hidden" name="track_id" value="{{ feedback.track_id }}">
+      <input type="hidden" name="anchor_track_id" value="{{ feedback.track_id }}">
+      <input type="hidden" name="context" value="{{ feedback.context }}">
+      <input type="hidden" name="return_to" value="{{ feedback.return_to }}">
+      <input type="hidden" name="fragment" value="track">
+      <input type="hidden" name="view_track_id" value="{{ feedback.track_id }}">
+      <input type="hidden" name="view_context" value="{{ feedback.context }}">
+      <button type="submit" class="feedback-button" name="signal" value="not_interested">Not interested</button>
+    </form>
+    {% endif %}
+    {% if feedback.has_track_feedback() %}
+    <form method="post" action="/feedback" hx-post="/feedback" hx-target="#track-feedback-{{ feedback.track_id }}" hx-swap="outerHTML" hx-sync="#track-feedback-{{ feedback.track_id }}:queue last" hx-disabled-elt="#track-feedback-{{ feedback.track_id }} button" data-feedback-form>
+      <input type="hidden" name="track_id" value="{{ feedback.track_id }}">
+      <input type="hidden" name="anchor_track_id" value="{{ feedback.track_id }}">
+      <input type="hidden" name="context" value="{{ feedback.context }}">
+      <input type="hidden" name="return_to" value="{{ feedback.return_to }}">
+      <input type="hidden" name="fragment" value="track">
+      <input type="hidden" name="view_track_id" value="{{ feedback.track_id }}">
+      <input type="hidden" name="view_context" value="{{ feedback.context }}">
+      <button type="submit" class="feedback-button feedback-secondary" name="signal" value="retract">Clear Track feedback</button>
+    </form>
+    {% endif %}
+  </div>
+  <details class="feedback-menu">
+    <summary>More feedback</summary>
+    <div class="feedback-menu-content">
+      {% if !feedback.is_disliked() %}
+      <form method="post" action="/feedback" hx-post="/feedback" hx-target="#track-feedback-{{ feedback.track_id }}" hx-swap="outerHTML" hx-sync="#track-feedback-{{ feedback.track_id }}:queue last" hx-disabled-elt="#track-feedback-{{ feedback.track_id }} button" data-feedback-form>
+        <input type="hidden" name="track_id" value="{{ feedback.track_id }}">
+        <input type="hidden" name="anchor_track_id" value="{{ feedback.track_id }}">
+        <input type="hidden" name="context" value="{{ feedback.context }}">
+        <input type="hidden" name="return_to" value="{{ feedback.return_to }}">
+        <input type="hidden" name="fragment" value="track">
+        <input type="hidden" name="view_track_id" value="{{ feedback.track_id }}">
+        <input type="hidden" name="view_context" value="{{ feedback.context }}">
+        <button type="submit" class="feedback-button feedback-secondary" name="signal" value="dislike">Dislike</button>
+      </form>
+      {% endif %}
+      {% for artist in feedback.artists %}
+      <form method="post" action="/feedback" hx-post="/feedback" hx-target="#track-feedback-{{ feedback.track_id }}" hx-swap="outerHTML" hx-sync="#track-feedback-{{ feedback.track_id }}:queue last" hx-disabled-elt="#track-feedback-{{ feedback.track_id }} button" data-feedback-form>
+        <input type="hidden" name="artist_id" value="{{ artist.id }}">
+        <input type="hidden" name="source_track_id" value="{{ feedback.track_id }}">
+        <input type="hidden" name="anchor_track_id" value="{{ feedback.track_id }}">
+        <input type="hidden" name="context" value="{{ feedback.context }}">
+        <input type="hidden" name="return_to" value="{{ feedback.return_to }}">
+        <input type="hidden" name="fragment" value="track">
+        <input type="hidden" name="view_track_id" value="{{ feedback.track_id }}">
+        <input type="hidden" name="view_context" value="{{ feedback.context }}">
+        {% if artist.excluded %}
+        <button type="submit" class="feedback-button feedback-secondary" name="signal" value="retract">Allow {{ artist.name }} again</button>
+        {% else %}
+        <button type="submit" class="feedback-button feedback-secondary" name="signal" value="exclude_artist">Exclude Artist: {{ artist.name }}</button>
+        {% endif %}
+      </form>
+      {% endfor %}
+    </div>
+  </details>
+  <p class="feedback-action-status" data-feedback-status role="status" aria-live="polite" aria-atomic="true" tabindex="-1">{% if let Some(notice) = feedback.notice.as_ref() %}{{ notice.message }}{% endif %}</p>
+  <p class="feedback-error" data-feedback-error role="alert" hidden></p>
+  {% if let Some(notice) = feedback.notice.as_ref() %}
+  {% if let Some(undo) = notice.undo.as_ref() %}
+  <div class="feedback-toast" data-feedback-toast>
+    <span>You can undo this change.</span>
+    <form method="post" action="/feedback" hx-post="/feedback" hx-target="#track-feedback-{{ feedback.track_id }}" hx-swap="outerHTML" hx-sync="#track-feedback-{{ feedback.track_id }}:queue last" hx-disabled-elt="#track-feedback-{{ feedback.track_id }} button" data-feedback-form>
+      {% if let Some(id) = undo.track_id.as_ref() %}<input type="hidden" name="track_id" value="{{ id }}">{% endif %}
+      {% if let Some(id) = undo.artist_id.as_ref() %}<input type="hidden" name="artist_id" value="{{ id }}">{% endif %}
+      {% if let Some(id) = undo.source_track_id.as_ref() %}<input type="hidden" name="source_track_id" value="{{ id }}">{% endif %}
+      {% if let Some(id) = undo.anchor_track_id.as_ref() %}<input type="hidden" name="anchor_track_id" value="{{ id }}">{% endif %}
+      {% if let Some(context) = undo.context.as_ref() %}<input type="hidden" name="context" value="{{ context }}">{% endif %}
+      <input type="hidden" name="return_to" value="{{ feedback.return_to }}">
+      <input type="hidden" name="fragment" value="track">
+      <input type="hidden" name="view_track_id" value="{{ feedback.track_id }}">
+      <input type="hidden" name="view_context" value="{{ feedback.context }}">
+      <button type="submit" class="feedback-button" name="signal" value="{{ undo.signal }}" aria-label="Undo feedback change">Undo</button>
+    </form>
+  </div>
+  {% endif %}
+  {% endif %}
+</section>

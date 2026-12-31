@@ -343,6 +343,11 @@ def exercise_volume_browser(browser, base_url, counter, data_dir):
     )
     for width in [1280, 1024, 901, 900, 768, 701, 700, 375, 320]:
         browser.set_window_size(width)
+        browser.execute(
+            "const expand = document.getElementById('player-expand');"
+            "if (expand && getComputedStyle(expand).display !== 'none'"
+            " && expand.getAttribute('aria-expanded') === 'false') { expand.click(); }"
+        )
         layout = browser.execute(
             "const player = document.getElementById('player').getBoundingClientRect();"
             "const slider = document.getElementById('player-volume').getBoundingClientRect();"
@@ -371,6 +376,34 @@ def exercise_volume_browser(browser, base_url, counter, data_dir):
         assert layout["playerHeight"] <= 300, (width, layout)
         assert layout["mainPadding"] + 1 >= layout["playerHeight"], (width, layout)
         assert layout["sidebarPadding"] + 1 >= layout["playerHeight"], (width, layout)
+
+    browser.set_window_size(375)
+    browser.execute(
+        "const expand = document.getElementById('player-expand');"
+        "if (expand.getAttribute('aria-expanded') === 'false') { expand.click(); }"
+        "document.getElementById('player-queue').open = true;"
+    )
+    wait_until(
+        lambda: browser.execute(
+            "return parseFloat(document.documentElement.style.getPropertyValue('--player-height')) + 1"
+            " >= document.getElementById('player').getBoundingClientRect().height;"
+        ),
+        "open Queue player measurement",
+    )
+    queue_layout = browser.execute(
+        "const player = document.getElementById('player').getBoundingClientRect();"
+        "const queue = document.getElementById('player-queue').getBoundingClientRect();"
+        "return {playerHeight: player.height, queueHeight: queue.height,"
+        " queueVisible: queue.height > 0,"
+        " measured: parseFloat(document.documentElement.style.getPropertyValue('--player-height')),"
+        " mainPadding: parseFloat(getComputedStyle(document.getElementById('content')).paddingBottom),"
+        " sidebarPadding: parseFloat(getComputedStyle(document.getElementById('sidebar')).paddingBottom)};"
+    )
+    assert queue_layout["queueVisible"] and queue_layout["queueHeight"] > 0, queue_layout
+    assert queue_layout["measured"] + 1 >= queue_layout["playerHeight"], queue_layout
+    assert queue_layout["mainPadding"] + 1 >= queue_layout["playerHeight"], queue_layout
+    assert queue_layout["sidebarPadding"] + 1 >= queue_layout["playerHeight"], queue_layout
+    browser.execute("document.getElementById('player-queue').open = false;")
 
     browser.set_window_size(1280)
     browser.send_keys("#player-volume", ARROW_LEFT)
@@ -487,7 +520,7 @@ def exercise_volume_browser(browser, base_url, counter, data_dir):
     clearance = browser.execute(
         "const sidebar = document.getElementById('sidebar');"
         "sidebar.scrollTop = sidebar.scrollHeight;"
-        "const lastLink = sidebar.querySelector('.sidebar-nav a:last-child').getBoundingClientRect();"
+        "const lastLink = sidebar.querySelector('.host-tools-nav a:last-child').getBoundingClientRect();"
         "const player = document.getElementById('player').getBoundingClientRect();"
         "return {lastLinkBottom: lastLink.bottom, playerTop: player.top,"
         " scrollTop: sidebar.scrollTop, scrollHeight: sidebar.scrollHeight,"
@@ -574,7 +607,7 @@ def exercise_volume_browser(browser, base_url, counter, data_dir):
     browser.click(".sidebar-nav a[href='/recent']")
     wait_until(
         lambda: browser.execute("return location.pathname === '/recent'"),
-        "HTMX Recent Sessions navigation",
+        "HTMX Recent navigation",
     )
     assert browser.execute(
         "return window.__originalPlayer === document.getElementById('player')"

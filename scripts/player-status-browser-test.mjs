@@ -504,7 +504,7 @@ try {
   const secondTrackPath = secondUrl.replace(/\/audio$/, "");
   await click(`a[href="${secondTrackPath}"]`);
   await waitForScript(
-    `return location.pathname === ${JSON.stringify(secondTrackPath)} && document.querySelector("#content h2")?.textContent === "Second Track";`,
+    `return location.pathname === ${JSON.stringify(secondTrackPath)} && document.querySelector("#content h1")?.textContent === "Second Track";`,
     "HTMX Track navigation",
   );
   assert.equal(
@@ -668,7 +668,7 @@ try {
   const sidebarClearance = await execute(`
     const sidebar = document.getElementById("sidebar");
     sidebar.scrollTop = sidebar.scrollHeight;
-    const lastLinkRect = sidebar.querySelector(".sidebar-nav a:last-child").getBoundingClientRect();
+    const lastLinkRect = sidebar.querySelector(".host-tools-nav a:last-child").getBoundingClientRect();
     const playerRect = document.getElementById("player").getBoundingClientRect();
     return {
       lastLinkBottom: lastLinkRect.bottom,

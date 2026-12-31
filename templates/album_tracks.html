@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% block title %}{{ album.title }}{% endblock %}
 {% block content %}
       <nav class="breadcrumbs" aria-label="Breadcrumb">
         <a href="/artists" hx-get="/artists" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">Artists</a>
@@ -7,14 +8,17 @@
         <span aria-hidden="true">/</span>
         <span>{{ album.title }}</span>
       </nav>
-      <section class="album">
-        <header class="entity-header album-header">
-          <div class="entity-image album-header-image">{{ album_placeholder_svg|safe }}</div>
+      <section class="album" aria-labelledby="album-page-title">
+        <header class="entity-header album-header page-header">
+          <div class="entity-image album-header-image artwork-frame">
+            {{ album_placeholder_svg|safe }}
+            <img class="artwork-image" src="/albums/{{ album_id }}/artwork" alt="" data-artwork onerror="this.hidden=true">
+          </div>
           <div>
-            <h2>{{ album.title }}</h2>
+            <h1 id="album-page-title">{{ album.title }}</h1>
             <p class="entity-kicker">Album</p>
             <p class="track-actions">
-              <button type="button" class="track-play context-play" data-play-album data-album-id="{{ album_id }}" aria-label="Play Album {{ album.title }}">Play Album</button>
+              <button type="button" class="track-play context-play button button-primary" data-play-album data-album-id="{{ album_id }}" aria-label="Play Album {{ album.title }}, Album ID {{ album_id }}">Play Album</button>
             </p>
           </div>
         </header>
@@ -22,11 +26,11 @@
           Album Artist:
           <a href="/artists/{{ album.album_artist_id }}" hx-get="/artists/{{ album.album_artist_id }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">{{ album.album_artist_name }}</a>
         </p>
-        <p class="album-verification-link"><a href="/albums/{{ album_id }}/musicbrainz">MusicBrainz identity evidence, explicit verification, and per-Album source/modification attribution</a></p>
+        <p class="album-verification-link"><a href="/albums/{{ album_id }}/musicbrainz" hx-get="/albums/{{ album_id }}/musicbrainz" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">MusicBrainz tools, identity evidence, and source attribution</a></p>
         <ol class="track-list">
           {% for track in tracks %}
           <li>
-            <button type="button" class="track-play" data-play-track data-track-id="{{ track.id }}" data-track-url="/tracks/{{ track.id }}/audio" data-track-title="{{ track.title }}" data-track-artists="{{ track.artist_names }}" data-track-album="{{ album.title }}" data-track-duration-ms="{{ track.duration_ms }}" data-album-placeholder="{{ album_placeholder_svg }}">Play</button>
+            <button type="button" class="track-play" data-play-track data-track-id="{{ track.id }}" data-track-url="/tracks/{{ track.id }}/audio" data-track-title="{{ track.title }}" data-track-artists="{{ track.artist_names }}" data-track-album="{{ album.title }}" data-track-duration-ms="{{ track.duration_ms }}" data-album-placeholder="{{ album_placeholder_svg }}" aria-label="Play from here: {{ track.title }} by {{ track.artist_names }} ({{ album.title }}), Track ID {{ track.id }}{% match track.disc_number %}{% when Some with (disc) %}, Disc {{ disc }}{% when None %}{% endmatch %}{% match track.track_number %}{% when Some with (number) %}, Track number {{ number }}{% when None %}{% endmatch %}">Play from here</button>
             <a href="/tracks/{{ track.id }}" hx-get="/tracks/{{ track.id }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">{{ track.title }}</a>
             <span class="track-meta">
               {% match track.disc_number %}{% when Some with (disc) %}Disc {{ disc }}{% when None %}Disc —{% endmatch %}

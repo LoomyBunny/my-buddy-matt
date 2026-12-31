@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% block title %}{{ metadata.title }}{% endblock %}
 {% block content %}
       <nav class="breadcrumbs" aria-label="Breadcrumb">
         <a href="/artists" hx-get="/artists" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">Artists</a>
@@ -7,95 +8,100 @@
         <span aria-hidden="true">/</span>
         <a href="/albums/{{ track.album_id }}" hx-get="/albums/{{ track.album_id }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">{{ track.album_title }}</a>
         <span aria-hidden="true">/</span>
-        <span>{{ track.title }}</span>
+        <span>{{ metadata.title }}</span>
       </nav>
-      <article class="track-detail">
-        <h2>{{ track.title }}</h2>
+      <article class="track-detail" aria-labelledby="track-page-title">
+        <header class="page-header">
+          <p class="page-kicker">Track</p>
+          <h1 id="track-page-title">{{ metadata.title }}</h1>
+        </header>
+        <dl class="track-summary">
+          <dt>Artists</dt>
+          <dd>
+            {% if metadata.artists_corrected %}
+            {{ metadata.artist_names }}
+            {% else %}
+            {% if artists.is_empty() %}
+            <a href="/artists/{{ track.album_artist_id }}" hx-get="/artists/{{ track.album_artist_id }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">{{ metadata.artist_names }}</a>
+            {% else %}
+            {% for artist in artists %}
+            <a href="/artists/{{ artist.id }}" hx-get="/artists/{{ artist.id }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">{{ artist.name }}</a>{% if !loop.last %}, {% endif %}
+            {% endfor %}
+            {% endif %}
+            {% endif %}
+          </dd>
+          <dt>Album</dt>
+          <dd><a href="/albums/{{ track.album_id }}" hx-get="/albums/{{ track.album_id }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">{{ metadata.album_title }}</a></dd>
+          <dt>Duration</dt>
+          <dd><span data-duration-ms="{{ track.duration_ms }}">{{ duration_display }}</span></dd>
+        </dl>
         {% if available %}
         <p class="track-actions">
-          <button type="button" class="track-play" data-play-track data-track-id="{{ track.id }}" data-track-url="/tracks/{{ track.id }}/audio" data-track-title="{{ track.title }}" data-track-artists="{{ artist_names }}" data-track-album="{{ track.album_title }}" data-track-duration-ms="{{ track.duration_ms }}" data-album-placeholder="{{ album_placeholder_svg }}">Play Track</button>
+          <button type="button" class="track-play button button-primary" data-play-track data-track-id="{{ track.id }}" data-track-url="/tracks/{{ track.id }}/audio" data-track-title="{{ metadata.title }}" data-track-artists="{{ metadata.artist_names }}" data-track-album="{{ metadata.album_title }}" data-track-duration-ms="{{ track.duration_ms }}" data-album-placeholder="{{ album_placeholder_svg }}" aria-label="Play {{ metadata.title }} by {{ metadata.artist_names }}, Track ID {{ track.id }}{% match track.disc_number %}{% when Some with (disc) %}, Disc {{ disc }}{% when None %}{% endmatch %}{% match track.track_number %}{% when Some with (number) %}, Track number {{ number }}{% when None %}{% endmatch %}">Play Track</button>
         </p>
         {% else %}
         <p class="empty-note">No Media Files are currently available for this retained Track.</p>
         {% endif %}
-        <details class="recommendation-feedback">
-          <summary>Recommendation feedback</summary>
-          <p>Likes add a direct affinity boost and boost related Tracks. Negative Track feedback and excluded Artists affect future Mix and Up Next candidates.</p>
-          <form method="post" action="/feedback" hx-post="/feedback" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">
-            <input type="hidden" name="track_id" value="{{ track.id }}">
-            <input type="hidden" name="anchor_track_id" value="{{ track.id }}">
-            <input type="hidden" name="context" value="track:{{ track.id }}">
-            <input type="hidden" name="return_to" value="/tracks/{{ track.id }}">
-            <button type="submit" name="signal" value="like">Like · more like this</button>
-            <button type="submit" name="signal" value="dislike">Dislike · less like this</button>
-            <button type="submit" name="signal" value="not_interested">Not interested</button>
-            <button type="submit" name="signal" value="retract">Clear Track feedback</button>
-          </form>
-          {% if artists.is_empty() %}
-          <form method="post" action="/feedback" hx-post="/feedback" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">
-            <input type="hidden" name="artist_id" value="{{ track.album_artist_id }}">
-            <input type="hidden" name="source_track_id" value="{{ track.id }}">
-            <input type="hidden" name="anchor_track_id" value="{{ track.id }}">
-            <input type="hidden" name="context" value="track:{{ track.id }}">
-            <input type="hidden" name="return_to" value="/tracks/{{ track.id }}">
-            <button type="submit" name="signal" value="exclude_artist">Exclude {{ track.album_artist_name }}</button>
-            <button type="submit" name="signal" value="retract">Allow {{ track.album_artist_name }} again</button>
-          </form>
-          {% else %}
-          {% for artist in artists %}
-          <form method="post" action="/feedback" hx-post="/feedback" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">
-            <input type="hidden" name="artist_id" value="{{ artist.id }}">
-            <input type="hidden" name="source_track_id" value="{{ track.id }}">
-            <input type="hidden" name="anchor_track_id" value="{{ track.id }}">
-            <input type="hidden" name="context" value="track:{{ track.id }}">
-            <input type="hidden" name="return_to" value="/tracks/{{ track.id }}">
-            <button type="submit" name="signal" value="exclude_artist">Exclude {{ artist.name }}</button>
-            <button type="submit" name="signal" value="retract">Allow {{ artist.name }} again</button>
-          </form>
-          {% endfor %}
-          {% endif %}
+        {% include "feedback.html" %}
+        <details class="track-file-details">
+          <summary>Details &amp; file information</summary>
+          <section class="track-effective-metadata" aria-labelledby="effective-metadata-title">
+            <h3 id="effective-metadata-title">Effective Metadata</h3>
+            <dl>
+              <dt>Title</dt>
+              <dd>{{ metadata.title }}</dd>
+              <dt>Artists</dt>
+              <dd>{{ metadata.artist_names }}</dd>
+              <dt>Album</dt>
+              <dd>{{ metadata.album_title }}</dd>
+              <dt>Genres</dt>
+              <dd>{{ metadata.genres }}</dd>
+            </dl>
+          </section>
+          <section class="track-scanner-metadata" aria-labelledby="scanner-metadata-title">
+            <h3 id="scanner-metadata-title">Scanner Metadata and Track Identity</h3>
+            <dl>
+              <dt>Original Title</dt>
+              <dd>{{ track.title }}</dd>
+              <dt>Original Artists</dt>
+              <dd>{{ artist_names }}</dd>
+              <dt>Original Album</dt>
+              <dd>{{ track.album_title }}</dd>
+              <dt>Album Artist</dt>
+              <dd><a href="/artists/{{ track.album_artist_id }}" hx-get="/artists/{{ track.album_artist_id }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">{{ track.album_artist_name }}</a></dd>
+              <dt>Track number</dt>
+              <dd>{% match track.track_number %}{% when Some with (number) %}{{ number }}{% when None %}—{% endmatch %}</dd>
+              <dt>Disc number</dt>
+              <dd>{% match track.disc_number %}{% when Some with (disc) %}{{ disc }}{% when None %}—{% endmatch %}</dd>
+              <dt>Year</dt>
+              <dd>{% match track.year %}{% when Some with (year) %}{{ year }}{% when None %}—{% endmatch %}</dd>
+              <dt>Original Genre</dt>
+              <dd>{% match track.genre %}{% when Some with (genre) %}{{ genre }}{% when None %}—{% endmatch %}</dd>
+              <dt>Track Identity (unchanged)</dt>
+              <dd>{% match track.normalized_identity_key %}{% when Some with (key) %}<code>{{ key }}</code>{% when None %}Not present{% endmatch %}</dd>
+            </dl>
+          </section>
+          <dl class="track-media-files">
+            <dt>Media Files</dt>
+            <dd>
+              {% if media_files.is_empty() %}
+              None available
+              {% else %}
+              <ul class="media-file-list">
+                {% for media_file in media_files %}
+                <li>
+                  <code>{{ media_file.path }}</code>
+                  {% if media_file.preferred %}<span>(Preferred Media File)</span>{% endif %}
+                  <span>{{ media_file.file_size }} bytes</span>
+                  {% match media_file.identity_diagnostic %}
+                  {% when Some with (diagnostic) %}<span class="identity-diagnostic">{{ diagnostic }}</span>{% when None %}{% endmatch %}
+                </li>
+                {% endfor %}
+              </ul>
+              {% endif %}
+            </dd>
+          </dl>
+          <p class="track-correction-link"><a href="/metadata/corrections/{{ track.id }}" hx-get="/metadata/corrections/{{ track.id }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">Review / correct Metadata</a></p>
         </details>
-        <dl>
-          <dt>Title</dt>
-          <dd>{{ track.title }}</dd>
-          <dt>Artists</dt>
-          <dd>
-            {% for artist in artists %}
-            <a href="/artists/{{ artist.id }}" hx-get="/artists/{{ artist.id }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">{{ artist.name }}</a>{% if !loop.last %}, {% endif %}
-            {% endfor %}
-          </dd>
-          <dt>Album</dt>
-          <dd><a href="/albums/{{ track.album_id }}" hx-get="/albums/{{ track.album_id }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">{{ track.album_title }}</a></dd>
-          <dt>Album Artist</dt>
-          <dd><a href="/artists/{{ track.album_artist_id }}" hx-get="/artists/{{ track.album_artist_id }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">{{ track.album_artist_name }}</a></dd>
-          <dt>Track number</dt>
-          <dd>{% match track.track_number %}{% when Some with (number) %}{{ number }}{% when None %}—{% endmatch %}</dd>
-          <dt>Disc number</dt>
-          <dd>{% match track.disc_number %}{% when Some with (disc) %}{{ disc }}{% when None %}—{% endmatch %}</dd>
-          <dt>Year</dt>
-          <dd>{% match track.year %}{% when Some with (year) %}{{ year }}{% when None %}—{% endmatch %}</dd>
-          <dt>Genre</dt>
-          <dd>{% match track.genre %}{% when Some with (genre) %}{{ genre }}{% when None %}—{% endmatch %}</dd>
-          <dt>Duration</dt>
-          <dd><span data-duration-ms="{{ track.duration_ms }}">{{ duration_display }}</span></dd>
-          <dt>Media Files</dt>
-          <dd>
-            {% if media_files.is_empty() %}
-            None available
-            {% else %}
-            <ul class="media-file-list">
-              {% for media_file in media_files %}
-              <li>
-                <code>{{ media_file.path }}</code>
-                {% if media_file.preferred %}<span>(preferred)</span>{% endif %}
-                <span>{{ media_file.file_size }} bytes</span>
-                {% match media_file.identity_diagnostic %}
-                {% when Some with (diagnostic) %}<span class="identity-diagnostic">{{ diagnostic }}</span>{% when None %}{% endmatch %}
-              </li>
-              {% endfor %}
-            </ul>
-            {% endif %}
-          </dd>
-        </dl>
       </article>
 {% endblock %}

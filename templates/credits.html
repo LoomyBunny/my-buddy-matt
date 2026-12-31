@@ -1,7 +1,15 @@
 {% extends "base.html" %}
+{% block title %}Data Credits and licenses{% endblock %}
 {% block content %}
-<section class="credits">
-  <h2>Data Credits and licenses</h2>
+<nav class="breadcrumbs" aria-label="Breadcrumb">
+  <a href="/host-tools" hx-get="/host-tools" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">Host tools</a> /
+  <span>Data Credits</span>
+</nav>
+<section class="credits" aria-labelledby="credits-page-title">
+  <header class="page-header">
+    <p class="page-kicker">Provenance</p>
+    <h1 id="credits-page-title">Data Credits and licenses</h1>
+  </header>
   <p>This persistent page records provenance and license classes for the explicit, one-Album MusicBrainz pilot. MusicBrainz data is contributed by the MusicBrainz community and its contributors.</p>
 
   <h3>Core MusicBrainz data — CC0 1.0</h3>
@@ -21,7 +29,8 @@
   </ul>
 
   <h3>Media Files and images</h3>
-  <p>Picard is an optional external, User-operated tool for writable copies only. The app imports Tags read-only and never retags, renames, or rewrites provided Media Files. No third-party images are cached, hotlinked, or served by this pilot; metadata licenses are not image rights grants.</p>
-  <p>Local playback history and the four existing Mix definitions remain local and unchanged. See <a href="/albums">Albums</a> for per-Album source and modification attribution.</p>
+  <p>Picard is an optional external, User-operated tool for writable copies only. The app imports Tags read-only and never retags, renames, or rewrites provided Media Files. Artwork is read on demand only from conventional image files and embedded pictures already present in the Host's Library; the app does not fetch or hotlink third-party images and does not persist artwork. Local and embedded artwork remains subject to its original rights and provenance, and metadata licenses are not image rights grants.</p>
+  <p>For each candidate Media File, same-directory sidecars are considered before embedded pictures. Album and Track lookup recognizes <code>cover</code>, <code>folder</code>, <code>front</code>, and <code>album</code> images; Artist sidecar lookup tries <code>artist</code> and <code>band</code> before those generic stems. Within embedded pictures, Artist/Lead Artist/Band images receive Artist priority. JPEG, PNG, WebP, GIF, and BMP sidecars are supported. Sidecar responses are limited to 16 MiB, embedded parser input to 16 MiB per candidate file, and one whole request to 64 MiB and five seconds of cooperative work. Missing, unsupported, malformed, or failed images reveal the generated initials placeholder. Resolver identity always uses stored Track/Album/Artist relationships and Preferred Media File paths, never corrected display titles.</p>
+  <p>Local playback history and the four existing Mix definitions remain local and unchanged. See <a href="/albums" hx-get="/albums" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">Albums</a> to choose an Album for source and modification attribution.</p>
 </section>
 {% endblock %}

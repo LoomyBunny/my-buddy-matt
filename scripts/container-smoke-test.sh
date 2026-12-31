@@ -81,10 +81,10 @@ wait_for_scan_completed "$PORT_1"
 
 DASHBOARD="$(curl -fsS "http://127.0.0.1:$PORT_1/")"
 grep -q 'class="dashboard"' <<< "$DASHBOARD"
-grep -q "Recent Sessions" <<< "$DASHBOARD"
+grep -q "Continue listening" <<< "$DASHBOARD"
 grep -q "Daily Mixes" <<< "$DASHBOARD"
-grep -q "Random Artists" <<< "$DASHBOARD"
-grep -q 'class="sidebar-nav"' <<< "$DASHBOARD"
+grep -q 'class="dashboard-section dashboard-search"' <<< "$DASHBOARD"
+grep -q 'class="sidebar-nav host-tools-nav"' <<< "$DASHBOARD"
 grep -q 'id="player-thumbnail"' <<< "$DASHBOARD"
 if grep -q "Your Library is empty" <<< "$DASHBOARD"; then
   echo "dashboard should be distinct from the Library page" >&2

@@ -672,7 +672,7 @@ try {
     htmx.ajax("GET", ${JSON.stringify(`/tracks/${a2}`)}, { target: "#content", swap: "outerHTML" });
     return true;
   `);
-  await waitForScript(`return document.querySelector(".track-detail h2")?.textContent === "Album A Two";`, "HTMX newer Track navigation");
+  await waitForScript(`return document.querySelector(".track-detail h1")?.textContent === "Album A Two";`, "HTMX newer Track navigation");
   await clickImmediately(`.track-detail [data-play-track]`, a2, "newer Track");
   state = await waitForPlaying("newer Track playback");
   await pausePlayback();
@@ -766,20 +766,20 @@ try {
 
   // Candidate Track: prepared candidates are used and Candidate saving remains
   // independent of Queue construction and Full Listens.
-  await navigate("/mixes");
+  await navigate("/mixes?candidate=discovery#mix-candidate-discovery");
   await waitForScript(
-    `return Boolean(document.querySelector('[data-mix-kind="discovery"] [data-play-track]'));`,
-    "Mix Candidates",
+    `return Boolean(document.querySelector('[data-selected-mix-kind="discovery"] [data-play-track]'));`,
+    "selected Discovery Candidate",
   );
   const candidateIds = await execute(`
-    return Array.from(document.querySelectorAll('[data-mix-kind="discovery"] [data-play-track]'))
+    return Array.from(document.querySelectorAll('[data-selected-mix-kind="discovery"] [data-play-track]'))
       .map((button) => Number(button.getAttribute("data-track-id")));
   `);
   assert.ok(candidateIds.length > 0);
   const candidateId = candidateIds[0];
   const candidateExpected = await preparedQueue(candidateId);
   await clickImmediately(
-    `[data-mix-kind="discovery"] [data-play-track][data-track-id="${candidateId}"]`,
+    `[data-selected-mix-kind="discovery"] [data-play-track][data-track-id="${candidateId}"]`,
     candidateId,
     "Candidate Track",
   );

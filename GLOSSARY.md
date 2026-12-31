@@ -121,7 +121,7 @@ A **Full Listen** attributed to a **Mix** when its **Track** belongs to that Mix
 _Avoid_: Mix view, global Track-play derivation
 
 **Recent**:
-The **User**-facing history of **Playback Sessions** containing at least one **Full Listen**, ordered by each Session's latest Full Listen and grouped under the original manual selection.
+The **User**-facing listening history of earned **Full Listens**. The default flat view orders individual Full Listens by crossing time descending and Full Listen ID descending, with Track/Artist/listening context; multiple Full Listens from one **Playback Session** therefore appear as separate entries. The optional Session-grouped view (`?view=sessions`) instead orders Sessions by their latest Full Listen and groups their qualifying Tracks under the original manual selection. Dashboard **Continue Listening** uses the same flat default. Sessions without Full Listens and Track Skips are absent from both views.
 _Avoid_: Recent Plays, Play Event history
 
 **Mix Candidate**:

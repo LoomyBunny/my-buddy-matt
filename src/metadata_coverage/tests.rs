@@ -450,6 +450,29 @@ async fn realistic_coverage_uses_current_states_and_relevant_user() {
         assert_eq!(filtered.details.total_matching, expected, "{issue:?}");
     }
 
+    let summary = load_report_with_details(pool, fixture.host_id, Issue::All, None, false)
+        .await
+        .unwrap();
+    assert!(!summary.details_requested);
+    assert!(summary.details.rows.is_empty());
+    assert_eq!(
+        summary.details.total_matching,
+        report.details.total_matching
+    );
+    assert_eq!(summary.review_issues.len(), 8);
+    let summary_html = MetadataTemplate {
+        host_name: "Host",
+        htmx: false,
+        report: summary,
+    }
+    .render()
+    .unwrap();
+    assert!(summary_html.contains("class=\"metadata-review-list\""));
+    assert!(summary_html.contains(">Review</a>"));
+    assert!(!summary_html.contains("<table"));
+    assert!(!summary_html.contains("id=\"details\""));
+    assert!(!summary_html.contains("Provenance and conflicts"));
+
     let html = MetadataTemplate {
         host_name: "Host",
         htmx: false,
@@ -492,6 +515,9 @@ async fn realistic_coverage_uses_current_states_and_relevant_user() {
     .0;
     assert!(!fragment.contains("<!doctype html>"));
     assert!(fragment.contains("id=\"content\""));
+    assert!(fragment.contains("class=\"metadata-review-list\""));
+    assert!(!fragment.contains("<table"));
+    assert!(!fragment.contains("id=\"details\""));
 
     let error = page(
         Extension(pool.clone()),
@@ -526,7 +552,7 @@ async fn empty_library_uses_not_applicable_percentages() {
     }
     .render()
     .unwrap();
-    assert!(html.contains("No available logical Tracks"));
+    assert!(html.contains("No playable Tracks"));
     assert!(html.contains("not applicable rather than 0% quality"));
 }
 

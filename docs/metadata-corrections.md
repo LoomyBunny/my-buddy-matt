@@ -48,7 +48,7 @@ value (including case-only changes), or operation for an existing current
 correction is rejected with a conflict unless `supersede = true`; the new row
 then points to the previous row.
 Original scanner conflicts do not require supersession and are never deleted.
-History is visible on the correction page (newest 100 rows).
+History is available in the correction page's disclosed history section (newest 100 rows).
 
 `idempotency_key` is unique per User. Retrying the same canonical payload
 returns the original row without a second write or ranking invalidation;
@@ -109,8 +109,12 @@ The public policy API is in `src/metadata_coverage/corrections.rs`:
 ### Routes and navigation
 
 The guarded correction routes are integrated at `/metadata/corrections/:track_id`.
-The coverage template links to them, and the existing `/metadata` navigation is
-sufficient; no additional shared navigation change is required. POSTs require
+The coverage template links to them. Metadata and Credits live under the secondary
+`/host-tools` destination rather than equal-weight primary navigation; see
+`host-tools-ui.md`. A bare `/metadata` request is a concise issue summary, while an
+`issue` or `after` query explicitly reveals the bounded detail tables. Correction
+original/effective values, raw observations, forms, and history use native progressive
+disclosure without changing the write contract. POSTs require
 `Sec-Fetch-Site: same-origin`, matching Origin/Host, and the Instance's
 expected-authority guard. HTMX validation/conflict responses return a rendered
 fragment with status 200 so the error is visible; non-HTMX clients retain the
