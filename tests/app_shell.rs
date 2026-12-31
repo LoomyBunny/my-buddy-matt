@@ -60,7 +60,6 @@ async fn app_database(data_dir: &Path) -> sqlx::SqlitePool {
 struct TestApp {
     child: Option<Child>,
     port: u16,
-    log_path: PathBuf,
 }
 
 impl TestApp {
@@ -70,21 +69,13 @@ impl TestApp {
 
     fn start_with_env(data_dir: &Path, music_dir: &Path, envs: &[(&str, &str)]) -> Self {
         let port = free_port();
-        // [DEBUG-flake] Capture server output beside the fixture database. Drop
-        // prints it only when the test panics, keeping passing CI runs quiet.
-        let log_path = data_dir.join(format!("server-{port}.log"));
-        let log_file = fs::File::create(&log_path).unwrap();
-        (&log_file)
-            .write_all(format!("DATA_DIR={data_dir:?} MUSIC_DIR={music_dir:?}\n").as_bytes())
-            .unwrap();
-        let log_file_err = log_file.try_clone().unwrap();
         let mut command = Command::new(BIN);
         command
             .env("DATA_DIR", data_dir)
             .env("MUSIC_DIR", music_dir)
             .env("PORT", port.to_string())
-            .stdout(Stdio::from(log_file))
-            .stderr(Stdio::from(log_file_err));
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit());
         for (key, value) in envs {
             command.env(key, value);
         }
@@ -93,7 +84,6 @@ impl TestApp {
         let app = Self {
             child: Some(child),
             port,
-            log_path,
         };
         app.wait_until_ready();
         app
@@ -136,6 +126,15 @@ impl TestApp {
 
     fn wait_until_scan_completed(&self) {
         self.wait_until_scan_state("completed");
+    }
+
+    /// Mix generation fences on both the filesystem scan and the derived Up Next
+    /// preparation state. Wait for both before exercising /mixes, but do not
+    /// change wait_until_scan_completed: other tests intentionally inspect the
+    /// interval between those two phases.
+    fn wait_until_mixes_ready(&self) {
+        self.wait_until_scan_completed();
+        self.wait_until_up_next_completed();
     }
 
     fn wait_until_library_text(&self, text: &str, present: bool) -> String {
@@ -294,15 +293,6 @@ impl Drop for TestApp {
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();
-        }
-        // [DEBUG-flake] Surface the failing server's actual error in CI output.
-        if std::thread::panicking()
-            && let Ok(log) = fs::read_to_string(&self.log_path)
-        {
-            eprintln!(
-                "\n----- server log: {} -----\n{log}",
-                self.log_path.display()
-            );
         }
     }
 }
@@ -1957,7 +1947,7 @@ async fn recent_session_preserves_album_start_when_starting_track_is_skipped() {
         Some("Jazz"),
     );
     let app = TestApp::start(&fixture.data_dir, &fixture.music_dir);
-    app.wait_until_scan_completed();
+    app.wait_until_mixes_ready();
     let pool = app_database(&fixture.data_dir).await;
     let first_id = track_id_by_title(&pool, "First Song").await;
     let second_id = track_id_by_title(&pool, "Second Song").await;
@@ -2217,7 +2207,7 @@ fn manual_rescan_htmx_returns_updated_library_fragment() {
 fn player_volume_controls_are_available_before_selection_and_outside_htmx_swaps() {
     let fixture = TestFixture::new();
     let app = TestApp::start(&fixture.data_dir, &fixture.music_dir);
-    app.wait_until_scan_completed();
+    app.wait_until_mixes_ready();
 
     let page = app.get("/");
     assert_eq!(page.status, 200);
@@ -2878,7 +2868,7 @@ async fn mixes_page_renders_four_candidates_and_saves_nothing_before_play() {
     );
 
     let app = TestApp::start(&fixture.data_dir, &fixture.music_dir);
-    app.wait_until_scan_completed();
+    app.wait_until_mixes_ready();
 
     let page = app.get("/mixes");
     assert_eq!(page.status, 200);
@@ -2974,7 +2964,7 @@ async fn mix_candidate_save_is_separate_and_mix_plays_are_session_scoped() {
     );
 
     let app = TestApp::start(&fixture.data_dir, &fixture.music_dir);
-    app.wait_until_scan_completed();
+    app.wait_until_mixes_ready();
     let page = app.get("/mixes");
     assert_eq!(page.status, 200);
     let generation_key = mix_generation_key(&page.body, "discovery");
@@ -3101,7 +3091,7 @@ async fn mix_candidate_save_is_separate_and_mix_plays_are_session_scoped() {
     );
     let rescan = http_request(app.port, "POST", "/rescan", &[], None).unwrap();
     assert_eq!(rescan.status, 303);
-    app.wait_until_scan_completed();
+    app.wait_until_mixes_ready();
     let gamma_id = track_id_by_title(&pool, "Gamma Song").await;
     let outside_member_save = http_post_json(
         app.port,
@@ -3316,7 +3306,7 @@ async fn mix_eligibility_windows_respect_full_listen_timestamps() {
     }
 
     let app = TestApp::start(&fixture.data_dir, &fixture.music_dir);
-    app.wait_until_scan_completed();
+    app.wait_until_mixes_ready();
 
     let pool = app_database(&fixture.data_dir).await;
     let user_id = host_user_id(&pool).await;
@@ -3388,7 +3378,7 @@ async fn mix_fill_behavior_pads_short_eligible_pools_with_available_tracks() {
     }
 
     let app = TestApp::start_with_env(&fixture.data_dir, &fixture.music_dir, &[("MIX_SIZE", "4")]);
-    app.wait_until_scan_completed();
+    app.wait_until_mixes_ready();
 
     let pool = app_database(&fixture.data_dir).await;
     let user_id = host_user_id(&pool).await;
@@ -3440,7 +3430,7 @@ async fn mixes_genre_off_comparison_still_renders_all_four_candidates() {
     );
 
     let app = TestApp::start(&fixture.data_dir, &fixture.music_dir);
-    app.wait_until_scan_completed();
+    app.wait_until_mixes_ready();
 
     let with_genre = app.get("/mixes");
     assert_eq!(with_genre.status, 200);
@@ -3834,7 +3824,7 @@ async fn mix_selector_ignores_enrichment_from_non_preferred_source() {
     );
 
     let app = TestApp::start(&fixture.data_dir, &fixture.music_dir);
-    app.wait_until_scan_completed();
+    app.wait_until_mixes_ready();
 
     let pool = app_database(&fixture.data_dir).await;
     let track_id = track_id_by_title(&pool, "Sonic Song").await;
@@ -3998,7 +3988,7 @@ fn artist_grid_and_headers_render_deterministic_placeholders_and_player_metadata
     }
 
     let app = TestApp::start(&fixture.data_dir, &fixture.music_dir);
-    app.wait_until_scan_completed();
+    app.wait_until_mixes_ready();
 
     let first_dashboard = app.get("/");
     let second_dashboard = app.get("/");
@@ -4098,7 +4088,7 @@ async fn dashboard_recent_preview_is_limited_to_five_sessions() {
         );
     }
     let app = TestApp::start(&fixture.data_dir, &fixture.music_dir);
-    app.wait_until_scan_completed();
+    app.wait_until_mixes_ready();
     let pool = app_database(&fixture.data_dir).await;
     let track_id = track_id_by_title(&pool, "Track").await;
     let other_id = track_id_by_title(&pool, "Other Track").await;

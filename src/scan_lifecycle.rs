@@ -39,7 +39,6 @@ async fn finish_derived_data(
 ) {
     // Scan completion is a Metadata boundary only. It never marks sonic
     // Enrichment clean and never opts a User into audio analysis.
-    tracing::info!("[DEBUG-flake] derived-data preparation started worker_token={worker_token}");
     if succeeded {
         if let Err(error) = up_next::process_after_scan(pool, weights, options, worker_token).await
         {
@@ -50,7 +49,6 @@ async fn finish_derived_data(
     {
         tracing::error!(%error, "failed to fence prepared Up Next data after scan failure");
     }
-    tracing::info!("[DEBUG-flake] derived-data preparation finished worker_token={worker_token}");
 }
 
 /// Run one local Library scan and, only after it commits successfully, prepare
@@ -166,10 +164,7 @@ impl ScanScheduler {
     }
 
     async fn request_now(&self) -> Result<bool> {
-        // [DEBUG-flake] temporary scan-trigger tracing
-        tracing::info!("[DEBUG-flake] request_now called");
         if !self.coordinator.request() {
-            tracing::info!("[DEBUG-flake] request_now coalesced into pending follow-up");
             return Ok(false);
         }
         let worker_token = match begin_scan(&self.pool).await {
@@ -341,11 +336,6 @@ pub async fn watch_library(
                         }
                         WatchState::Library => {
                             if is_library_change(&event) {
-                                tracing::info!(
-                                    "[DEBUG-flake] watcher requested scan kind={:?} paths={:?}",
-                                    event.kind,
-                                    event.paths
-                                );
                                 scheduler.request_background();
                             }
                         }
