@@ -327,17 +327,23 @@ async fn load_artists(
     requested_page: usize,
 ) -> Result<RawPage<ArtistMatch>, sqlx::Error> {
     let total = sqlx::query_scalar::<_, i64>(
-        "WITH search(q) AS (SELECT ?) \
-         SELECT COUNT(*) FROM artists ar CROSS JOIN search \
-         WHERE (search.q = '' OR instr(lower(ar.name), lower(search.q)) > 0) AND ( \
-           EXISTS ( \
-             SELECT 1 FROM albums a JOIN tracks t ON t.album_id = a.id \
-             WHERE a.album_artist_id = ar.id AND t.preferred_media_file_id IS NOT NULL \
-           ) OR EXISTS ( \
-             SELECT 1 FROM track_artists ta JOIN tracks t ON t.id = ta.track_id \
-             WHERE ta.artist_id = ar.id AND t.preferred_media_file_id IS NOT NULL \
-           ) \
-         )",
+        "WITH search(q) AS (SELECT ?), \
+         artist_tracks AS ( \
+           SELECT a.album_artist_id AS artist_id, t.id AS track_id, t.album_id AS album_id \
+           FROM albums a JOIN tracks t ON t.album_id = a.id \
+           WHERE t.preferred_media_file_id IS NOT NULL \
+           UNION \
+           SELECT ta.artist_id, t.id, t.album_id \
+           FROM track_artists ta JOIN tracks t ON t.id = ta.track_id \
+           WHERE t.preferred_media_file_id IS NOT NULL \
+         ), counts AS ( \
+           SELECT artist_id, COUNT(*) AS track_count, \
+             COUNT(DISTINCT album_id) AS album_count \
+           FROM artist_tracks GROUP BY artist_id \
+         ) \
+         SELECT COUNT(*) FROM artists ar JOIN counts c ON c.artist_id = ar.id \
+         CROSS JOIN search \
+         WHERE search.q = '' OR instr(lower(ar.name), lower(search.q)) > 0",
     )
     .bind(query)
     .fetch_one(pool)
@@ -353,18 +359,21 @@ async fn load_artists(
     }
 
     let items = sqlx::query_as::<_, ArtistMatch>(
-        "WITH search(q) AS (SELECT ?) \
-         SELECT ar.id, ar.name, \
-           (SELECT COUNT(DISTINCT t.album_id) FROM tracks t \
-            WHERE t.preferred_media_file_id IS NOT NULL AND ( \
-              EXISTS (SELECT 1 FROM albums a WHERE a.id = t.album_id AND a.album_artist_id = ar.id) \
-              OR EXISTS (SELECT 1 FROM track_artists ta WHERE ta.track_id = t.id AND ta.artist_id = ar.id) \
-            )) AS album_count, \
-           (SELECT COUNT(*) FROM tracks t \
-            WHERE t.preferred_media_file_id IS NOT NULL AND ( \
-              EXISTS (SELECT 1 FROM albums a WHERE a.id = t.album_id AND a.album_artist_id = ar.id) \
-              OR EXISTS (SELECT 1 FROM track_artists ta WHERE ta.track_id = t.id AND ta.artist_id = ar.id) \
-            )) AS track_count, \
+        "WITH search(q) AS (SELECT ?), \
+         artist_tracks AS ( \
+           SELECT a.album_artist_id AS artist_id, t.id AS track_id, t.album_id AS album_id \
+           FROM albums a JOIN tracks t ON t.album_id = a.id \
+           WHERE t.preferred_media_file_id IS NOT NULL \
+           UNION \
+           SELECT ta.artist_id, t.id, t.album_id \
+           FROM track_artists ta JOIN tracks t ON t.id = ta.track_id \
+           WHERE t.preferred_media_file_id IS NOT NULL \
+         ), counts AS ( \
+           SELECT artist_id, COUNT(*) AS track_count, \
+             COUNT(DISTINCT album_id) AS album_count \
+           FROM artist_tracks GROUP BY artist_id \
+         ) \
+         SELECT ar.id, ar.name, c.album_count, c.track_count, \
            CASE \
              WHEN search.q = '' THEN 3 \
              WHEN lower(ar.name) = lower(search.q) THEN 0 \
@@ -375,16 +384,8 @@ async fn load_artists(
              WHEN lower(ar.name) = lower(search.q) THEN 0 \
              WHEN substr(lower(ar.name), 1, length(search.q)) = lower(search.q) THEN 1 \
              ELSE 2 END AS direct_relevance \
-         FROM artists ar CROSS JOIN search \
-         WHERE (search.q = '' OR instr(lower(ar.name), lower(search.q)) > 0) AND ( \
-           EXISTS ( \
-             SELECT 1 FROM albums a JOIN tracks t ON t.album_id = a.id \
-             WHERE a.album_artist_id = ar.id AND t.preferred_media_file_id IS NOT NULL \
-           ) OR EXISTS ( \
-             SELECT 1 FROM track_artists ta JOIN tracks t ON t.id = ta.track_id \
-             WHERE ta.artist_id = ar.id AND t.preferred_media_file_id IS NOT NULL \
-           ) \
-         ) \
+         FROM artists ar JOIN counts c ON c.artist_id = ar.id CROSS JOIN search \
+         WHERE search.q = '' OR instr(lower(ar.name), lower(search.q)) > 0 \
          ORDER BY direct_relevance, relevance, lower(ar.name), ar.name, ar.id \
          LIMIT ? OFFSET ?",
     )
