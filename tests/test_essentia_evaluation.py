@@ -1545,6 +1545,44 @@ class EssentiaEvaluationTests(unittest.TestCase):
         self.assertEqual(counts["summary_spectral_centroid"], 5)
         self.assertEqual(counts["music_extractor_summary_fully_comparable"], 1)
 
+    def test_zero_valued_summary_scalars_are_present_and_comparable(self):
+        summary = json.dumps(
+            {
+                "lowlevel": {
+                    "mfcc": {"mean": [0.0, 0.0]},
+                    "spectral_centroid": {"mean": 0.0},
+                    "spectral_rolloff": {"mean": 0.0},
+                },
+                "tonal": {"hpcp": {"mean": [1.0, 0.0]}},
+                "rhythm": {"bpm": 0.0, "danceability": 0.0},
+            }
+        )
+
+        def entry():
+            value = {
+                "mean_embedding": None,
+                "music_extractor_summary_json": summary,
+            }
+            value.update(evaluation.similarity_input_metrics(value, None))
+            return value
+
+        anchor = entry()
+        candidate = entry()
+        self.assertTrue(anchor["music_extractor_summary_valid"])
+        self.assertTrue(anchor["summary_subsignals"]["spectral"])
+        self.assertTrue(anchor["summary_subsignals"]["rhythm"])
+        self.assertEqual(anchor["summary_pair_features"]["bpm"], 0.0)
+        self.assertEqual(anchor["summary_pair_features"]["danceability"], 0.0)
+        counts = evaluation.similarity_pair_counts(anchor, [candidate])
+        for field in (
+            "summary_spectral_centroid",
+            "summary_spectral_rolloff",
+            "summary_bpm",
+            "summary_danceability",
+            "music_extractor_summary_fully_comparable",
+        ):
+            self.assertEqual(counts[field], 1, field)
+
 
 if __name__ == "__main__":
     unittest.main()

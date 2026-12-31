@@ -298,7 +298,9 @@ the source backup, and an old-image rollback start checked against that source
 API—not against the upgraded candidate. It writes `report.json` and
 machine-readable comparison reports under its unique work directory. A real
 large-DB pass must be reported from that evidence; a fixture pass is not a
-substitute.
+substitute. Persistence-only drills set `ENRICHMENT_ENABLED=0` by default so
+they neither require the Essentia runtime nor start unintended inference; any
+override requires a separately reviewed runtime mount and inference approval.
 
 ## 4. Direct development deployment (standard procedure)
 
@@ -316,12 +318,16 @@ substitute.
    ```
 
 4. Start the candidate with the same named volume, environment, port, and
-   read-only Music mount (adjust only the intended container name and paths):
+   read-only Music and Essentia runtime mounts (adjust only the intended
+   container name and paths). Enrichment is enabled by default; for an
+   explicitly approved app-only deployment, omit the runtime mount and add
+   `-e ENRICHMENT_ENABLED=0` instead of allowing a missing-runtime failure:
 
    ```bash
    docker run -d --pull=never --name my-buddy-matt-candidate \
      -p 127.0.0.1:8080:8080 \
      -v /path/to/music:/music:ro \
+     -v /path/to/essentia-runtime:/opt/essentia:ro \
      -v "$VOLUME":/data \
      "$NEW_IMAGE"
    ```

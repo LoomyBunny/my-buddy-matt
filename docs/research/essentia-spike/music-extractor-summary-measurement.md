@@ -28,11 +28,19 @@ Compact JSON here means Python 3 `json.dumps` with UTF-8, sorted keys, no ASCII-
 
 The frames output was measured to demonstrate why it must not be persisted; it is **not** included in the repository or imported by the app. The summary contains the required `lowlevel.mfcc.mean`, `lowlevel.spectral_centroid.mean`, `tonal.hpcp.mean`, `rhythm.bpm`, and `rhythm.danceability` paths and remains below the **204,800-byte (200 KiB)** application and database limit.
 
+## Persistent-footprint audit correction
+
+Parent #33's original approximately 6.2 GB summary estimate corresponds to one compact copy per Track. The current design also retains the complete indented sidecar under `/data/enrichment/output` for resume and provenance, while the importer stores compact summary JSON in SQLite. **If the measured fixture sizes were applied uniformly to every Track**, those two summary copies would give this scenario estimate:
+
+`59,931 × (106,139 + 154,336) = 15,610,527,225 bytes` — approximately **15.61 GB decimal** across 59,931 Tracks.
+
+This is a fixture-based scenario, **not a measured Library minimum or total**. One 4.5-minute Track does not establish every Track's descriptor count or serialized size, and Python and Rust compact bytes are not assumed identical. The scenario also excludes the mean embedding and its sidecar JSON, all other sidecar content, SQLite overhead, and retained old-source sidecars. New imports avoid a second raw embedding copy in SQL `provenance_json` by retaining only its BLOB byte count and SHA-256; the resumable sidecar still contains the original Enrichment payload. The historical approval below records the original estimate, not approval of this scenario. Any future whole-Library Enrichment run requires separate explicit maintainer review of measured persistent-data requirements; none is authorized here.
+
 ## Approved ABBA Enrichment wall-time measurement
 
 A maintainer explicitly approved one local, single-track A/B measurement. The run used the existing pinned models and runtime, CPU only (`CUDA_VISIBLE_DEVICES=''`), read-only source audio, no live database, no network, and disposable outputs under `/tmp/opencode`. It did not perform a whole-Library run. The 120-second cap was not reached; total driver wall time was **65.168851 seconds**.
 
-**Long-check gate:** the maintainer explicitly approved this single-track ABBA run and its 120-second cap. The separate large, direct data-impact rationale is parent issue #33's estimate of about **6.2 GB additional summary storage across 59,931 Tracks** (about 7.2 GB total new data). This check directly measures the per-Track summary bytes and CPU wall time driving that proposed persistent-data cost; it is not indirect or duplicative coverage. The check itself remained limited to one read-only Media File and disposable outputs.
+**Historical long-check gate:** the maintainer explicitly approved this single-track ABBA run and its 120-second cap. The separate large, direct data-impact rationale recorded at the time was parent issue #33's estimate of about **6.2 GB additional summary storage across 59,931 Tracks** (about 7.2 GB total new data). The audit correction above supersedes that storage estimate; it does not retroactively change the historical evidence or authorize a larger run. This check directly measured the per-Track summary bytes and CPU wall time and remained limited to one read-only Media File and disposable outputs.
 
 The order was **v2 → v3 → v3 → v2** (ABBA) to reduce warm-cache and order bias. Enrichment wall time excludes process initialization; initialization and driver wall time are recorded separately. The source SHA-256 was identical before and after every run. Full machine-readable evidence is in [`music-extractor-abba-report.json`](music-extractor-abba-report.json).
 

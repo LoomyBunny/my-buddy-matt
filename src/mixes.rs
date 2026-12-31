@@ -1104,6 +1104,7 @@ fn is_eligible(row: &CandidateRow, kind: MixKind) -> bool {
 /// Load additional available tracks to fill a Mix when eligible tracks
 /// don't cover MIX_SIZE. Excludes already-selected track IDs. Ordered
 /// deterministically by track ID so genre-on/off comparisons are stable.
+#[allow(clippy::too_many_arguments)]
 async fn load_fill_rows(
     pool: &SqlitePool,
     user_id: i64,
@@ -1271,9 +1272,8 @@ fn parse_summary_features(json: Option<&str>) -> SummaryFeatures {
         Some(current)
     };
 
-    let get_f64 = |path: &[&str]| -> Option<f64> {
-        get_path(path)?.as_f64().filter(|v| v.is_finite())
-    };
+    let get_f64 =
+        |path: &[&str]| -> Option<f64> { get_path(path)?.as_f64().filter(|v| v.is_finite()) };
 
     let get_f64_vec = |path: &[&str]| -> Option<Vec<f64>> {
         let arr = get_path(path)?.as_array()?;
@@ -1916,8 +1916,8 @@ fn summary_similarity_score(
 
     let mut score = 0.0;
     if weights.mfcc > 0.0 {
-        score += weights.mfcc
-            * mfcc_similarity(left.mfcc_mean.as_deref(), right.mfcc_mean.as_deref());
+        score +=
+            weights.mfcc * mfcc_similarity(left.mfcc_mean.as_deref(), right.mfcc_mean.as_deref());
     }
     if weights.chroma > 0.0 {
         score += weights.chroma
@@ -1997,7 +1997,8 @@ fn anchored_ordering_score(
         with_embedding
     } else {
         with_embedding
-            + weights.summary * summary_similarity_score(previous, candidate, &weights.summary_weights)
+            + weights.summary
+                * summary_similarity_score(previous, candidate, &weights.summary_weights)
     }
 }
 
@@ -3131,7 +3132,10 @@ mod tests {
 
         let high = chroma_similarity(Some(&left), Some(&same));
         let low = chroma_similarity(Some(&left), Some(&orthogonal));
-        assert!(high > 0.99, "identical chroma should score ~1.0, got {high}");
+        assert!(
+            high > 0.99,
+            "identical chroma should score ~1.0, got {high}"
+        );
         assert!(low < 0.6, "orthogonal chroma should score low, got {low}");
     }
 
@@ -3221,8 +3225,7 @@ mod tests {
         let weights = MixWeights::default();
         let base = 0.5;
         let score = anchored_ordering_score(&left, &right, base, &weights);
-        let expected = base
-            + weights.sonic * transition_score(&left, &right)
+        let expected = base + weights.sonic * transition_score(&left, &right)
             - weights.diversity * diversity_penalty(&left, &right);
         assert_eq!(score, expected);
     }
