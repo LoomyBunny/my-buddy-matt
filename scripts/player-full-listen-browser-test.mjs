@@ -528,6 +528,12 @@ try {
     DATA_DIR: dataDir,
     MUSIC_DIR: musicDir,
     PORT: String(appPort),
+    // Prevent the filesystem watcher from invalidating the Mix cache mid-test.
+    // This suite renames media files to exercise missing-file handling; the
+    // default 250ms debounce would trigger a rescan that stales cached Mix
+    // candidates before the Candidate-save assertions run.
+    SCAN_EVENT_DEBOUNCE_MS: "60000",
+    SCAN_RECONCILE_INTERVAL_SECS: "3600",
   });
   appProcess.stderr.on("data", (chunk) => { appLog += chunk; });
   await waitForHttp(`${appUrl}/healthz`, (response) => response.status === 200, "app readiness");
