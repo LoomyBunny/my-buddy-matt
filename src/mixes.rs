@@ -271,7 +271,7 @@ struct CorrectionCacheKey {
 
 fn scan_retry_error(state: &str) -> MixError {
     MixError::Internal(anyhow::anyhow!(
-        "Library scan is {state}; retry Mixes after it finishes"
+        "Library scan or Up Next preparation is {state}; retry Mixes after they finish"
     ))
 }
 
@@ -342,8 +342,9 @@ async fn load_correction_cache_key(
     user_id: i64,
 ) -> Result<CorrectionCacheKey, MixError> {
     // Pair correction content, revision, and scan generation from one stable
-    // interval. Give short scans a bounded chance to finish; persistent
-    // non-idle scans still fail visibly instead of serving stale candidates.
+    // interval. Give short scans and Up Next preparation a bounded chance to
+    // finish; persistent non-idle ranking inputs still fail visibly instead of
+    // serving stale candidates.
     let mut last_scan_error = None;
     for attempt in 0..MAX_INPUT_ATTEMPTS {
         let scan_before = load_scan_generation(pool).await?;
