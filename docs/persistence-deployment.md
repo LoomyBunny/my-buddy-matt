@@ -147,11 +147,12 @@ non-container binary, use its actual `sha256:<digest>` as the binary ref.
 Migrations are embedded in each binary and applied by SQLx during startup before
 the HTTP listener starts. Do not hand-apply migration files or edit the SQLx
 ledger. Record the pre/post ledgers from the verified manifests; a failed,
-missing, or checksum-mismatched migration stops the gate. This workstream adds
-no migration and requires no manual schema step. The integrated schema currently
-includes 0017/`metadata_corrections`; the Rust tests declare the exact current
-migration and application-table expectations so a future unreviewed schema change
-fails until those expectations are reviewed.
+missing, or checksum-mismatched migration stops the gate. Application updates
+use only reviewed, embedded migrations and require no manual schema step. The
+integrated schema currently includes migrations through 0021 (0018 remains
+reserved); the Rust tests declare the exact current migration and application-table
+expectations so a future unreviewed schema change fails until those expectations
+are reviewed.
 
 **Image-specific evidence:** earlier migration 1–16 large-copy results are not
 approval for the current integrated binary or any later build. Rerun the backup,
@@ -464,9 +465,11 @@ cargo clippy --locked --all-targets -- -D warnings
 The Rust tests build a real migration-0015 DB with every old application table
 populated, upgrade through every current migration, and compare every existing
 row plus the old ledger prefix. Only reviewed new tables and ledger rows are
-allowed, plus migration 0020's reviewed nullable `track_enrichment.mean_embedding`
-column; that upgrade must preserve every older value and initialize the new
-column to NULL. They then seed feedback and populated per-User Metadata Corrections and
+allowed, plus migrations 0020/0021's reviewed nullable
+`track_enrichment.mean_embedding` and `track_enrichment.music_extractor_summary_json`
+columns; that upgrade must preserve every older value and initialize both new
+columns to NULL. Migration 0021 also checks summary JSON validity and its
+204,800-byte limit without rebuilding the table. They then seed feedback and populated per-User Metadata Corrections and
 prove repeated runs and close/reopen are idempotent. Another test populates every
 current table and repeats the current migrator. Explicit current migration/table
 expectations make a future unreviewed schema change fail. Snapshots include SQL

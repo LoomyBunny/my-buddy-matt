@@ -7,10 +7,10 @@ use tempfile::tempdir;
 
 /// Reviewed migration ledger. Version 18 is deliberately absent: that number
 /// is reserved for the enrichment-queue workstream (HANDOFF.md workstream H).
-/// 0019 is the reviewed anchor-aware Up Next migration (#31), and 0020 adds
-/// the optional mean embedding (#34).
+/// 0019 is the reviewed anchor-aware Up Next migration (#31), 0020 adds the
+/// optional mean embedding (#34), and 0021 adds MusicExtractor summaries (#35).
 const EXPECTED_MIGRATION_VERSIONS: &[i64] = &[
-    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 19, 20,
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 19, 20, 21,
 ];
 const CURRENT_APPLICATION_TABLES: &[&str] = &[
     "albums",
@@ -205,6 +205,13 @@ fn assert_current_schema_sql(snapshot: &Snapshot) {
         "track_enrichment",
         "track_enrichment",
         "mean_embedding BLOB CHECK (mean_embedding IS NULL OR length(mean_embedding) = 5120)",
+    );
+    assert_schema_fragment(
+        snapshot,
+        "table",
+        "track_enrichment",
+        "track_enrichment",
+        "music_extractor_summary_json TEXT CHECK (music_extractor_summary_json IS NULL OR (json_valid(music_extractor_summary_json) AND length(CAST(music_extractor_summary_json AS BLOB)) <= 204800))",
     );
     // Reviewed anchor-aware Up Next objects (#31, migration 0019).
     for (name, fragment) in [
@@ -535,17 +542,30 @@ async fn upgrade_0015_to_current_preserves_all_existing_rows_then_is_idempotent(
             panic!("existing schema object disappeared during upgrade: {key:?}")
         });
         if key.1 == "track_enrichment" && key.0 == "table" {
-            // Migration 0020 is the sole reviewed change to an existing table:
-            // one nullable column appended without altering any older column.
+            // Migrations 0020/0021 are the sole reviewed changes to an existing
+            // table: nullable columns appended without altering older columns.
             let old_sql = schema_sql(row);
             // SQLite formats ADD COLUMN with a newline before the comma;
             // normalize that formatting only for this reviewed comparison.
             let upgraded_sql = schema_sql(upgraded_row).replace(" ,", ",");
             assert_eq!(upgraded_sql.matches("mean_embedding BLOB").count(), 1);
             assert_eq!(
-                upgraded_sql.replace(", mean_embedding BLOB CHECK (mean_embedding IS NULL OR length(mean_embedding) = 5120)", ""),
-                old_sql,
-                "migration 0020 changed more than the reviewed mean_embedding column"
+                upgraded_sql
+                    .matches("music_extractor_summary_json TEXT")
+                    .count(),
+                1
+            );
+            let without_mean = upgraded_sql.replace(
+                ", mean_embedding BLOB CHECK (mean_embedding IS NULL OR length(mean_embedding) = 5120)",
+                "",
+            );
+            let without_reviewed_additions = without_mean.replace(
+                ", music_extractor_summary_json TEXT CHECK (music_extractor_summary_json IS NULL OR (json_valid(music_extractor_summary_json) AND length(CAST(music_extractor_summary_json AS BLOB)) <= 204800))",
+                "",
+            );
+            assert_eq!(
+                without_reviewed_additions, old_sql,
+                "migrations 0020/0021 changed more than their reviewed nullable columns"
             );
         } else {
             assert_eq!(
@@ -582,12 +602,17 @@ async fn upgrade_0015_to_current_preserves_all_existing_rows_then_is_idempotent(
                 assert_eq!(
                     &upgraded_row[..old_row.len()],
                     old_row.as_slice(),
-                    "migration 0020 changed a pre-existing track_enrichment value"
+                    "migrations 0020/0021 changed a pre-existing track_enrichment value"
                 );
                 assert_eq!(
                     &upgraded_row[old_row.len()..],
-                    &["null".to_string(), "NULL".to_string()],
-                    "existing enrichment must gain a NULL mean_embedding"
+                    &[
+                        "null".to_string(),
+                        "NULL".to_string(),
+                        "null".to_string(),
+                        "NULL".to_string()
+                    ],
+                    "existing enrichment must gain NULL mean_embedding and summary values"
                 );
             }
         } else {
@@ -614,8 +639,8 @@ async fn upgrade_0015_to_current_preserves_all_existing_rows_then_is_idempotent(
     }
     let before_ledger = &before.tables["_sqlx_migrations"];
     let upgraded_ledger = &upgraded.tables["_sqlx_migrations"];
-    // 0016, 0017, 0019, and 0020 follow the 0015 baseline; 0018 remains reserved.
-    assert_eq!(upgraded_ledger.len(), before_ledger.len() + 4);
+    // 0016, 0017, 0019, 0020, and 0021 follow the 0015 baseline; 0018 remains reserved.
+    assert_eq!(upgraded_ledger.len(), before_ledger.len() + 5);
     assert_eq!(
         &upgraded_ledger[..before_ledger.len()],
         before_ledger.as_slice(),
@@ -654,4 +679,74 @@ async fn current_schema_expectations_reject_a_missing_correction_index() {
         .unwrap();
     let snapshot = snapshot(&pool).await;
     assert_current_schema(&pool, &snapshot).await;
+}
+
+#[tokio::test]
+async fn migration_0021_enforces_summary_json_and_size_and_preserves_legacy_null() {
+    let temporary = tempdir().unwrap();
+    let pool = connect(&temporary.path().join("app.db")).await;
+    sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+    sqlx::raw_sql(
+        r#"
+        INSERT INTO artists (id, name) VALUES (1, 'Summary Artist');
+        INSERT INTO albums (id, title, album_artist_id)
+        VALUES (1, 'Summary Album', 1);
+        INSERT INTO tracks (
+            id, title, album_id, duration_ms, normalized_identity_key
+        ) VALUES (1, 'Summary Track', 1, 1000, 'summary-track');
+        INSERT INTO track_enrichment (
+            track_id, analyzer_name, analyzer_version, source_sha256
+        ) VALUES (1, 'essentia', 'legacy', 'abc123');
+        "#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let legacy = sqlx::query_scalar::<_, Option<String>>(
+        "SELECT music_extractor_summary_json FROM track_enrichment WHERE track_id = 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(legacy, None);
+
+    let valid = r#"{"lowlevel":{"mfcc":{"mean":[0.25]},"spectral_centroid":{"mean":1400.0}},"tonal":{"hpcp":{"mean":[0.1]}},"rhythm":{"bpm":120.0,"danceability":0.75}}"#;
+    sqlx::query("UPDATE track_enrichment SET music_extractor_summary_json = ? WHERE track_id = 1")
+        .bind(valid)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let stored = sqlx::query_scalar::<_, String>(
+        "SELECT music_extractor_summary_json FROM track_enrichment WHERE track_id = 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(stored, valid);
+    let bpm = sqlx::query_scalar::<_, f64>(
+        "SELECT json_extract(music_extractor_summary_json, '$.rhythm.bpm') \
+         FROM track_enrichment WHERE track_id = 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(bpm, 120.0);
+
+    for invalid in [
+        "not-json".to_string(),
+        format!("\"{}\"", "x".repeat(204800)),
+    ] {
+        let error = sqlx::query(
+            "UPDATE track_enrichment SET music_extractor_summary_json = ? WHERE track_id = 1",
+        )
+        .bind(invalid)
+        .execute(&pool)
+        .await
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("CHECK constraint failed"),
+            "unexpected constraint error: {error}"
+        );
+    }
 }

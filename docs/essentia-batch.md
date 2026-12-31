@@ -56,7 +56,7 @@ python3.12 -m venv "$SETUP_ROOT/venv"
   'PyYAML==6.0.2' \
   'six==1.17.0'
 "$SETUP_ROOT/venv/bin/python" -c \
-  'import essentia; from essentia.standard import TensorflowPredict2D, TensorflowPredictEffnetDiscogs; print(essentia.__version__)'
+  'import essentia; from essentia.standard import MusicExtractor, TensorflowPredict2D, TensorflowPredictEffnetDiscogs; print(essentia.__version__)'
 ```
 
 Download exactly the two model graphs and their two metadata files as a separate explicit action:
@@ -195,6 +195,29 @@ For explicit Tracks, use the same `--track-id` arguments as above. A sidecar ana
 
 The actual `sidecar` contains the complete contract, all 87 scores, source SHA-256/duration, analyzer/runtime versions, both model names/versions/URLs/hashes, and the 1280-value `mean_embedding` arithmetic mean over embedding timestamps. The API independently rechecks the Preferred Media File and source hash and enforces its model allowlist. A successful import returns HTTP 201. The app upserts one active enrichment row per Track and stores the mean embedding as a 5120-byte little-endian float32 BLOB in `track_enrichment.mean_embedding`. Legacy sidecars with the field missing or null remain importable and store NULL.
 
+### MusicExtractor summary storage
+
+Runner version 3 also calls the local `essentia.standard.MusicExtractor` on the same Preferred Media File. Essentia returns `(summary_pool, frames_pool)`; the runner discards the frames pool without inspecting its descriptors and converts only the summary pool's dot-separated names into nested JSON. A present `music_extractor_summary` must include:
+
+- `lowlevel.mfcc.mean` and `tonal.hpcp.mean` as nonempty numeric arrays;
+- `lowlevel.spectral_centroid.mean`, `rhythm.bpm`, and `rhythm.danceability` as finite numbers.
+
+Additional aggregate descriptors are retained. Non-finite numbers and compact, key-sorted UTF-8 JSON over **204,800 bytes (200 KiB)** are rejected by the runner and again by the HTTP importer. Python and Rust can format floating-point exponents differently, and default JSON parsing can shift a value by one floating-point ULP, so each boundary enforces its own serialized byte count rather than assuming cross-language byte or exact-object equality. Conformance tests check descriptor structure and required values with numeric tolerance. Migration `0021` independently enforces valid JSON and the same byte limit in SQLite. The summary is stored once as compact JSON in `track_enrichment.music_extractor_summary_json`; `provenance_json` retains only the SHA-256 and byte length of the exact Rust-serialized column value rather than duplicating the large payload. It can be queried directly, for example:
+
+```sql
+SELECT track_id,
+       json_extract(music_extractor_summary_json, '$.rhythm.bpm') AS bpm,
+       json_extract(music_extractor_summary_json, '$.lowlevel.spectral_centroid.mean') AS spectral_centroid
+FROM track_enrichment
+WHERE music_extractor_summary_json IS NOT NULL;
+```
+
+Legacy sidecars with `music_extractor_summary` missing or null remain valid and store SQL `NULL`; intentionally importing one over a newer row also clears the earlier summary. A MusicExtractor stage failure produces no importable sidecar. Upgrading the runner does **not** backfill existing Enrichment rows: automatic mode still skips every Track that already has a row, so summary capture applies only to Tracks receiving new Enrichment unless the Host explicitly selects a new Enrichment run. The sidecar runtime records `music_extractor_wall_seconds` and `music_extractor_peak_rss_bytes` separately from genre, low-level, and loudness timings.
+
+Deploy the app with migration `0021` **before** running runner v3 imports. An older importer can accept the unknown optional sidecar field but has no dedicated column in which to store it; because existing rows are skipped by automatic mode, that ordering mistake can strand a summary outside the queryable column. Rolling an old app back against the additive new schema is separate from running runner v3 against an old app.
+
+The historical size fixture and approved single-track ABBA timing run are recorded in [the MusicExtractor measurement report](research/essentia-spike/music-extractor-summary-measurement.md) and its [machine-readable evidence](research/essentia-spike/music-extractor-abba-report.json). The size fixture has 584 descriptors and 106,139 compact bytes, while discarded frames JSON was 116,677,085 bytes. On the same read-only FLAC, median Enrichment wall time was **9.972950 s for runner v2** and **18.677146 s for v3**, a **+8.704196 s / +87.278042%** delta. Both v3 runs returned `ok` with 584 descriptors and unchanged source hashes. Two runs per version on one Track do not justify a Library-wide extrapolation, and no whole-Library run was performed. Because the driver exceeded 10 seconds, the linked evidence records both the explicit maintainer approval and the separate large, direct data-impact rationale: parent #33's estimated 6.2 GB of additional persistent summary data.
+
 ### Resume, retry, and force behavior
 
 - Repeating a command reuses a sidecar only when Track ID, Preferred Media File ID/path, current source SHA-256, sidecar bytes, and analyzer/model/runtime fingerprint all match the atomic `batch-state.json` entry. State is also bound to the absolute Library database and Music folder paths; use a separate output directory for each Library rather than moving one state file between Instances.
@@ -202,7 +225,7 @@ The actual `sidecar` contains the complete contract, all 87 scores, source SHA-2
 - If a run stops after the app commits but before local state records that commit, the next run can repeat the POST; the existing Track-level upsert makes that safe.
 - A tampered/mismatched sidecar is not reused. A source that changes during analysis or before import is rejected. A Preferred Media File change is rejected as stale; rerun to analyze the new preferred source explicitly.
 - `--force` deliberately reanalyzes and, with `--import`, reimports even when valid resume state exists.
-- `ok` and `partial` sidecars can be imported. A partial sidecar retains structured stage errors and null unavailable descriptors. Genre failure produces no importable sidecar. One Track's failure does not abort the remaining Tracks.
+- `ok` and `partial` sidecars can be imported. A partial sidecar retains structured stage errors and null unavailable descriptors. Genre or MusicExtractor summary failure produces no importable sidecar. One Track's failure does not abort the remaining Tracks.
 
 ## Outputs and exit status
 
@@ -223,4 +246,4 @@ python3 -m py_compile scripts/essentia_batch.py tests/test_essentia_batch.py
 python3 -m unittest discover -s tests -p 'test_*.py' -v
 ```
 
-The fake-analyzer suite covers Album and explicit-Track selection, Preferred Media File choice, exact HTTP import payloads, idempotent resume, import retry without reanalysis, forced reruns, tampered/source-hash mismatch, mid-analysis source changes, preference changes, partial sidecars, and isolated per-Track failures. It also verifies read-only SQLite behavior and that Media File bytes and the lookup database remain unchanged. When the optional `jsonschema` package is available, a generated sidecar is additionally validated against `docs/research/essentia-spike/sidecar-schema.json`; without it, that one test skips and the rest still run with the standard library alone. These tests do not prove real model runtime compatibility or recommendation quality; a real pinned-model run remains a separate explicit validation step.
+The fake-Essentia suite covers Album and explicit-Track selection, Preferred Media File choice, exact HTTP import payloads, idempotent resume, import retry without repeating inference, forced reruns, tampered/source-hash mismatch, source changes during Enrichment, preference changes, partial sidecars, and isolated per-Track failures. MusicExtractor tests use the recorded Pool contract, prove that the frames pool is never read, and cover required paths, legacy missing/null data, non-finite values, and the 200 KiB bound. The suite also verifies read-only SQLite behavior and that Media File bytes and the lookup database remain unchanged. When the optional `jsonschema` package is available, a generated sidecar is additionally validated against `docs/research/essentia-spike/sidecar-schema.json`; without it, that one test skips and the rest still run with the standard library alone. These tests do not prove real model runtime compatibility or recommendation quality; additional real pinned-model runs remain separate explicit validation steps.

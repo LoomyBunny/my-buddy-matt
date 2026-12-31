@@ -1,0 +1,141 @@
+{
+  "schema": "my-buddy-matt/issue35-abba-v1",
+  "created_utc": "2026-12-31T02:04:16.682840+00:00",
+  "approval": "Explicit maintainer approval for one local single-track A/B measurement; no live DB, network, or whole-Library run",
+  "long_check_gate": {
+    "explicit_maintainer_approval": "Approved in the maintainer session on 2026-12-31 for one local single-track ABBA measurement with a 120-second cap",
+    "large_direct_impact_rationale": "Parent issue #33 estimates about 6.2 GB of additional MusicExtractor summary storage across 59,931 Tracks (about 7.2 GB total new data). This check directly measures the per-Track summary bytes and CPU wall time driving that proposed persistent-data impact; it is not indirect or duplicative coverage.",
+    "check_scope": "One read-only Media File and disposable outputs; no live DB, network, or whole-Library extrapolation",
+    "cap_seconds": 120.0,
+    "actual_driver_seconds": 65.16885119199287
+  },
+  "complete_abba": true,
+  "limit_seconds": 120.0,
+  "driver_wall_seconds": 65.16885119199287,
+  "order": ["v2-first", "v3-first", "v3-second", "v2-second"],
+  "source": {
+    "path": "/mnt/nas-music/Cosmo Sheldrake/02 - Wriggle (Instrumental).flac",
+    "size_bytes": 26963000,
+    "sha256": "beeb1ef6a1bcbf2f2f75daddecb53db2b19700032d883200d2633870f073913a",
+    "duration_seconds": 271.586669921875,
+    "unchanged_after_every_run": true
+  },
+  "runtime": {
+    "python": "/tmp/opencode/essentia-live/venv/bin/python",
+    "essentia": "2.1-beta6-dev",
+    "essentia_git_sha": "v2.1_beta5-1389-g36ec3d92",
+    "essentia_tensorflow_package": "2.1b6.dev1389",
+    "numpy": "1.26.4",
+    "ffmpeg": "6.1.1-3ubuntu5",
+    "cpu_only": "CUDA_VISIBLE_DEVICES=''",
+    "models_dir": "/tmp/opencode/essentia-live/models",
+    "embedding_sha256": "3ed9af50d5367c0b9c795b294b00e7599e4943244f4cbd376869f3bfc87721b1",
+    "classifier_sha256": "a46f94fd85b03b403d6498a820e3ee652e05a24fc2a344d84545ac36224e698e"
+  },
+  "source_revisions": {
+    "v2": "0792cfb3942facc3595c2e61f3304637fab25613",
+    "v3_essentia_batch_py_git_blob": "2dabf30c4b58891546b8f8ec5c2bda98ee4af9aa"
+  },
+  "runs": [
+    {
+      "label": "v2-first",
+      "runner_version": "2",
+      "returncode": 0,
+      "initialization_wall_seconds": 3.7868813610402867,
+      "enrichment_wall_seconds": 10.770236457989085,
+      "runtime": {
+        "genre_wall_seconds": 4.989988068002276,
+        "low_level_wall_seconds": 3.9877846359740943,
+        "loudness_wall_seconds": 1.7899384920019656,
+        "peak_rss_bytes": 820383744
+      },
+      "status": "ok",
+      "errors": [],
+      "summary": null,
+      "source_sha256_before": "beeb1ef6a1bcbf2f2f75daddecb53db2b19700032d883200d2633870f073913a",
+      "source_sha256_after": "beeb1ef6a1bcbf2f2f75daddecb53db2b19700032d883200d2633870f073913a"
+    },
+    {
+      "label": "v3-first",
+      "runner_version": "3",
+      "returncode": 0,
+      "initialization_wall_seconds": 1.0300868100021034,
+      "enrichment_wall_seconds": 19.641425946960226,
+      "runtime": {
+        "genre_wall_seconds": 5.016192940005567,
+        "music_extractor_wall_seconds": 9.006239914975595,
+        "low_level_wall_seconds": 3.8883939500083216,
+        "loudness_wall_seconds": 1.7261225590482354,
+        "peak_rss_bytes": 789630976
+      },
+      "status": "ok",
+      "errors": [],
+      "summary": {
+        "descriptor_count": 584,
+        "compact_bytes": 106145,
+        "compact_sha256": "7c9e679c442a34fa30b300ca3c90221bbc3316c8cd40b5e56f09b16710364ad4"
+      },
+      "source_sha256_before": "beeb1ef6a1bcbf2f2f75daddecb53db2b19700032d883200d2633870f073913a",
+      "source_sha256_after": "beeb1ef6a1bcbf2f2f75daddecb53db2b19700032d883200d2633870f073913a"
+    },
+    {
+      "label": "v3-second",
+      "runner_version": "3",
+      "returncode": 0,
+      "initialization_wall_seconds": 1.0308233849937096,
+      "enrichment_wall_seconds": 17.712865442037582,
+      "runtime": {
+        "genre_wall_seconds": 3.706963734002784,
+        "music_extractor_wall_seconds": 8.49508252699161,
+        "low_level_wall_seconds": 3.944007480982691,
+        "loudness_wall_seconds": 1.5643836479866877,
+        "peak_rss_bytes": 787308544
+      },
+      "status": "ok",
+      "errors": [],
+      "summary": {
+        "descriptor_count": 584,
+        "compact_bytes": 106114,
+        "compact_sha256": "e6df7599829acb73d272e15f7a74ed382cdc093f9a84ac1f5186d1a9e25a489e"
+      },
+      "source_sha256_before": "beeb1ef6a1bcbf2f2f75daddecb53db2b19700032d883200d2633870f073913a",
+      "source_sha256_after": "beeb1ef6a1bcbf2f2f75daddecb53db2b19700032d883200d2633870f073913a"
+    },
+    {
+      "label": "v2-second",
+      "runner_version": "2",
+      "returncode": 0,
+      "initialization_wall_seconds": 0.9195023840293288,
+      "enrichment_wall_seconds": 9.175663805974182,
+      "runtime": {
+        "genre_wall_seconds": 3.712725210003555,
+        "low_level_wall_seconds": 3.9637098439852707,
+        "loudness_wall_seconds": 1.4948516139993444,
+        "peak_rss_bytes": 788791296
+      },
+      "status": "ok",
+      "errors": [],
+      "summary": null,
+      "source_sha256_before": "beeb1ef6a1bcbf2f2f75daddecb53db2b19700032d883200d2633870f073913a",
+      "source_sha256_after": "beeb1ef6a1bcbf2f2f75daddecb53db2b19700032d883200d2633870f073913a"
+    }
+  ],
+  "enrichment_wall_seconds_by_runner": {
+    "2": [10.770236457989085, 9.175663805974182],
+    "3": [19.641425946960226, 17.712865442037582]
+  },
+  "median_enrichment_wall_seconds_by_runner": {
+    "2": 9.972950131981634,
+    "3": 18.677145694498904
+  },
+  "median_delta_seconds_v3_minus_v2": 8.70419556251727,
+  "median_delta_percent": 87.2780415757252,
+  "median_music_extractor_stage_seconds_v3": 8.750661220983603,
+  "notes": [
+    "Enrichment wall medians exclude process initialization; initialization and total driver wall are recorded separately.",
+    "ABBA ordering reduces but does not eliminate warm-cache and system-load bias.",
+    "Both v3 runs returned status ok with no errors and 584 descriptors; compact byte counts and hashes varied, so byte-deterministic output is not claimed.",
+    "Peak RSS is a process high-water mark. This small sample does not establish a memory increase or decrease.",
+    "One Track and two runs per version do not support a representative Library-wide timing or memory extrapolation."
+  ]
+}

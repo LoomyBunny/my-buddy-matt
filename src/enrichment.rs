@@ -16,6 +16,7 @@ const SIDECAR_SCHEMA_VERSION: &str = "my-buddy-matt/essentia-sidecar-v1";
 const GENRE_COUNT: usize = 87;
 const MEAN_EMBDDING_DIMENSIONS: usize = 1280;
 const MEAN_EMBDDING_BYTES: usize = MEAN_EMBDDING_DIMENSIONS * std::mem::size_of::<f32>();
+const MUSIC_EXTRACTOR_SUMMARY_MAX_BYTES: usize = 200 * 1024;
 
 /// Pinned model hashes from the local Essentia feasibility spike.
 /// Each role has its own pinned hash; the embedding extractor and classifier
@@ -107,6 +108,7 @@ struct ValidatedSidecar {
     lra: Option<f64>,
     true_peak: Option<f64>,
     mean_embedding: Option<Vec<u8>>,
+    music_extractor_summary_json: Option<String>,
     genre_scores_json: String,
     features_json: String,
     provenance_json: String,
@@ -243,8 +245,8 @@ pub async fn import_sidecar(
            track_id, analyzer_name, analyzer_version, model_version, \
            source_media_file_id, source_media_file_path, source_sha256, \
            bpm, musical_key, energy, lufs, lra, true_peak, mean_embedding, \
-           genre_scores_json, features_json, provenance_json, updated_at\
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \
+           music_extractor_summary_json, genre_scores_json, features_json, provenance_json, updated_at\
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \
            strftime('%Y-%m-%dT%H:%M:%fZ', 'now')) \
          ON CONFLICT(track_id) DO UPDATE SET \
            analyzer_name = excluded.analyzer_name, \
@@ -260,6 +262,7 @@ pub async fn import_sidecar(
            lra = excluded.lra, \
            true_peak = excluded.true_peak, \
            mean_embedding = excluded.mean_embedding, \
+           music_extractor_summary_json = excluded.music_extractor_summary_json, \
            genre_scores_json = excluded.genre_scores_json, \
            features_json = excluded.features_json, \
            provenance_json = excluded.provenance_json, \
@@ -279,6 +282,7 @@ pub async fn import_sidecar(
     .bind(sidecar.lra)
     .bind(sidecar.true_peak)
     .bind(sidecar.mean_embedding.as_deref())
+    .bind(&sidecar.music_extractor_summary_json)
     .bind(&sidecar.genre_scores_json)
     .bind(&sidecar.features_json)
     .bind(&sidecar.provenance_json)
@@ -465,6 +469,7 @@ fn validate_sidecar(sidecar: &Value) -> Result<ValidatedSidecar, ImportError> {
     };
 
     let mean_embedding = optional_mean_embedding(sidecar)?;
+    let music_extractor_summary_json = optional_music_extractor_summary(sidecar)?;
     let genre_scores_json = serde_json::to_string(&Value::Object(genre_scores))
         .map_err(|error| internal(error, "failed to serialize genre scores"))?;
     let features_json = serde_json::to_string(&json!({
@@ -474,7 +479,20 @@ fn validate_sidecar(sidecar: &Value) -> Result<ValidatedSidecar, ImportError> {
         "errors": sidecar.get("errors").cloned().unwrap_or_else(|| json!([])),
     }))
     .map_err(|error| internal(error, "failed to serialize enrichment features"))?;
-    let provenance_json = serde_json::to_string(sidecar)
+    let mut provenance = sidecar.clone();
+    if let Some(summary_json) = &music_extractor_summary_json
+        && let Some(object) = provenance.as_object_mut()
+    {
+        object.remove("music_extractor_summary");
+        object.insert(
+            "music_extractor_summary_provenance".to_string(),
+            json!({
+                "bytes": summary_json.len(),
+                "sha256": format!("{:x}", Sha256::digest(summary_json.as_bytes())),
+            }),
+        );
+    }
+    let provenance_json = serde_json::to_string(&provenance)
         .map_err(|error| internal(error, "failed to serialize sidecar provenance"))?;
 
     Ok(ValidatedSidecar {
@@ -490,6 +508,7 @@ fn validate_sidecar(sidecar: &Value) -> Result<ValidatedSidecar, ImportError> {
         lra,
         true_peak,
         mean_embedding,
+        music_extractor_summary_json,
         genre_scores_json,
         features_json,
         provenance_json,
@@ -566,6 +585,92 @@ fn optional_mean_embedding(sidecar: &Value) -> Result<Option<Vec<u8>>, ImportErr
     }
 }
 
+fn optional_music_extractor_summary(sidecar: &Value) -> Result<Option<String>, ImportError> {
+    const PATH: &str = "sidecar.music_extractor_summary";
+
+    let Some(summary) = optional_object(sidecar, "music_extractor_summary", "sidecar")? else {
+        return Ok(None);
+    };
+    validate_summary_json(summary, PATH)?;
+    for path in ["lowlevel.mfcc.mean", "tonal.hpcp.mean"] {
+        let value = summary_path(summary, path)?;
+        let valid = value
+            .as_array()
+            .filter(|values| !values.is_empty())
+            .map(|values| values.iter().all(summary_number))
+            .unwrap_or(false);
+        if !valid {
+            return Err(invalid(format!(
+                "{PATH}.{path} must be a nonempty numeric array"
+            )));
+        }
+    }
+    for path in [
+        "lowlevel.spectral_centroid.mean",
+        "rhythm.bpm",
+        "rhythm.danceability",
+    ] {
+        if !summary_number(summary_path(summary, path)?) {
+            return Err(invalid(format!("{PATH}.{path} must be a finite number")));
+        }
+    }
+
+    let encoded = serde_json::to_string(summary)
+        .map_err(|error| internal(error, "failed to serialize MusicExtractor summary"))?;
+    if encoded.len() > MUSIC_EXTRACTOR_SUMMARY_MAX_BYTES {
+        return Err(invalid(format!(
+            "{PATH} compact JSON is {} bytes; limit is {MUSIC_EXTRACTOR_SUMMARY_MAX_BYTES}",
+            encoded.len()
+        )));
+    }
+    Ok(Some(encoded))
+}
+
+fn summary_path<'a>(summary: &'a Value, path: &str) -> Result<&'a Value, ImportError> {
+    let mut value = summary;
+    for component in path.split('.') {
+        value = value
+            .as_object()
+            .and_then(|object| object.get(component))
+            .ok_or_else(|| {
+                invalid(format!(
+                    "sidecar.music_extractor_summary is missing required path {path}"
+                ))
+            })?;
+    }
+    Ok(value)
+}
+
+fn summary_number(value: &Value) -> bool {
+    value
+        .as_f64()
+        .map(|number| number.is_finite())
+        .unwrap_or(false)
+}
+
+fn validate_summary_json(value: &Value, path: &str) -> Result<(), ImportError> {
+    match value {
+        Value::Null | Value::Bool(_) | Value::String(_) => Ok(()),
+        Value::Number(_) if summary_number(value) => Ok(()),
+        Value::Number(_) => Err(invalid(format!("{path} must contain only finite numbers"))),
+        Value::Array(values) => {
+            for (index, value) in values.iter().enumerate() {
+                validate_summary_json(value, &format!("{path}[{index}]"))?;
+            }
+            Ok(())
+        }
+        Value::Object(values) => {
+            for (key, value) in values {
+                if key.is_empty() {
+                    return Err(invalid(format!("{path} has an invalid object key")));
+                }
+                validate_summary_json(value, &format!("{path}.{key}"))?;
+            }
+            Ok(())
+        }
+    }
+}
+
 fn optional_string<'a>(
     value: &'a Value,
     field: &str,
@@ -624,8 +729,15 @@ mod tests {
 
     use super::{
         GENRE_COUNT, ImportError, MEAN_EMBDDING_BYTES, MEAN_EMBDDING_DIMENSIONS,
-        normalize_component, validate_sidecar,
+        MUSIC_EXTRACTOR_SUMMARY_MAX_BYTES, normalize_component, validate_sidecar,
     };
+
+    fn music_extractor_summary() -> Value {
+        serde_json::from_str(include_str!(
+            "../docs/research/essentia-spike/music-extractor-summary.example.json"
+        ))
+        .expect("recorded MusicExtractor summary fixture")
+    }
 
     fn model(name: &str) -> Value {
         let sha256 = match name {
@@ -739,6 +851,108 @@ mod tests {
         assert!(matches!(
             validate_sidecar(&out_of_range),
             Err(ImportError::Invalid(message)) if message.contains("finite float32")
+        ));
+    }
+
+    #[test]
+    fn parses_music_extractor_summary_as_bounded_compact_json() {
+        let mut sidecar = valid_sidecar();
+        sidecar["music_extractor_summary"] = music_extractor_summary();
+
+        let validated = validate_sidecar(&sidecar).expect("valid MusicExtractor summary");
+        let stored = validated
+            .music_extractor_summary_json
+            .expect("summary JSON column value");
+        assert!(stored.len() <= MUSIC_EXTRACTOR_SUMMARY_MAX_BYTES);
+        let stored_summary: Value = serde_json::from_str(&stored).expect("stored summary JSON");
+        fn descriptor_count(value: &Value) -> usize {
+            match value {
+                Value::Object(values) => values.values().map(descriptor_count).sum(),
+                _ => 1,
+            }
+        }
+        assert_eq!(descriptor_count(&stored_summary), 584);
+        for pointer in ["/lowlevel/mfcc/mean", "/tonal/hpcp/mean"] {
+            assert!(
+                stored_summary
+                    .pointer(pointer)
+                    .and_then(Value::as_array)
+                    .is_some(),
+                "missing numeric array at {pointer}"
+            );
+        }
+        for pointer in [
+            "/lowlevel/spectral_centroid/mean",
+            "/rhythm/bpm",
+            "/rhythm/danceability",
+        ] {
+            assert!(
+                stored_summary
+                    .pointer(pointer)
+                    .and_then(Value::as_f64)
+                    .is_some(),
+                "missing finite number at {pointer}"
+            );
+        }
+        assert_eq!(
+            stored_summary
+                .pointer("/metadata/version/extractor")
+                .and_then(Value::as_str),
+            Some("music 2.0")
+        );
+
+        let provenance: Value =
+            serde_json::from_str(&validated.provenance_json).expect("provenance JSON");
+        assert!(provenance.get("music_extractor_summary").is_none());
+        assert_eq!(
+            provenance["music_extractor_summary_provenance"]["bytes"],
+            json!(stored.len())
+        );
+        assert_eq!(
+            provenance["music_extractor_summary_provenance"]["sha256"]
+                .as_str()
+                .map(str::len),
+            Some(64)
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_music_extractor_summaries_and_accepts_legacy_null() {
+        let mut legacy = valid_sidecar();
+        legacy["music_extractor_summary"] = Value::Null;
+        assert!(
+            validate_sidecar(&legacy)
+                .expect("legacy null summary")
+                .music_extractor_summary_json
+                .is_none()
+        );
+
+        let mut missing = valid_sidecar();
+        missing["music_extractor_summary"] = music_extractor_summary();
+        missing["music_extractor_summary"]["lowlevel"]["mfcc"]
+            .as_object_mut()
+            .unwrap()
+            .remove("mean");
+        assert!(matches!(
+            validate_sidecar(&missing),
+            Err(ImportError::Invalid(message)) if message.contains("lowlevel.mfcc.mean")
+        ));
+
+        let mut wrong_type = valid_sidecar();
+        wrong_type["music_extractor_summary"] = music_extractor_summary();
+        wrong_type["music_extractor_summary"]["rhythm"]["bpm"] = json!([120.0]);
+        assert!(matches!(
+            validate_sidecar(&wrong_type),
+            Err(ImportError::Invalid(message)) if message.contains("rhythm.bpm")
+        ));
+
+        let mut oversized = valid_sidecar();
+        oversized["music_extractor_summary"] = music_extractor_summary();
+        oversized["music_extractor_summary"]["padding"] =
+            json!("x".repeat(MUSIC_EXTRACTOR_SUMMARY_MAX_BYTES));
+        assert!(matches!(
+            validate_sidecar(&oversized),
+            Err(ImportError::Invalid(message)) if message.contains("204800")
         ));
     }
 
