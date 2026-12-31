@@ -65,6 +65,7 @@ docker compose up -d
 | `MIX_GENRE_WEIGHT`   | `0.45`   | Genre affinity weight in Mix ranking            |
 | `MIX_HISTORY_WEIGHT` | `0.35`   | Local listening history weight                  |
 | `MIX_SONIC_WEIGHT`   | `0.15`   | Sonic transition weight                         |
+| `MIX_EMBEDDING_WEIGHT` | `0.0`  | Mean-embedding cosine similarity weight (opt-in) |
 | `MIX_DIVERSITY_WEIGHT` | `0.05` | Adjacent Artist/Album penalty weight          |
 | `MY_BUDDY_MATT_TEST_UP_NEXT_BATCH_SIZE` | `256` | Tracks per persistent Up Next scoring, ordering, and anchor batch |
 | `MY_BUDDY_MATT_TEST_UP_NEXT_CANDIDATE_LIMIT` | `25` | Maximum prepared candidates stored per Track |
@@ -97,6 +98,10 @@ container's initial Library scan before selecting work.
 The app generates four daily Mix candidates from local listening history and embedded genres: Popular 30, Popular 90, Deep Cuts, and Discovery. Candidates are ephemeral — nothing is saved until you play a Track, which saves an immutable Mix snapshot. Track and Mix pages include persistent Like, Dislike, Not interested, and Exclude Artist controls; feedback changes future Mix and Up Next candidates without altering saved Mixes or listening history, and HTMX submission preserves the active Playback Session.
 
 Optional sonic Enrichment (BPM, key, energy, loudness, genre scores) is imported through `POST /api/enrichment/import`; only pinned model hashes are accepted. The container entrypoint supervises the app and one Essentia subprocess **in the same container**. After the initial Library scan, automatic mode analyzes only Tracks with no Enrichment row—current or stale rows are both skipped—and then exits without a restart loop. Later container starts repeat that selection, while persistent sidecars resume interrupted imports without repeating inference. Automatic imports use a transactional `require_absent` check so a competing importer cannot be overwritten. Explicit Album/Track runs remain available for deliberate reanalysis. See `docs/adr/0013-container-startup-essentia-enrichment.md` and `docs/essentia-batch.md`. The offline `/metadata` page reports real Library coverage and missing or conflicting metadata without making network requests.
+
+When `MIX_EMBEDDING_WEIGHT` is positive, anchored Mix and stateless local recommendation scoring adds mean-embedding cosine similarity, scaled from `[-1, 1]` to `[0, 1]`. Only vectors with identical, non-empty `models.embedding.sha256` provenance are compared. Missing, zero, or invalid embeddings and unknown or mismatched model identities receive a neutral `0.5` and never exclude a Track. The default weight `0.0` preserves the existing scoring, Mix selection/weights JSON, and ordering, and does not read embedding BLOBs or model provenance.
+
+This opt-in signal retains the greedy full-Library stateless ordering, whose comparison cost grows with the square of the candidate count and the 1280 vector dimensions. Evaluate it on a disposable Library copy before enabling it for a large Library. Prepared Up Next base lists do not use these request-specific anchored transitions.
 
 ### Playback and recommendation contracts
 

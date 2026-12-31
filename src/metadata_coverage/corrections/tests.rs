@@ -450,6 +450,8 @@ fn mix_track(track_id: i64) -> MixTrack {
         musical_key: Some("C major".to_string()),
         energy: Some(0.5),
         lufs: Some(-14.0),
+        mean_embedding: None,
+        embedding_model_sha256: None,
         all_full_listens: 2,
         full_listens_30: 2,
         full_listens_90: 2,
