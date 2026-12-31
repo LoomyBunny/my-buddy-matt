@@ -3928,6 +3928,10 @@ fn dashboard_and_navigation_routes_render_discovery_shell() {
     assert_eq!(dashboard.status, 200);
     for expected in [
         "class=\"dashboard\"",
+        "action=\"/search\"",
+        "id=\"library-search\"",
+        "name=\"q\"",
+        "Search Artists, Albums, and Tracks",
         "Recent Sessions",
         "Daily Mixes",
         "Random Artists",
@@ -3977,6 +3981,133 @@ fn dashboard_and_navigation_routes_render_discovery_shell() {
     assert!(library.body.contains("Your Library is empty"));
     assert_eq!(app.get("/artists").status, 200);
     assert_eq!(app.get("/albums").status, 200);
+}
+
+#[test]
+fn home_search_returns_matching_artists_albums_and_tracks() {
+    let fixture = TestFixture::new();
+    for (index, (title, artist, album)) in [
+        ("First Track", "Needle Artist", "First Album"),
+        ("Second Track", "Other Artist", "Needle Album"),
+        ("Needle Track", "Third Artist", "Third Album"),
+        ("Unrelated Track", "Unrelated Artist", "Unrelated Album"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        write_tagged_flac(
+            &fixture.music_dir.join(format!("search-{index}.flac")),
+            title,
+            &[artist],
+            Some(album),
+            None,
+            Some(1),
+            Some(1),
+            Some(2024),
+            Some("Test"),
+        );
+    }
+
+    let app = TestApp::start(&fixture.data_dir, &fixture.music_dir);
+    app.wait_until_scan_completed();
+
+    let response = app.get("/search?q=needle");
+    assert_eq!(response.status, 200, "{}", response.body);
+    for expected in [
+        "id=\"search-artists-title\"",
+        "id=\"search-albums-title\"",
+        "id=\"search-tracks-title\"",
+        ">Needle Artist</a>",
+        ">Needle Album</a>",
+        ">Needle Track</a>",
+    ] {
+        assert!(
+            response.body.contains(expected),
+            "search results should contain {expected:?}:\n{}",
+            response.body
+        );
+    }
+    assert_eq!(
+        count_occurrences(&response.body, "class=\"search-result\""),
+        3,
+        "only the matching Artist, Album, and Track should be returned:\n{}",
+        response.body
+    );
+    assert!(!response.body.contains("Unrelated"));
+
+    for (text, prefix) in [
+        ("Needle Artist", "/artists/"),
+        ("Needle Album", "/albums/"),
+        ("Needle Track", "/tracks/"),
+    ] {
+        let href = link_to(&response.body, text);
+        assert!(href.starts_with(prefix), "unexpected link: {href}");
+        assert_eq!(app.get(&href).status, 200, "result link {href}");
+    }
+
+    let fragment = http_get_hx(app.port, "/search?q=needle").unwrap();
+    assert_eq!(fragment.status, 200, "{}", fragment.body);
+    assert!(fragment.body.contains("<main id=\"content\">"));
+    assert!(!fragment.body.contains("<!doctype html>"));
+    assert!(!fragment.body.contains("id=\"sidebar\""));
+    assert_eq!(
+        count_occurrences(&fragment.body, "class=\"search-result\""),
+        3
+    );
+}
+
+#[test]
+fn home_search_renders_blank_and_no_match_states() {
+    let fixture = TestFixture::new();
+    write_tagged_flac(
+        &fixture.music_dir.join("known.flac"),
+        "Known Track",
+        &["Known Artist"],
+        Some("Known Album"),
+        None,
+        Some(1),
+        Some(1),
+        Some(2024),
+        Some("Test"),
+    );
+    let app = TestApp::start(&fixture.data_dir, &fixture.music_dir);
+    app.wait_until_scan_completed();
+
+    for path in ["/search", "/search?q=+++"] {
+        let response = app.get(path);
+        assert_eq!(response.status, 200, "{path}: {}", response.body);
+        assert!(
+            response
+                .body
+                .contains("Enter an Artist, Album, or Track name")
+        );
+        assert_eq!(
+            count_occurrences(&response.body, "class=\"search-result\""),
+            0
+        );
+        assert!(!response.body.contains("id=\"search-empty\""));
+    }
+
+    let response = app.get("/search?q=absent");
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert!(response.body.contains("value=\"absent\""));
+    assert!(response.body.contains("id=\"search-empty\""));
+    assert!(
+        response
+            .body
+            .contains("No Artists, Albums, or Tracks match your search.")
+    );
+    assert_eq!(
+        count_occurrences(&response.body, "class=\"search-result\""),
+        0
+    );
+    assert!(!response.body.contains("Known Track"));
+
+    let fragment = http_get_hx(app.port, "/search?q=absent").unwrap();
+    assert_eq!(fragment.status, 200, "{}", fragment.body);
+    assert!(fragment.body.contains("<main id=\"content\">"));
+    assert!(fragment.body.contains("id=\"search-empty\""));
+    assert!(!fragment.body.contains("<!doctype html>"));
 }
 
 #[test]

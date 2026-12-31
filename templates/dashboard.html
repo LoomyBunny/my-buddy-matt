@@ -1,6 +1,17 @@
 {% extends "base.html" %}
 {% block content %}
 <div class="dashboard">
+  <section class="dashboard-section dashboard-search" aria-labelledby="library-search-title">
+    <h2 id="library-search-title">Search your Library</h2>
+    <form class="search-box" action="/search" method="get" role="search" hx-get="/search" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">
+      <label for="library-search">Search Artists, Albums, and Tracks</label>
+      <div class="search-controls">
+        <input type="search" id="library-search" name="q" placeholder="Artist, album, or track..." autocomplete="off" maxlength="200" required>
+        <button type="submit">Search</button>
+      </div>
+    </form>
+  </section>
+
   <section class="dashboard-section dashboard-recent" aria-labelledby="recent-title">
     <div class="section-header">
       <h2 id="recent-title">Recent Sessions</h2>

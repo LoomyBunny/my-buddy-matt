@@ -76,6 +76,7 @@ impl Default for DailyArtistsCache {
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/", get(dashboard_page))
+        .route("/search", get(search_page))
         .route("/library", get(library_page))
         .route(
             "/metadata",
@@ -345,6 +346,30 @@ struct AlbumsPageTemplate {
     albums: Vec<AlbumSummary>,
 }
 
+#[derive(sqlx::FromRow)]
+struct SearchTrackRow {
+    id: i64,
+    title: String,
+    artist_names: String,
+    album_title: String,
+}
+
+#[derive(Template)]
+#[template(path = "search.html")]
+struct SearchTemplate {
+    htmx: bool,
+    query: String,
+    artists: Vec<ArtistBasic>,
+    albums: Vec<AlbumSummary>,
+    tracks: Vec<SearchTrackRow>,
+    has_results: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct SearchQuery {
+    q: Option<String>,
+}
+
 #[derive(Template)]
 #[template(path = "album_tracks.html")]
 struct AlbumTracksTemplate {
@@ -514,6 +539,90 @@ async fn dashboard_page(
         recent,
         mix_previews,
         random_artists,
+    };
+    render_template(&template)
+}
+
+async fn search_page(
+    State(state): State<Arc<AppState>>,
+    Query(search): Query<SearchQuery>,
+    headers: HeaderMap,
+) -> Result<Html<String>, Response> {
+    let query = search.q.unwrap_or_default();
+    let query = query.trim().to_string();
+
+    let (artists, albums, tracks) = if query.is_empty() {
+        (Vec::new(), Vec::new(), Vec::new())
+    } else {
+        let artists = sqlx::query_as::<_, ArtistBasic>(
+            "SELECT ar.id, ar.name FROM artists ar \
+             WHERE instr(lower(ar.name), lower(?)) > 0 AND ( \
+               EXISTS ( \
+                 SELECT 1 FROM albums a JOIN tracks t ON t.album_id = a.id \
+                 WHERE a.album_artist_id = ar.id AND t.preferred_media_file_id IS NOT NULL \
+               ) OR EXISTS ( \
+                 SELECT 1 FROM track_artists ta JOIN tracks t ON t.id = ta.track_id \
+                 WHERE ta.artist_id = ar.id AND t.preferred_media_file_id IS NOT NULL \
+               ) \
+             ) \
+             ORDER BY lower(ar.name), ar.name, ar.id LIMIT 25",
+        )
+        .bind(&query)
+        .fetch_all(&state.pool)
+        .await
+        .map_err(|error| internal_error(error, "failed to search Artists"))?;
+
+        let albums = sqlx::query_as::<_, AlbumSummary>(
+            "SELECT a.id, a.title, ar.name AS album_artist_name, \
+               (SELECT COUNT(*) FROM tracks t \
+                WHERE t.album_id = a.id AND t.preferred_media_file_id IS NOT NULL) AS track_count \
+             FROM albums a \
+             JOIN artists ar ON ar.id = a.album_artist_id \
+             WHERE instr(lower(a.title), lower(?)) > 0 AND EXISTS ( \
+               SELECT 1 FROM tracks t \
+               WHERE t.album_id = a.id AND t.preferred_media_file_id IS NOT NULL \
+             ) \
+             ORDER BY lower(a.title), a.title, a.id LIMIT 25",
+        )
+        .bind(&query)
+        .fetch_all(&state.pool)
+        .await
+        .map_err(|error| internal_error(error, "failed to search Albums"))?;
+
+        let tracks = sqlx::query_as::<_, SearchTrackRow>(
+            "SELECT t.id, t.title, \
+               COALESCE(( \
+                 SELECT group_concat(ordered_artists.name, ', ') FROM ( \
+                   SELECT ar.name AS name FROM track_artists ta \
+                   JOIN artists ar ON ar.id = ta.artist_id \
+                   WHERE ta.track_id = t.id \
+                   ORDER BY ta.position, ar.name \
+                 ) ordered_artists \
+               ), album_artist.name) AS artist_names, \
+               a.title AS album_title \
+             FROM tracks t \
+             JOIN albums a ON a.id = t.album_id \
+             JOIN artists album_artist ON album_artist.id = a.album_artist_id \
+             WHERE t.preferred_media_file_id IS NOT NULL \
+               AND instr(lower(t.title), lower(?)) > 0 \
+             ORDER BY lower(t.title), t.title, t.id LIMIT 25",
+        )
+        .bind(&query)
+        .fetch_all(&state.pool)
+        .await
+        .map_err(|error| internal_error(error, "failed to search Tracks"))?;
+
+        (artists, albums, tracks)
+    };
+
+    let has_results = !artists.is_empty() || !albums.is_empty() || !tracks.is_empty();
+    let template = SearchTemplate {
+        htmx: is_htmx(&headers),
+        query,
+        artists,
+        albums,
+        tracks,
+        has_results,
     };
     render_template(&template)
 }

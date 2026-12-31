@@ -1,0 +1,69 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="search-page" aria-labelledby="search-page-title">
+  <div class="section-header">
+    <h2 id="search-page-title">Search your Library</h2>
+  </div>
+  <form class="search-box" action="/search" method="get" role="search" hx-get="/search" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">
+    <label for="library-search">Search Artists, Albums, and Tracks</label>
+    <div class="search-controls">
+      <input type="search" id="library-search" name="q" value="{{ query }}" placeholder="Artist, album, or track..." autocomplete="off" maxlength="200" required>
+      <button type="submit">Search</button>
+    </div>
+  </form>
+
+  {% if query.is_empty() %}
+  <p class="empty-note">Enter an Artist, Album, or Track name to search your Library.</p>
+  {% else %}
+  <p class="search-summary">Results for <strong>&ldquo;{{ query }}&rdquo;</strong></p>
+  {% if has_results %}
+  <p class="search-limit-note">Showing up to 25 results per category.</p>
+  {% endif %}
+  {% if !has_results %}
+  <p class="empty-note" id="search-empty" role="status">No Artists, Albums, or Tracks match your search.</p>
+  {% endif %}
+
+  {% if !artists.is_empty() %}
+  <section class="search-results-section" aria-labelledby="search-artists-title">
+    <h3 id="search-artists-title">Artists</h3>
+    <ul class="search-results">
+      {% for artist in artists %}
+      <li class="search-result" data-result-kind="artist">
+        <a href="/artists/{{ artist.id }}" hx-get="/artists/{{ artist.id }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">{{ artist.name }}</a>
+        <span class="list-meta">Artist</span>
+      </li>
+      {% endfor %}
+    </ul>
+  </section>
+  {% endif %}
+
+  {% if !albums.is_empty() %}
+  <section class="search-results-section" aria-labelledby="search-albums-title">
+    <h3 id="search-albums-title">Albums</h3>
+    <ul class="search-results">
+      {% for album in albums %}
+      <li class="search-result" data-result-kind="album">
+        <a href="/albums/{{ album.id }}" hx-get="/albums/{{ album.id }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">{{ album.title }}</a>
+        <span class="list-meta">{{ album.album_artist_name }} &middot; {{ album.track_count }} Tracks</span>
+      </li>
+      {% endfor %}
+    </ul>
+  </section>
+  {% endif %}
+
+  {% if !tracks.is_empty() %}
+  <section class="search-results-section" aria-labelledby="search-tracks-title">
+    <h3 id="search-tracks-title">Tracks</h3>
+    <ul class="search-results">
+      {% for track in tracks %}
+      <li class="search-result" data-result-kind="track">
+        <a href="/tracks/{{ track.id }}" hx-get="/tracks/{{ track.id }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">{{ track.title }}</a>
+        <span class="list-meta">{{ track.artist_names }} &middot; {{ track.album_title }}</span>
+      </li>
+      {% endfor %}
+    </ul>
+  </section>
+  {% endif %}
+  {% endif %}
+</section>
+{% endblock %}
