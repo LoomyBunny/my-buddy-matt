@@ -107,6 +107,8 @@ fn weights() -> MixWeights {
         history: 0.0,
         sonic: 0.0,
         embedding: 0.0,
+        summary: 0.0,
+        summary_weights: SummaryWeights::default(),
         diversity: 0.0,
     }
 }

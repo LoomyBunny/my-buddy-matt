@@ -6,7 +6,7 @@ use my_buddy_matt::metadata_coverage::corrections::{
     correction_fingerprint, store_correction,
 };
 use my_buddy_matt::mixes::{
-    MixCache, MixCandidate, MixKind, MixTrack, MixWeights, RecommendationSelection,
+    MixCache, MixCandidate, MixKind, MixTrack, MixWeights, RecommendationSelection, SummaryWeights,
     daily_candidates, load_saved_mix, local_recommendations, save_candidate_for_playback,
 };
 use my_buddy_matt::{db, up_next};
@@ -127,6 +127,8 @@ fn weights() -> MixWeights {
         history: 0.0,
         sonic: 0.0,
         embedding: 0.0,
+        summary: 0.0,
+        summary_weights: SummaryWeights::default(),
         diversity: 0.0,
     }
 }

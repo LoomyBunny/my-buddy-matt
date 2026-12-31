@@ -1,4 +1,5 @@
 use super::*;
+use crate::mixes::SummaryFeatures;
 use axum::body::to_bytes;
 use axum::http::HeaderValue;
 use serde_json::Value;
@@ -452,6 +453,7 @@ fn mix_track(track_id: i64) -> MixTrack {
         lufs: Some(-14.0),
         mean_embedding: None,
         embedding_model_sha256: None,
+        summary_features: SummaryFeatures::default(),
         all_full_listens: 2,
         full_listens_30: 2,
         full_listens_90: 2,
