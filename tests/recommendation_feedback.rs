@@ -14,7 +14,8 @@ use my_buddy_matt::feedback::{
 };
 use my_buddy_matt::mixes::{
     LocalRecommendationResponse, MixCache, MixCandidate, MixKind, MixWeights,
-    RecommendationSelection, daily_candidates, local_recommendations, save_candidate_for_playback,
+    RecommendationSelection, SummaryWeights, daily_candidates, local_recommendations,
+    save_candidate_for_playback,
 };
 use my_buddy_matt::musicbrainz::{
     MusicBrainzService, MusicBrainzTransport, SystemClock, TransportRequest, TransportResponse,
@@ -191,6 +192,8 @@ fn zero_weights() -> MixWeights {
         history: 0.0,
         sonic: 0.0,
         embedding: 0.0,
+        summary: 0.0,
+        summary_weights: SummaryWeights::default(),
         diversity: 0.0,
     }
 }

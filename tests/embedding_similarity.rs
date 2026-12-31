@@ -1,7 +1,7 @@
 use my_buddy_matt::db;
 use my_buddy_matt::mixes::{
     DailyGenerationTime, LocalRecommendationResponse, MixCache, MixCandidate, MixKind, MixWeights,
-    RecommendationSelection, daily_candidates_at, local_recommendations,
+    RecommendationSelection, SummaryWeights, daily_candidates_at, local_recommendations,
 };
 use sqlx::SqlitePool;
 use tempfile::TempDir;
@@ -144,6 +144,8 @@ fn weights() -> MixWeights {
         history: 0.0,
         sonic: 0.0,
         embedding: 0.0,
+        summary: 0.0,
+        summary_weights: SummaryWeights::default(),
         diversity: 0.0,
     }
 }

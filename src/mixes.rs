@@ -91,6 +91,48 @@ fn weight_is_zero(value: &f64) -> bool {
     *value == 0.0
 }
 
+/// Interpretable summary-feature sub-signal weights. All default to 0.0 so
+/// the feature is fully opt-in. The overall `MixWeights::summary` gates
+/// whether any summary data is loaded; these control the mix within it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SummaryWeights {
+    #[serde(default, skip_serializing_if = "weight_is_zero")]
+    pub mfcc: f64,
+    #[serde(default, skip_serializing_if = "weight_is_zero")]
+    pub chroma: f64,
+    #[serde(default, skip_serializing_if = "weight_is_zero")]
+    pub spectral: f64,
+    #[serde(default, skip_serializing_if = "weight_is_zero")]
+    pub rhythm: f64,
+}
+
+impl Default for SummaryWeights {
+    fn default() -> Self {
+        Self {
+            mfcc: 0.25,
+            chroma: 0.25,
+            spectral: 0.25,
+            rhythm: 0.25,
+        }
+    }
+}
+
+impl SummaryWeights {
+    pub fn from_env() -> Self {
+        let defaults = Self::default();
+        Self {
+            mfcc: env_weight("MIX_SUMMARY_MFCC_WEIGHT", defaults.mfcc),
+            chroma: env_weight("MIX_SUMMARY_CHROMA_WEIGHT", defaults.chroma),
+            spectral: env_weight("MIX_SUMMARY_SPECTRAL_WEIGHT", defaults.spectral),
+            rhythm: env_weight("MIX_SUMMARY_RHYTHM_WEIGHT", defaults.rhythm),
+        }
+    }
+
+    fn total(&self) -> f64 {
+        self.mfcc + self.chroma + self.spectral + self.rhythm
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MixWeights {
     pub genre: f64,
@@ -98,7 +140,17 @@ pub struct MixWeights {
     pub sonic: f64,
     #[serde(default, skip_serializing_if = "weight_is_zero")]
     pub embedding: f64,
+    #[serde(default, skip_serializing_if = "weight_is_zero")]
+    pub summary: f64,
+    #[serde(default, skip_serializing_if = "SummaryWeights::is_default")]
+    pub summary_weights: SummaryWeights,
     pub diversity: f64,
+}
+
+impl SummaryWeights {
+    fn is_default(&self) -> bool {
+        self.mfcc == 0.25 && self.chroma == 0.25 && self.spectral == 0.25 && self.rhythm == 0.25
+    }
 }
 
 impl Default for MixWeights {
@@ -108,6 +160,8 @@ impl Default for MixWeights {
             history: 0.35,
             sonic: 0.15,
             embedding: 0.0,
+            summary: 0.0,
+            summary_weights: SummaryWeights::default(),
             diversity: 0.05,
         }
     }
@@ -121,6 +175,8 @@ impl MixWeights {
             history: env_weight("MIX_HISTORY_WEIGHT", defaults.history),
             sonic: env_weight("MIX_SONIC_WEIGHT", defaults.sonic),
             embedding: env_weight("MIX_EMBEDDING_WEIGHT", defaults.embedding),
+            summary: env_weight("MIX_SUMMARY_WEIGHT", defaults.summary),
+            summary_weights: SummaryWeights::from_env(),
             diversity: env_weight("MIX_DIVERSITY_WEIGHT", defaults.diversity),
         }
     }
@@ -140,6 +196,18 @@ fn mix_size() -> usize {
         .and_then(|value| value.parse::<usize>().ok())
         .filter(|value| *value > 0)
         .unwrap_or(DEFAULT_MIX_SIZE)
+}
+
+/// Parsed MusicExtractor summary features used for interpretable similarity.
+/// All fields are optional; missing data receives a neutral score.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SummaryFeatures {
+    pub mfcc_mean: Option<Vec<f64>>,
+    pub hpcp_mean: Option<Vec<f64>>,
+    pub spectral_centroid_mean: Option<f64>,
+    pub spectral_rolloff_mean: Option<f64>,
+    pub bpm: Option<f64>,
+    pub danceability: Option<f64>,
 }
 
 #[derive(Clone, Debug)]
@@ -168,6 +236,7 @@ pub struct MixTrack {
     pub(crate) lufs: Option<f64>,
     pub(crate) mean_embedding: Option<Vec<f32>>,
     pub(crate) embedding_model_sha256: Option<String>,
+    pub(crate) summary_features: SummaryFeatures,
     pub(crate) all_full_listens: i64,
     pub(crate) full_listens_30: i64,
     pub(crate) full_listens_90: i64,
@@ -584,11 +653,16 @@ impl Default for MixCache {
 
 fn weights_cache_key(weights: &MixWeights) -> String {
     format!(
-        "{}:{}:{}:{}:{}",
+        "{}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
         weights.genre.to_bits(),
         weights.history.to_bits(),
         weights.sonic.to_bits(),
         weights.embedding.to_bits(),
+        weights.summary.to_bits(),
+        weights.summary_weights.mfcc.to_bits(),
+        weights.summary_weights.chroma.to_bits(),
+        weights.summary_weights.spectral.to_bits(),
+        weights.summary_weights.rhythm.to_bits(),
         weights.diversity.to_bits()
     )
 }
@@ -610,6 +684,7 @@ struct CandidateRow {
     genre_scores_json: Option<String>,
     mean_embedding: Option<Vec<u8>>,
     embedding_model_sha256: Option<String>,
+    music_extractor_summary_json: Option<String>,
     all_full_listens: i64,
     full_listens_30: i64,
     full_listens_90: i64,
@@ -789,6 +864,7 @@ async fn generate_candidate(
         &cutoff_30,
         &cutoff_90,
         weights.embedding > 0.0,
+        weights.summary > 0.0,
     )
     .await?;
     let eligible_rows = all_rows
@@ -830,6 +906,7 @@ async fn generate_candidate(
             &exclude_ids,
             fill_count,
             weights.embedding > 0.0,
+            weights.summary > 0.0,
         )
         .await?;
         fill_tracks = tracks_from_rows(pool, user_id, fill_rows)
@@ -838,7 +915,7 @@ async fn generate_candidate(
             .filter(|track| feedback.allows(track.id, &track.artist_ids))
             .collect();
     }
-    let tracks = if feedback.has_positive() || weights.embedding != 0.0 {
+    let tracks = if feedback.has_positive() || weights.embedding != 0.0 || weights.summary != 0.0 {
         let mut combined = eligible_tracks;
         combined.extend(fill_tracks);
         rank_tracks(
@@ -901,6 +978,24 @@ async fn generate_candidate(
             "models": embedding_models,
         });
     }
+    if weights.summary != 0.0 {
+        selection_inputs["summary"] = json!({
+            "field": "music_extractor_summary_json",
+            "sub_signals": {
+                "mfcc": "normalized Euclidean distance on lowlevel.mfcc.mean",
+                "chroma": "cosine similarity on tonal.hpcp.mean scaled to [0, 1]",
+                "spectral": "normalized difference on spectral_centroid/rolloff means",
+                "rhythm": "BPM and danceability difference",
+            },
+            "sub_weights": {
+                "mfcc": weights.summary_weights.mfcc,
+                "chroma": weights.summary_weights.chroma,
+                "spectral": weights.summary_weights.spectral,
+                "rhythm": weights.summary_weights.rhythm,
+            },
+            "missing_value_policy": "neutral (0.5) per sub-signal, never exclusionary",
+        });
+    }
     if !feedback.is_empty() {
         selection_inputs["feedback"] = json!({
             "schema_version": feedback::FEEDBACK_SCHEMA_VERSION,
@@ -945,11 +1040,17 @@ async fn load_candidate_rows(
     cutoff_30: &str,
     cutoff_90: &str,
     include_embeddings: bool,
+    include_summary: bool,
 ) -> Result<Vec<CandidateRow>, MixError> {
     let embedding_columns = if include_embeddings {
         "e.mean_embedding AS mean_embedding, json_extract(e.provenance_json, '$.models.embedding.sha256') AS embedding_model_sha256"
     } else {
         "NULL AS mean_embedding, NULL AS embedding_model_sha256"
+    };
+    let summary_column = if include_summary {
+        "e.music_extractor_summary_json AS music_extractor_summary_json"
+    } else {
+        "NULL AS music_extractor_summary_json"
     };
     let sql = format!(
         "WITH play_stats AS (\
@@ -966,6 +1067,7 @@ async fn load_candidate_rows(
            ar.id AS album_artist_id, ar.name AS album_artist_name, t.genre AS legacy_genre, \
            e.bpm, e.musical_key, e.energy, e.lufs, e.genre_scores_json, \
            {embedding_columns}, \
+           {summary_column}, \
            COALESCE(ps.all_full_listens, 0) AS all_full_listens, \
            COALESCE(ps.full_listens_30, 0) AS full_listens_30, \
            COALESCE(ps.full_listens_90, 0) AS full_listens_90, \
@@ -1010,11 +1112,17 @@ async fn load_fill_rows(
     exclude_ids: &[i64],
     limit: usize,
     include_embeddings: bool,
+    include_summary: bool,
 ) -> Result<Vec<CandidateRow>, MixError> {
     let embedding_columns = if include_embeddings {
         "e.mean_embedding AS mean_embedding, json_extract(e.provenance_json, '$.models.embedding.sha256') AS embedding_model_sha256"
     } else {
         "NULL AS mean_embedding, NULL AS embedding_model_sha256"
+    };
+    let summary_column = if include_summary {
+        "e.music_extractor_summary_json AS music_extractor_summary_json"
+    } else {
+        "NULL AS music_extractor_summary_json"
     };
     if exclude_ids.is_empty() || limit == 0 {
         // No Track ID exclusions means every feedback-eligible Track can fill.
@@ -1033,6 +1141,7 @@ async fn load_fill_rows(
            ar.id AS album_artist_id, ar.name AS album_artist_name, t.genre AS legacy_genre, \
            e.bpm, e.musical_key, e.energy, e.lufs, e.genre_scores_json, \
            {embedding_columns}, \
+           {summary_column}, \
            COALESCE(ps.all_full_listens, 0) AS all_full_listens, \
            COALESCE(ps.full_listens_30, 0) AS full_listens_30, \
            COALESCE(ps.full_listens_90, 0) AS full_listens_90, \
@@ -1076,6 +1185,7 @@ async fn load_fill_rows(
            ar.id AS album_artist_id, ar.name AS album_artist_name, t.genre AS legacy_genre, \
            e.bpm, e.musical_key, e.energy, e.lufs, e.genre_scores_json, \
            {embedding_columns}, \
+           {summary_column}, \
            COALESCE(ps.all_full_listens, 0) AS all_full_listens, \
            COALESCE(ps.full_listens_30, 0) AS full_listens_30, \
            COALESCE(ps.full_listens_90, 0) AS full_listens_90, \
@@ -1142,6 +1252,48 @@ fn decode_mean_embedding(bytes: Option<&[u8]>) -> Option<Vec<f32>> {
         .then_some(embedding)
 }
 
+/// Parse the MusicExtractor summary JSON into the subset of features used
+/// for interpretable similarity. Missing or malformed data yields `None`
+/// fields, which receive a neutral score during comparison.
+fn parse_summary_features(json: Option<&str>) -> SummaryFeatures {
+    let Some(json) = json else {
+        return SummaryFeatures::default();
+    };
+    let Ok(value) = serde_json::from_str::<Value>(json) else {
+        return SummaryFeatures::default();
+    };
+
+    let get_path = |path: &[&str]| -> Option<&Value> {
+        let mut current = &value;
+        for segment in path {
+            current = current.get(*segment)?;
+        }
+        Some(current)
+    };
+
+    let get_f64 = |path: &[&str]| -> Option<f64> {
+        get_path(path)?.as_f64().filter(|v| v.is_finite())
+    };
+
+    let get_f64_vec = |path: &[&str]| -> Option<Vec<f64>> {
+        let arr = get_path(path)?.as_array()?;
+        let values = arr
+            .iter()
+            .map(|v| v.as_f64().filter(|n| n.is_finite()))
+            .collect::<Option<Vec<_>>>()?;
+        (!values.is_empty()).then_some(values)
+    };
+
+    SummaryFeatures {
+        mfcc_mean: get_f64_vec(&["lowlevel", "mfcc", "mean"]),
+        hpcp_mean: get_f64_vec(&["tonal", "hpcp", "mean"]),
+        spectral_centroid_mean: get_f64(&["lowlevel", "spectral_centroid", "mean"]),
+        spectral_rolloff_mean: get_f64(&["lowlevel", "spectral_rolloff", "mean"]),
+        bpm: get_f64(&["rhythm", "bpm"]),
+        danceability: get_f64(&["rhythm", "danceability"]),
+    }
+}
+
 fn row_into_track(row: CandidateRow, relations: &HashMap<i64, Relations>) -> MixTrack {
     let empty = Relations::default();
     let relations = relations.get(&row.id).unwrap_or(&empty);
@@ -1178,6 +1330,7 @@ fn row_into_track(row: CandidateRow, relations: &HashMap<i64, Relations>) -> Mix
     };
     let score = row.saved_score.unwrap_or(0.0);
     let mean_embedding = decode_mean_embedding(row.mean_embedding.as_deref());
+    let summary_features = parse_summary_features(row.music_extractor_summary_json.as_deref());
     MixTrack {
         id: row.id,
         title: row.title,
@@ -1215,6 +1368,7 @@ fn row_into_track(row: CandidateRow, relations: &HashMap<i64, Relations>) -> Mix
         lufs: row.lufs,
         mean_embedding,
         embedding_model_sha256: row.embedding_model_sha256,
+        summary_features,
         all_full_listens: row.all_full_listens,
         full_listens_30: row.full_listens_30,
         full_listens_90: row.full_listens_90,
@@ -1672,6 +1826,113 @@ fn embedding_similarity_score(previous: &MixTrack, candidate: &MixTrack) -> f64 
     }
 }
 
+/// MFCC timbre similarity: normalized Euclidean distance between mean MFCC
+/// vectors. Returns 1.0 for identical vectors, approaching 0.0 as distance
+/// grows. Missing data yields a neutral 0.5.
+fn mfcc_similarity(left: Option<&[f64]>, right: Option<&[f64]>) -> f64 {
+    match (left, right) {
+        (Some(left), Some(right)) if left.len() == right.len() && !left.is_empty() => {
+            let distance = left
+                .iter()
+                .zip(right.iter())
+                .map(|(a, b)| (a - b).powi(2))
+                .sum::<f64>()
+                .sqrt();
+            // Normalize by vector magnitude to get a scale-independent score.
+            // A typical MFCC mean magnitude is ~100-1000; use a soft saturation.
+            let scale = 500.0;
+            (1.0 - distance / scale).clamp(0.0, 1.0)
+        }
+        _ => 0.5,
+    }
+}
+
+/// Chroma/HPCP harmonic similarity: cosine similarity between mean HPCP
+/// vectors, scaled from [-1, 1] to [0, 1]. Missing data yields 0.5.
+fn chroma_similarity(left: Option<&[f64]>, right: Option<&[f64]>) -> f64 {
+    match (left, right) {
+        (Some(left), Some(right)) if left.len() == right.len() && !left.is_empty() => {
+            let left_f32 = left.iter().map(|v| *v as f32).collect::<Vec<_>>();
+            let right_f32 = right.iter().map(|v| *v as f32).collect::<Vec<_>>();
+            cosine_similarity(&left_f32, &right_f32).map_or(0.5, |cosine| (cosine + 1.0) / 2.0)
+        }
+        _ => 0.5,
+    }
+}
+
+/// Spectral brightness similarity: normalized difference in spectral
+/// centroid and rolloff means. Missing data yields 0.5.
+fn spectral_similarity(left: &SummaryFeatures, right: &SummaryFeatures) -> f64 {
+    let centroid = match (left.spectral_centroid_mean, right.spectral_centroid_mean) {
+        (Some(a), Some(b)) => {
+            // Normalize by a typical centroid range (~5000 Hz).
+            1.0 - (a - b).abs() / 5000.0
+        }
+        _ => 0.5,
+    }
+    .clamp(0.0, 1.0);
+    let rolloff = match (left.spectral_rolloff_mean, right.spectral_rolloff_mean) {
+        (Some(a), Some(b)) => {
+            // Normalize by a typical rolloff range (~8000 Hz).
+            1.0 - (a - b).abs() / 8000.0
+        }
+        _ => 0.5,
+    }
+    .clamp(0.0, 1.0);
+    (centroid + rolloff) / 2.0
+}
+
+/// Rhythm similarity: BPM difference and danceability difference.
+/// Missing data yields 0.5 for each sub-signal.
+fn rhythm_similarity(left: &SummaryFeatures, right: &SummaryFeatures) -> f64 {
+    let bpm = match (left.bpm, right.bpm) {
+        (Some(a), Some(b)) => 1.0 - (a - b).abs() / 40.0,
+        _ => 0.5,
+    }
+    .clamp(0.0, 1.0);
+    let danceability = match (left.danceability, right.danceability) {
+        (Some(a), Some(b)) => 1.0 - (a - b).abs() / 3.0,
+        _ => 0.5,
+    }
+    .clamp(0.0, 1.0);
+    (bpm + danceability) / 2.0
+}
+
+/// Combined summary-feature similarity score. Each sub-signal is weighted
+/// by its configured weight; the result is normalized by the total weight.
+/// When all sub-signal weights are zero, returns a neutral 0.5.
+fn summary_similarity_score(
+    previous: &MixTrack,
+    candidate: &MixTrack,
+    weights: &SummaryWeights,
+) -> f64 {
+    let total = weights.total();
+    if total == 0.0 {
+        return 0.5;
+    }
+
+    let left = &previous.summary_features;
+    let right = &candidate.summary_features;
+
+    let mut score = 0.0;
+    if weights.mfcc > 0.0 {
+        score += weights.mfcc
+            * mfcc_similarity(left.mfcc_mean.as_deref(), right.mfcc_mean.as_deref());
+    }
+    if weights.chroma > 0.0 {
+        score += weights.chroma
+            * chroma_similarity(left.hpcp_mean.as_deref(), right.hpcp_mean.as_deref());
+    }
+    if weights.spectral > 0.0 {
+        score += weights.spectral * spectral_similarity(left, right);
+    }
+    if weights.rhythm > 0.0 {
+        score += weights.rhythm * rhythm_similarity(left, right);
+    }
+
+    score / total
+}
+
 fn key_compatibility(left: &str, right: &str) -> f64 {
     let left = left.trim().to_lowercase();
     let right = right.trim().to_lowercase();
@@ -1726,11 +1987,17 @@ fn anchored_ordering_score(
 ) -> f64 {
     let existing_score = base_score + weights.sonic * transition_score(previous, candidate)
         - weights.diversity * diversity_penalty(previous, candidate);
-    if weights.embedding == 0.0 {
+    let with_embedding = if weights.embedding == 0.0 {
         // Preserve the original expression bit-for-bit when the opt-in signal is off.
         existing_score
     } else {
         existing_score + weights.embedding * embedding_similarity_score(previous, candidate)
+    };
+    if weights.summary == 0.0 {
+        with_embedding
+    } else {
+        with_embedding
+            + weights.summary * summary_similarity_score(previous, candidate, &weights.summary_weights)
     }
 }
 
@@ -1872,6 +2139,7 @@ pub(crate) async fn load_local_base_batch(
          ar.id AS album_artist_id, ar.name AS album_artist_name, t.genre AS legacy_genre, \
          e.bpm, e.musical_key, e.energy, e.lufs, e.genre_scores_json, \
          NULL AS mean_embedding, NULL AS embedding_model_sha256, \
+         NULL AS music_extractor_summary_json, \
          COALESCE(ps.all_full_listens, 0) AS all_full_listens, \
          COALESCE(ps.full_listens_30, 0) AS full_listens_30, \
          COALESCE(ps.full_listens_90, 0) AS full_listens_90, \
@@ -1970,6 +2238,7 @@ pub async fn local_recommendations(
         &cutoff_30,
         &cutoff_90,
         weights.embedding > 0.0,
+        weights.summary > 0.0,
     )
     .await?;
     let current_row = all_rows
@@ -2409,6 +2678,7 @@ pub async fn load_saved_mix(
                 lufs: row.snapshot_lufs,
                 mean_embedding: None,
                 embedding_model_sha256: None,
+                summary_features: SummaryFeatures::default(),
                 all_full_listens: 0,
                 full_listens_30: 0,
                 full_listens_90: 0,
@@ -2446,10 +2716,12 @@ pub async fn load_saved_mix(
 #[cfg(test)]
 mod tests {
     use super::{
-        GenreProfile, MEAN_EMBEDDING_DIMENSIONS, MixKind, MixTrack, MixWeights,
-        anchored_ordering_score, cosine_similarity, decode_mean_embedding, diversity_penalty,
-        embedding_similarity_score, key_compatibility, local_history_score, rank_local_tracks,
-        transition_score, weights_cache_key,
+        GenreProfile, MEAN_EMBEDDING_DIMENSIONS, MixKind, MixTrack, MixWeights, SummaryFeatures,
+        SummaryWeights, anchored_ordering_score, chroma_similarity, cosine_similarity,
+        decode_mean_embedding, diversity_penalty, embedding_similarity_score, key_compatibility,
+        local_history_score, mfcc_similarity, parse_summary_features, rank_local_tracks,
+        rhythm_similarity, spectral_similarity, summary_similarity_score, transition_score,
+        weights_cache_key,
     };
     use std::collections::HashMap;
 
@@ -2481,6 +2753,7 @@ mod tests {
             lufs: Some(-14.0),
             mean_embedding: None,
             embedding_model_sha256: Some("test-model".to_string()),
+            summary_features: SummaryFeatures::default(),
             all_full_listens: 0,
             full_listens_30: 0,
             full_listens_90: 0,
@@ -2602,6 +2875,8 @@ mod tests {
             history: 0.0,
             sonic: 0.15,
             embedding: 0.0,
+            summary: 0.0,
+            summary_weights: SummaryWeights::default(),
             diversity: 0.0,
         };
         let baseline = rank_local_tracks(
@@ -2680,6 +2955,8 @@ mod tests {
             history: 0.0,
             sonic: 1.0,
             embedding: 0.0,
+            summary: 0.0,
+            summary_weights: SummaryWeights::default(),
             diversity: 0.0,
         };
         let mut anchor = track(99, 99, vec![99]);
@@ -2764,6 +3041,190 @@ mod tests {
         }
         assert_eq!(configured.embedding, 1.0);
         assert_eq!(MixWeights::default().embedding, 0.0);
+    }
+
+    #[test]
+    fn summary_weight_defaults_to_zero_and_preserves_legacy_weight_json() {
+        let weights = MixWeights::default();
+        assert_eq!(weights.summary, 0.0);
+        let serialized = serde_json::to_value(&weights).unwrap();
+        assert_eq!(
+            serialized,
+            serde_json::json!({
+                "genre": 0.45,
+                "history": 0.35,
+                "sonic": 0.15,
+                "diversity": 0.05,
+            })
+        );
+    }
+
+    #[test]
+    fn summary_weight_changes_the_candidate_cache_key() {
+        let disabled = MixWeights::default();
+        let mut enabled = disabled.clone();
+        enabled.summary = 1.0;
+        assert_ne!(weights_cache_key(&disabled), weights_cache_key(&enabled));
+    }
+
+    #[test]
+    fn summary_sub_weight_changes_the_candidate_cache_key() {
+        let disabled = MixWeights::default();
+        let mut enabled = disabled.clone();
+        enabled.summary = 1.0;
+        enabled.summary_weights.mfcc = 0.5;
+        assert_ne!(weights_cache_key(&disabled), weights_cache_key(&enabled));
+    }
+
+    #[test]
+    fn summary_weight_reads_its_environment_variables() {
+        let previous_summary = std::env::var_os("MIX_SUMMARY_WEIGHT");
+        let previous_mfcc = std::env::var_os("MIX_SUMMARY_MFCC_WEIGHT");
+        // SAFETY: no other lib test reads or writes these variables, and the
+        // previous values are restored immediately after the configuration read.
+        unsafe {
+            std::env::set_var("MIX_SUMMARY_WEIGHT", "0.5");
+            std::env::set_var("MIX_SUMMARY_MFCC_WEIGHT", "0.8");
+        }
+        let configured = MixWeights::from_env();
+        // SAFETY: restore the process environment changed by the block above.
+        unsafe {
+            match previous_summary {
+                Some(value) => std::env::set_var("MIX_SUMMARY_WEIGHT", value),
+                None => std::env::remove_var("MIX_SUMMARY_WEIGHT"),
+            }
+            match previous_mfcc {
+                Some(value) => std::env::set_var("MIX_SUMMARY_MFCC_WEIGHT", value),
+                None => std::env::remove_var("MIX_SUMMARY_MFCC_WEIGHT"),
+            }
+        }
+        assert_eq!(configured.summary, 0.5);
+        assert_eq!(configured.summary_weights.mfcc, 0.8);
+        assert_eq!(MixWeights::default().summary, 0.0);
+    }
+
+    #[test]
+    fn mfcc_similarity_is_high_for_similar_and_low_for_dissimilar() {
+        let similar_left = vec![1.0, 2.0, 3.0];
+        let similar_right = vec![1.1, 2.1, 3.1];
+        let dissimilar = vec![500.0, 500.0, 500.0];
+
+        let high = mfcc_similarity(Some(&similar_left), Some(&similar_right));
+        let low = mfcc_similarity(Some(&similar_left), Some(&dissimilar));
+        assert!(high > 0.9, "similar MFCC should score high, got {high}");
+        assert!(low < 0.5, "dissimilar MFCC should score low, got {low}");
+    }
+
+    #[test]
+    fn mfcc_similarity_missing_data_is_neutral() {
+        let values = vec![1.0, 2.0, 3.0];
+        assert_eq!(mfcc_similarity(None, Some(&values)), 0.5);
+        assert_eq!(mfcc_similarity(Some(&values), None), 0.5);
+        assert_eq!(mfcc_similarity(None, None), 0.5);
+    }
+
+    #[test]
+    fn chroma_similarity_captures_harmonic_relatedness() {
+        let left = vec![1.0, 0.0, 0.0, 0.0];
+        let same = vec![1.0, 0.0, 0.0, 0.0];
+        let orthogonal = vec![0.0, 1.0, 0.0, 0.0];
+
+        let high = chroma_similarity(Some(&left), Some(&same));
+        let low = chroma_similarity(Some(&left), Some(&orthogonal));
+        assert!(high > 0.99, "identical chroma should score ~1.0, got {high}");
+        assert!(low < 0.6, "orthogonal chroma should score low, got {low}");
+    }
+
+    #[test]
+    fn chroma_similarity_missing_data_is_neutral() {
+        let values = vec![1.0, 0.0, 0.0];
+        assert_eq!(chroma_similarity(None, Some(&values)), 0.5);
+        assert_eq!(chroma_similarity(Some(&values), None), 0.5);
+    }
+
+    #[test]
+    fn spectral_similarity_missing_data_is_neutral() {
+        let left = SummaryFeatures::default();
+        let right = SummaryFeatures::default();
+        assert_eq!(spectral_similarity(&left, &right), 0.5);
+    }
+
+    #[test]
+    fn rhythm_similarity_missing_data_is_neutral() {
+        let left = SummaryFeatures::default();
+        let right = SummaryFeatures::default();
+        assert_eq!(rhythm_similarity(&left, &right), 0.5);
+    }
+
+    #[test]
+    fn summary_similarity_score_zero_sub_weights_is_neutral() {
+        let left = track(1, 1, vec![1]);
+        let right = track(2, 2, vec![2]);
+        let weights = SummaryWeights {
+            mfcc: 0.0,
+            chroma: 0.0,
+            spectral: 0.0,
+            rhythm: 0.0,
+        };
+        assert_eq!(summary_similarity_score(&left, &right, &weights), 0.5);
+    }
+
+    #[test]
+    fn summary_similarity_score_missing_data_is_neutral() {
+        let left = track(1, 1, vec![1]);
+        let right = track(2, 2, vec![2]);
+        let weights = SummaryWeights::default();
+        // Both tracks have default (empty) summary features.
+        let score = summary_similarity_score(&left, &right, &weights);
+        assert_eq!(score, 0.5);
+    }
+
+    #[test]
+    fn parse_summary_features_extracts_expected_paths() {
+        let json = r#"{
+            "lowlevel": {
+                "mfcc": {"mean": [1.0, 2.0, 3.0]},
+                "spectral_centroid": {"mean": 1500.0},
+                "spectral_rolloff": {"mean": 3000.0}
+            },
+            "tonal": {
+                "hpcp": {"mean": [0.1, 0.2, 0.3]}
+            },
+            "rhythm": {
+                "bpm": 120.0,
+                "danceability": 1.5
+            }
+        }"#;
+        let features = parse_summary_features(Some(json));
+        assert_eq!(features.mfcc_mean, Some(vec![1.0, 2.0, 3.0]));
+        assert_eq!(features.hpcp_mean, Some(vec![0.1, 0.2, 0.3]));
+        assert_eq!(features.spectral_centroid_mean, Some(1500.0));
+        assert_eq!(features.spectral_rolloff_mean, Some(3000.0));
+        assert_eq!(features.bpm, Some(120.0));
+        assert_eq!(features.danceability, Some(1.5));
+    }
+
+    #[test]
+    fn parse_summary_features_handles_missing_and_malformed_data() {
+        assert_eq!(parse_summary_features(None).mfcc_mean, None);
+        assert_eq!(parse_summary_features(Some("not json")).mfcc_mean, None);
+        assert_eq!(parse_summary_features(Some("{}")).mfcc_mean, None);
+    }
+
+    #[test]
+    fn zero_summary_weight_preserves_anchored_ordering_score() {
+        let mut left = track(1, 1, vec![1]);
+        let mut right = track(2, 2, vec![2]);
+        left.summary_features.mfcc_mean = Some(vec![1.0, 2.0]);
+        right.summary_features.mfcc_mean = Some(vec![100.0, 200.0]);
+
+        let weights = MixWeights::default();
+        let base = 0.5;
+        let score = anchored_ordering_score(&left, &right, base, &weights);
+        let expected = base
+            + weights.sonic * transition_score(&left, &right)
+            - weights.diversity * diversity_penalty(&left, &right);
+        assert_eq!(score, expected);
     }
 }
 

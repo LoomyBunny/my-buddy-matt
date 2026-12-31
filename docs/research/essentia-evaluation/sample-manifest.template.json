@@ -34,6 +34,15 @@
       "genre": null,
       "history": null,
       "sonic_current": null,
+      "embedding": 0.60,
+      "summary": 0.25,
+      "sonic_combined": 0.15,
+      "summary_weights": {
+        "mfcc": 0.25,
+        "chroma": 0.25,
+        "spectral": 0.25,
+        "rhythm": 0.25
+      },
       "diversity": null
     }
   },

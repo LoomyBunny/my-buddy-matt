@@ -66,6 +66,11 @@ docker compose up -d
 | `MIX_HISTORY_WEIGHT` | `0.35`   | Local listening history weight                  |
 | `MIX_SONIC_WEIGHT`   | `0.15`   | Sonic transition weight                         |
 | `MIX_EMBEDDING_WEIGHT` | `0.0`  | Mean-embedding cosine similarity weight (opt-in) |
+| `MIX_SUMMARY_WEIGHT` | `0.0` | MusicExtractor summary-feature similarity weight (opt-in) |
+| `MIX_SUMMARY_MFCC_WEIGHT` | `0.25` | MFCC timbre sub-signal weight within summary similarity |
+| `MIX_SUMMARY_CHROMA_WEIGHT` | `0.25` | Chroma/HPCP harmonic sub-signal weight within summary similarity |
+| `MIX_SUMMARY_SPECTRAL_WEIGHT` | `0.25` | Spectral brightness sub-signal weight within summary similarity |
+| `MIX_SUMMARY_RHYTHM_WEIGHT` | `0.25` | Rhythm (BPM/danceability) sub-signal weight within summary similarity |
 | `MIX_DIVERSITY_WEIGHT` | `0.05` | Adjacent Artist/Album penalty weight          |
 | `MY_BUDDY_MATT_TEST_UP_NEXT_BATCH_SIZE` | `256` | Tracks per persistent Up Next scoring, ordering, and anchor batch |
 | `MY_BUDDY_MATT_TEST_UP_NEXT_CANDIDATE_LIMIT` | `25` | Maximum prepared candidates stored per Track |
@@ -101,7 +106,9 @@ Optional sonic Enrichment (BPM, key, energy, loudness, genre scores) is imported
 
 When `MIX_EMBEDDING_WEIGHT` is positive, anchored Mix and stateless local recommendation scoring adds mean-embedding cosine similarity, scaled from `[-1, 1]` to `[0, 1]`. Only vectors with identical, non-empty `models.embedding.sha256` provenance are compared. Missing, zero, or invalid embeddings and unknown or mismatched model identities receive a neutral `0.5` and never exclude a Track. The default weight `0.0` preserves the existing scoring, Mix selection/weights JSON, and ordering, and does not read embedding BLOBs or model provenance.
 
-This opt-in signal retains the greedy full-Library stateless ordering, whose comparison cost grows with the square of the candidate count and the 1280 vector dimensions. Evaluate it on a disposable Library copy before enabling it for a large Library. Prepared Up Next base lists do not use these request-specific anchored transitions.
+When `MIX_SUMMARY_WEIGHT` is positive, scoring also adds interpretable summary-feature similarity from the MusicExtractor summary: MFCC mean Euclidean distance (timbre), HPCP cosine similarity (harmonic relatedness), spectral centroid/rolloff difference (brightness), and BPM/danceability difference (rhythm). Each sub-signal has its own configurable weight (`MIX_SUMMARY_MFCC_WEIGHT`, `MIX_SUMMARY_CHROMA_WEIGHT`, `MIX_SUMMARY_SPECTRAL_WEIGHT`, `MIX_SUMMARY_RHYTHM_WEIGHT`; defaults `0.25` each) and missing data receives a neutral `0.5` per sub-signal, never exclusion. The default `MIX_SUMMARY_WEIGHT=0.0` preserves existing behavior exactly and does not read summary JSON.
+
+These opt-in signals retain the greedy full-Library stateless ordering, whose comparison cost grows with the square of the candidate count and the 1280 vector dimensions. Evaluate them on a disposable Library copy before enabling them for a large Library. Prepared Up Next base lists do not use these request-specific anchored transitions.
 
 ### Playback and recommendation contracts
 

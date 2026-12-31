@@ -5,8 +5,10 @@ import hashlib
 import importlib.util
 import json
 import math
+import os
 from pathlib import Path
 import sqlite3
+import struct
 import sys
 import tempfile
 import unittest
@@ -53,8 +55,34 @@ class FakeRanker:
             )
             if row[0] not in excluded
         ]
-        if self.spec.name == "current" and current != 13:
-            track_ids.reverse()
+        summary_total = sum(self.spec.summary_weights.values())
+        scores = {}
+        for track_id in track_ids:
+            sonic = float(track_id % 2 == current % 2)
+            embedding = float(track_id % 3 == current % 3)
+            summary_features = {
+                "mfcc": float(track_id % 4 == current % 4),
+                "chroma": float(track_id % 5 == current % 5),
+                "spectral": float(track_id % 6 == current % 6),
+                "rhythm": float(track_id % 7 == current % 7),
+            }
+            summary = (
+                sum(
+                    self.spec.summary_weights[field] * summary_features[field]
+                    for field in evaluation.SUMMARY_SUBSIGNAL_FIELDS
+                )
+                / summary_total
+                if summary_total
+                else 0.5
+            )
+            scores[track_id] = (
+                self.spec.sonic_weight * sonic
+                + self.spec.embedding_weight * embedding
+                + self.spec.summary_weight * summary
+                - track_id * 1e-9
+            )
+        if current != 13:
+            track_ids.sort(key=lambda track_id: (-scores[track_id], track_id))
         if self.drop_track and track_ids:
             track_ids.pop()
         tracks = [
@@ -64,9 +92,9 @@ class FakeRanker:
                 "artist_names": f"Artist {track_id}",
                 "album_id": track_id,
                 "album_title": f"Album {track_id}",
-                "score": float(len(track_ids) - index),
+                "score": scores[track_id],
             }
-            for index, track_id in enumerate(track_ids)
+            for track_id in track_ids
         ]
         return {
             "tracks": tracks,
@@ -162,7 +190,9 @@ class EssentiaEvaluationTests(unittest.TestCase):
                 energy REAL,
                 lufs REAL,
                 genre_scores_json TEXT,
-                provenance_json TEXT
+                provenance_json TEXT,
+                mean_embedding BLOB,
+                music_extractor_summary_json TEXT
             );
             CREATE TABLE recommendation_feedback (
                 id INTEGER PRIMARY KEY,
@@ -315,7 +345,7 @@ class EssentiaEvaluationTests(unittest.TestCase):
                 "embedding": {
                     "name": "fake-embedding",
                     "version": "fake-1",
-                    "sha256": fake_sha(f"embedding-{track_id}"),
+                    "sha256": fake_sha("shared-embedding"),
                 },
                 "classifier": {
                     "name": "fake-classifier",
@@ -324,8 +354,29 @@ class EssentiaEvaluationTests(unittest.TestCase):
                 },
             },
         }
+        embedding = None
+        if track_id != 5:
+            values = [0.0] * 1280 if track_id == 10 else [float(track_id), 1.0] + [0.0] * 1278
+            embedding = struct.pack("<1280f", *values)
+        summary = None
+        if track_id != 7:
+            summary = json.dumps(
+                {
+                    "lowlevel": {
+                        "mfcc": {"mean": [float(track_id), 2.0, 3.0]},
+                        "spectral_centroid": {"mean": 1500.0 + track_id},
+                        "spectral_rolloff": {"mean": 3000.0 + track_id},
+                    },
+                    "tonal": {"hpcp": {"mean": [1.0, 0.0, 0.0]}},
+                    "rhythm": {"bpm": 120.0 + track_id, "danceability": 1.5},
+                }
+            )
         connection.execute(
-            "INSERT INTO track_enrichment VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO track_enrichment "
+            "(track_id, analyzer_name, analyzer_version, model_version, source_media_file_id, "
+            "source_sha256, bpm, musical_key, energy, lufs, genre_scores_json, provenance_json, "
+            "mean_embedding, music_extractor_summary_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 track_id,
                 "fake-essentia",
@@ -339,6 +390,8 @@ class EssentiaEvaluationTests(unittest.TestCase):
                 None if track_id == 5 else -14.0,
                 json.dumps(scores),
                 json.dumps(provenance),
+                embedding,
+                summary,
             ),
         )
 
@@ -451,20 +504,31 @@ class EssentiaEvaluationTests(unittest.TestCase):
         }
 
     def decision(self):
+        criteria = []
+        for arm in evaluation.EXPERIMENTAL_ARMS:
+            criteria.extend(
+                [
+                    {
+                        "metric": f"{arm}_minus_current.explicit_feedback_primary.macro_ndcg_at_25",
+                        "operator": ">=",
+                        "value": -1.0,
+                        "rationale": "fake test criterion only; not a real maintainer threshold",
+                    },
+                    {
+                        "metric": f"arms.{arm}.manual_preferences.preferred_higher_rate",
+                        "operator": ">=",
+                        "value": 0.0,
+                        "rationale": "fake manual-listening criterion only",
+                    },
+                ]
+            )
         return {
             "schema_version": evaluation.DECISION_SCHEMA,
             "status": "PRE_REGISTERED",
             "acceptance_threshold": {
                 "status": "PRE_REGISTERED",
                 "primary_signal": "explicit_feedback",
-                "criteria": [
-                    {
-                        "metric": "current_minus_off.explicit_feedback_primary.macro_recall_at_25",
-                        "operator": ">=",
-                        "value": 0.0,
-                        "rationale": "fake test criterion only; not a real maintainer threshold",
-                    }
-                ],
+                "criteria": criteria,
                 "rationale": "fake pre-registration for deterministic tests",
             },
             "pre_registration": {
@@ -533,6 +597,8 @@ class EssentiaEvaluationTests(unittest.TestCase):
         report, output = self.run_evaluation()
         self.assertEqual(report["status"], "METRICS_COMPLETE__MAINTAINER_DECISION_PENDING")
         self.assertEqual(report["decision"]["go_no_go"], "PENDING")
+        self.assertEqual(report["recommendation"]["decision"], "GO")
+        self.assertTrue(report["recommendation"]["maintainer_decision_required"])
         self.assertFalse(report["decision"]["decision_recorded_by_maintainer"])
         self.assertEqual(report["evaluation_date"], "2026-12-27")
         self.assertEqual(
@@ -542,8 +608,27 @@ class EssentiaEvaluationTests(unittest.TestCase):
         self.assertEqual(report["source"]["manifest_sha256"], evaluation.sha256_file(self.manifest_path))
         self.assertIn("criteria_evaluation", report["decision"])
         self.assertEqual(len(report["cases"]), 3)
-        self.assertEqual(len(self.rankers), 2)
-        self.assertEqual([len(ranker.calls) for ranker in self.rankers], [3, 3])
+        self.assertEqual(len(self.rankers), len(evaluation.ARM_NAMES))
+        self.assertEqual(
+            [len(ranker.calls) for ranker in self.rankers],
+            [3] * len(evaluation.ARM_NAMES),
+        )
+        expected_tiers = {
+            "off": {"sonic": 0.0, "embedding": 0.0, "summary": 0.0},
+            "current": {"sonic": 0.15, "embedding": 0.0, "summary": 0.0},
+            "embedding": {"sonic": 0.15, "embedding": 0.60, "summary": 0.0},
+            "summary": {"sonic": 0.15, "embedding": 0.0, "summary": 0.25},
+            "combined": {"sonic": 0.15, "embedding": 0.60, "summary": 0.25},
+        }
+        for ranker in self.rankers:
+            tier = expected_tiers[ranker.spec.name]
+            self.assertEqual(ranker.spec.sonic_weight, tier["sonic"])
+            self.assertEqual(ranker.spec.embedding_weight, tier["embedding"])
+            self.assertEqual(ranker.spec.summary_weight, tier["summary"])
+            self.assertEqual(
+                dict(ranker.spec.summary_weights),
+                report["ranker"]["weights"]["summary_weights"],
+            )
         self.assertEqual(
             report["decision"]["pre_registered_decision_sha256"],
             evaluation.sha256_file(self.decision_path),
@@ -557,13 +642,40 @@ class EssentiaEvaluationTests(unittest.TestCase):
             report["source"]["manifest_sha256"],
         )
         for record in report["rankings_record"]:
-            off = set(record["arms"]["off"]["track_ids"])
-            current = set(record["arms"]["current"]["track_ids"])
-            self.assertEqual(off, current)
+            baseline = set(record["arms"]["current"]["track_ids"])
+            for arm in evaluation.ARM_NAMES:
+                self.assertEqual(set(record["arms"][arm]["track_ids"]), baseline)
+            self.assertEqual(
+                set(record["arms"]), set(evaluation.ARM_NAMES)
+            )
+        first_record = report["rankings_record"][0]["arms"]
+        expected_orders = {
+            "off": [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17],
+            "current": [3, 5, 7, 9, 11, 13, 15, 17, 2, 4, 6, 8, 10, 12, 14, 16],
+            "embedding": [7, 13, 4, 10, 16, 3, 5, 9, 11, 15, 17, 2, 6, 8, 12, 14],
+            "summary": [13, 5, 7, 9, 11, 15, 17, 3, 6, 8, 16, 2, 4, 10, 12, 14],
+            "combined": [13, 7, 16, 4, 10, 5, 9, 11, 15, 17, 3, 6, 8, 2, 12, 14],
+        }
+        self.assertEqual(
+            {
+                arm: first_record[arm]["track_ids"]
+                for arm in evaluation.ARM_NAMES
+            },
+            expected_orders,
+        )
         primary = report["metrics"]["arms"]["off"]["explicit_feedback_primary"]
         self.assertEqual(primary["evaluated_case_count"], 3)
         self.assertEqual(primary["relevant_count"], 3)
         self.assertEqual(primary["negative_count"], 3)
+        for arm in evaluation.EXPERIMENTAL_ARMS:
+            self.assertIn(
+                "macro_recall_at_25",
+                report["metrics"][f"{arm}_minus_current"]["explicit_feedback_primary"],
+            )
+            self.assertIn(
+                arm,
+                report["metrics"]["manual_preference_paired_vs_baseline"],
+            )
         self.assertEqual(
             report["metrics"]["arms"]["off"][
                 "same_anchor_cross_selection_mix_plays_supporting_only"
@@ -582,6 +694,11 @@ class EssentiaEvaluationTests(unittest.TestCase):
                 "all_missing_ordering_matches_current"
             ]
         )
+        self.assertIsNone(
+            missing_case["arms"]["current"]["missing_data"][
+                "all_missing_ordering_matches_baseline"
+            ]
+        )
         self.assertEqual(report["coverage"]["library"]["total_tracks"], 18)
         self.assertEqual(report["coverage"]["library"]["playable_tracks"], 18)
         self.assertIn(
@@ -591,21 +708,32 @@ class EssentiaEvaluationTests(unittest.TestCase):
             "valid_87_class_scores",
             report["coverage"]["library"]["experimental_87_class_genre_inference"],
         )
+        similarity = report["coverage"]["library"]["similarity_signals"]
+        self.assertEqual(similarity["mean_embedding"]["covered"], 7)
+        self.assertEqual(similarity["music_extractor_summary"]["covered"], 8)
+        self.assertEqual(similarity["mean_embedding"]["missing"], 11)
+        self.assertEqual(
+            similarity["summary_subsignals"]["mfcc"]["covered"], 8
+        )
         self.assertEqual(report["model_provenance"]["status"], "RECORDED_FROM_CURRENT_ENRICHMENT")
         first_provenance = report["model_provenance"]["records"][0]
         self.assertEqual(first_provenance["sql_identity"]["analyzer_name"], "fake-essentia")
         self.assertEqual(first_provenance["sql_identity"]["analyzer_version"], "fake-1")
         self.assertEqual(first_provenance["sql_identity"]["model_version"], "fake-1")
         provenance_text = json.dumps(report["model_provenance"])
-        self.assertIn(fake_sha("embedding-1"), provenance_text)
+        self.assertIn(fake_sha("shared-embedding"), provenance_text)
         self.assertIn(fake_sha("classifier-1"), provenance_text)
         self.assertNotIn(
             "3ed9af50d5367c0b9c795b294b00e7599e4943244f4cbd376869f3bfc87721b1",
             provenance_text,
         )
         self.assertEqual(evaluation.sha256_file(self.source), self.source_hash)
-        for arm in ("sonic-off", "sonic-current"):
-            connection = evaluation.read_only_connection(output / arm / "data" / "app.db")
+        copy_hashes = set()
+        for arm in evaluation.ARM_NAMES:
+            directory = evaluation.ARM_DIRECTORIES[arm]
+            database = output / directory / "data" / "app.db"
+            copy_hashes.add(evaluation.sha256_file(database))
+            connection = evaluation.read_only_connection(database)
             try:
                 remaining_feedback = {
                     row[0]
@@ -618,18 +746,18 @@ class EssentiaEvaluationTests(unittest.TestCase):
                 connection.close()
             self.assertEqual(remaining_feedback, {99, 100})
             self.assertEqual(remaining_listens, {99})
-        self.assertEqual(
-            evaluation.sha256_file(output / "sonic-off" / "data" / "app.db"),
-            evaluation.sha256_file(output / "sonic-current" / "data" / "app.db"),
-        )
+        self.assertEqual(len(copy_hashes), 1)
         for track_id in range(1, 19):
             self.assertEqual(
                 (self.music / f"track-{track_id}.flac").read_bytes(),
                 f"fake read-only audio {track_id}".encode("utf-8"),
             )
         markdown = (output / "report.md").read_text(encoding="utf-8")
-        self.assertIn("Go/no-go: PENDING", markdown)
+        self.assertIn("Maintainer go/no-go: PENDING", markdown)
+        self.assertIn("Generated recommendation: GO", markdown)
         self.assertIn("low-level descriptors", markdown)
+        self.assertIn("Coverage: similarity inputs", markdown)
+        self.assertIn("combined_minus_current", markdown)
         self.assertIn("experimental 87-class genre inference", markdown)
 
     def test_recall_ndcg_and_negative_avoidance_use_top_25(self):
@@ -821,7 +949,7 @@ class EssentiaEvaluationTests(unittest.TestCase):
             self.assertIsNone(record["models"]["embedding"]["sha256"])
             self.assertIsNone(record["models"]["classifier"]["sha256"])
             self.assertTrue(record["issues"])
-        self.assertNotIn(fake_sha("embedding-1"), json.dumps(records))
+        self.assertNotIn(fake_sha("shared-embedding"), json.dumps(records))
 
     def test_output_outside_disposable_root_is_rejected_without_creation(self):
         self.write_inputs()
@@ -866,8 +994,9 @@ class EssentiaEvaluationTests(unittest.TestCase):
             )
         finally:
             snapshot.close()
-        for arm in ("sonic-off", "sonic-current"):
-            connection = evaluation.read_only_connection(output / arm / "data" / "app.db")
+        for arm in evaluation.ARM_NAMES:
+            directory = evaluation.ARM_DIRECTORIES[arm]
+            connection = evaluation.read_only_connection(output / directory / "data" / "app.db")
             try:
                 self.assertEqual(
                     [row[0] for row in connection.execute("SELECT id FROM track_full_listens")],
@@ -987,6 +1116,7 @@ class EssentiaEvaluationTests(unittest.TestCase):
 
     def test_criterion_evaluation_distinguishes_pass_fail_and_not_meaningful(self):
         criterion = self.decision()["acceptance_threshold"]["criteria"][0]
+        criterion["metric"] = "current_minus_off.explicit_feedback_primary.macro_recall_at_25"
         report = {
             "metrics": {
                 "current_minus_off": {
@@ -1007,7 +1137,7 @@ class EssentiaEvaluationTests(unittest.TestCase):
             "NOT_MEANINGFUL",
         )
 
-    def test_cleanup_attempts_both_rankers_and_fails_closed(self):
+    def test_cleanup_attempts_every_ranker_and_fails_closed(self):
         closed = []
 
         class CloseFailRanker(FakeRanker):
@@ -1024,7 +1154,7 @@ class EssentiaEvaluationTests(unittest.TestCase):
 
         with self.assertRaisesRegex(evaluation.EvaluationError, "cleanup failed"):
             self.execute_current("cleanup-failure", factory=factory)
-        self.assertEqual(closed, ["off", "current"])
+        self.assertEqual(closed, list(evaluation.ARM_NAMES))
         self.assertFalse((self.root / "cleanup-failure" / "report.json").exists())
 
     def test_manifest_mutation_before_execution_is_rejected(self):
@@ -1131,6 +1261,289 @@ class EssentiaEvaluationTests(unittest.TestCase):
             any("conflicts" in issue for issue in record["issues"]),
             record["issues"],
         )
+
+    def test_all_missing_aggregate_preserves_control_and_skips_similarity_arms(self):
+        report, _ = self.run_evaluation(name="all-missing-aggregate")
+        cases = copy.deepcopy(report["cases"])
+        for case in cases:
+            for arm in evaluation.ARM_NAMES:
+                missing = case["arms"][arm]["missing_data"]
+                missing["all_low_level_missing"] = True
+                missing["all_missing_ordering_matches_current"] = False
+                missing["all_missing_ordering_matches_baseline"] = True
+        metrics = evaluation.aggregate_report_metrics(cases)
+        for arm in ("off", "current"):
+            self.assertEqual(
+                metrics["arms"][arm]["missing_data"][
+                    "all_low_level_missing_ordering_match_count"
+                ],
+                0,
+            )
+        for arm in evaluation.EXPERIMENTAL_ARMS:
+            self.assertIsNone(
+                metrics["arms"][arm]["missing_data"][
+                    "all_low_level_missing_ordering_match_count"
+                ]
+            )
+
+    def test_combined_tier_weights_must_sum_to_one(self):
+        manifest = self.manifest()
+        manifest["ranking"]["weights"]["embedding"] = 0.5
+        self.write_inputs(manifest=manifest)
+        with self.assertRaisesRegex(evaluation.EvaluationError, "sum to 1.0"):
+            evaluation.load_manifest(self.manifest_path)
+
+    def test_similarity_weight_defaults_are_normalized_and_recorded(self):
+        self.write_inputs()
+        manifest = evaluation.load_manifest(self.manifest_path)
+        weights = manifest["ranking"]["weights"]
+        self.assertEqual(weights["embedding"], 0.60)
+        self.assertEqual(weights["summary"], 0.25)
+        self.assertEqual(weights["sonic_combined"], 0.15)
+        self.assertEqual(
+            weights["summary_weights"], evaluation.DEFAULT_SUMMARY_WEIGHTS
+        )
+        tiers = evaluation.evaluation_arm_weights(weights)
+        self.assertEqual(
+            tiers,
+            {
+                "off": {"sonic": 0.0, "embedding": 0.0, "summary": 0.0},
+                "current": {"sonic": 0.15, "embedding": 0.0, "summary": 0.0},
+                "embedding": {"sonic": 0.15, "embedding": 0.60, "summary": 0.0},
+                "summary": {"sonic": 0.15, "embedding": 0.0, "summary": 0.25},
+                "combined": {"sonic": 0.15, "embedding": 0.60, "summary": 0.25},
+            },
+        )
+
+    def test_app_ranker_overrides_inherited_similarity_environment(self):
+        self.write_inputs()
+        manifest = evaluation.load_manifest(self.manifest_path)
+        weights = manifest["ranking"]["weights"]
+        data_dir = self.root / "environment-data"
+        data_dir.mkdir()
+        spec = evaluation.ArmSpec(
+            name="combined",
+            data_dir=data_dir,
+            music_dir=self.music,
+            scan_gate_dir=self.root / "environment-gate",
+            log_path=self.root / "environment.log",
+            weights=weights,
+            sonic_weight=weights["sonic_combined"],
+            binary_sha256=evaluation.sha256_file(self.fake_binary),
+            embedding_weight=weights["embedding"],
+            summary_weight=weights["summary"],
+            summary_weights=weights["summary_weights"],
+        )
+        process = mock.Mock()
+        process.poll.return_value = None
+        inherited = {
+            "MIX_SONIC_WEIGHT": "99",
+            "MIX_EMBEDDING_WEIGHT": "99",
+            "MIX_SUMMARY_WEIGHT": "99",
+            "MIX_SUMMARY_MFCC_WEIGHT": "99",
+            "MIX_SUMMARY_CHROMA_WEIGHT": "99",
+            "MIX_SUMMARY_SPECTRAL_WEIGHT": "99",
+            "MIX_SUMMARY_RHYTHM_WEIGHT": "99",
+        }
+        with (
+            mock.patch.dict(os.environ, inherited),
+            mock.patch.object(
+                evaluation.subprocess, "Popen", return_value=process
+            ) as popen,
+            mock.patch.object(
+                evaluation.AppRanker,
+                "_wait_until_ready_and_paused",
+                return_value=None,
+            ),
+        ):
+            ranker = evaluation.AppRanker(spec, self.fake_binary)
+            environment = popen.call_args.kwargs["env"]
+            self.assertEqual(environment["MIX_SONIC_WEIGHT"], "0.15")
+            self.assertEqual(environment["MIX_EMBEDDING_WEIGHT"], "0.6")
+            self.assertEqual(environment["MIX_SUMMARY_WEIGHT"], "0.25")
+            for field in evaluation.SUMMARY_SUBSIGNAL_FIELDS:
+                self.assertEqual(
+                    environment[f"MIX_SUMMARY_{field.upper()}_WEIGHT"], "0.25"
+                )
+            ranker.close()
+        off_environment = evaluation.ranker_environment(
+            weights, sonic_weight=0.0
+        )
+        self.assertEqual(off_environment["MIX_EMBEDDING_WEIGHT"], "0.0")
+        self.assertEqual(off_environment["MIX_SUMMARY_WEIGHT"], "0.0")
+
+    def test_manual_listening_criterion_is_required_before_ranking(self):
+        decision = self.decision()
+        decision["acceptance_threshold"]["criteria"] = [
+            criterion
+            for criterion in decision["acceptance_threshold"]["criteria"]
+            if criterion["metric"]
+            != "arms.summary.manual_preferences.preferred_higher_rate"
+        ]
+        self.write_inputs(decision=decision)
+        with self.assertRaisesRegex(evaluation.EvaluationError, "manual listening"):
+            self.execute_current("missing-listening-criterion", decision=decision)
+        self.assertEqual(self.rankers, [])
+        self.assertFalse((self.root / "missing-listening-criterion").exists())
+
+    def test_failed_criterion_generates_no_go_not_maintainer_decision(self):
+        decision = self.decision()
+        decision["acceptance_threshold"]["criteria"][0]["value"] = 2.0
+        report, _ = self.run_evaluation(name="recommendation-no-go", decision=decision)
+        self.assertEqual(report["recommendation"]["decision"], "NO-GO")
+        self.assertEqual(report["decision"]["go_no_go"], "PENDING")
+        self.assertFalse(report["decision"]["decision_recorded_by_maintainer"])
+
+    def test_not_meaningful_listening_generates_pending_recommendation(self):
+        manifest = self.manifest()
+        for case in manifest["cases"]:
+            case["manual_comparisons"] = []
+        report, _ = self.run_evaluation(
+            name="recommendation-pending", manifest=manifest
+        )
+        self.assertEqual(report["recommendation"]["decision"], "PENDING")
+        self.assertEqual(report["decision"]["go_no_go"], "PENDING")
+        self.assertTrue(
+            any(
+                result["status"] == "NOT_MEANINGFUL"
+                for result in report["decision"]["criteria_evaluation"]
+            )
+        )
+
+    def test_pre_similarity_schema_reads_as_zero_coverage(self):
+        connection = sqlite3.connect(self.source)
+        connection.execute("ALTER TABLE track_enrichment DROP COLUMN mean_embedding")
+        connection.execute(
+            "ALTER TABLE track_enrichment DROP COLUMN music_extractor_summary_json"
+        )
+        connection.commit()
+        connection.close()
+        report, _ = self.run_evaluation(name="pre-similarity-schema")
+        self.assertEqual(
+            report["status"], "METRICS_COMPLETE__MAINTAINER_DECISION_PENDING"
+        )
+        for scope in ("library", "reviewed_sample", "candidate_pool_union"):
+            coverage = report["coverage"][scope]
+            signals = coverage["similarity_signals"]
+            self.assertEqual(signals["mean_embedding"]["covered"], 0)
+            self.assertEqual(
+                signals["mean_embedding"]["missing"], coverage["playable_tracks"]
+            )
+            self.assertEqual(signals["music_extractor_summary"]["covered"], 0)
+
+    def test_equal_score_manual_pairs_are_ties_not_position_losses(self):
+        comparison = {
+            "preferred_track_id": 2,
+            "alternative_track_id": 3,
+            "reviewer": "Fake Reviewer",
+            "reviewed_at": "2026-01-01T00:00:00Z",
+            "rationale": "fake tie",
+        }
+        response = {
+            "tracks": [{"id": 2, "score": 1.0}, {"id": 3, "score": 1.0}]
+        }
+        result = evaluation.manual_preference_metrics([3, 2], [comparison], response)[0]
+        self.assertEqual(result["outcome"], "equal_score")
+        self.assertTrue(result["scores_equal"])
+        self.assertEqual(result["preferred_position"], 2)
+        self.assertEqual(result["alternative_position"], 1)
+        self.assertEqual(
+            evaluation.paired_manual_outcome(
+                "preferred_lower",
+                "equal_score",
+                win="experimental_win",
+                loss="experimental_loss",
+            ),
+            "indecisive",
+        )
+        report, _ = self.run_evaluation(name="equal-score-aggregate")
+        cases = copy.deepcopy(report["cases"])
+        for case in cases:
+            for arm in evaluation.ARM_NAMES:
+                manual = case["arms"][arm]["manual_preferences"]
+                case["arms"][arm]["manual_preferences"] = [
+                    {**item, "outcome": "equal_score", "scores_equal": True}
+                    for item in manual
+                ]
+        metrics = evaluation.aggregate_report_metrics(cases)
+        for arm in evaluation.ARM_NAMES:
+            manual = metrics["arms"][arm]["manual_preferences"]
+            self.assertEqual(manual["decisive_comparison_count"], 0)
+            self.assertIsNone(manual["preferred_higher_rate"])
+            self.assertEqual(manual["equal_score_rate"], 1.0)
+
+    def test_manual_scores_must_be_finite_numbers(self):
+        case = {
+            "case_id": "score-validation",
+            "current_track_id": 1,
+            "candidate_track_ids": [2, 3],
+        }
+        comparison = {"preferred_track_id": 2, "alternative_track_id": 3}
+        response = {
+            "tracks": [{"id": 2, "score": 1.0}, {"id": 3, "score": 1.0}],
+            "returned_count": 2,
+            "total_matching": 2,
+            "exhausted": True,
+            "ranking_profile": {
+                "name": "local-mix-v1",
+                "anchor_track_id": 1,
+                "ranking_date": "2026-12-27",
+            },
+        }
+        for invalid in (None, "1.0", True, float("nan"), float("inf")):
+            with self.subTest(invalid=invalid):
+                response["tracks"][1]["score"] = invalid
+                with self.assertRaisesRegex(evaluation.EvaluationError, "finite"):
+                    evaluation.manual_preference_metrics(
+                        [2, 3], [comparison], response
+                    )
+                with self.assertRaisesRegex(evaluation.EvaluationError, "finite"):
+                    evaluation.validate_ranker_response(
+                        response, case, "test", "local-mix-v1"
+                    )
+
+    def test_similarity_pair_coverage_checks_models_vectors_and_float32(self):
+        embedding = struct.pack("<1280f", *([1.0, 2.0] + [0.0] * 1278))
+
+        def summary(mfcc, hpcp):
+            return json.dumps(
+                {
+                    "lowlevel": {
+                        "mfcc": {"mean": mfcc},
+                        "spectral_centroid": {"mean": 1500.0},
+                        "spectral_rolloff": {"mean": 3000.0},
+                    },
+                    "tonal": {"hpcp": {"mean": hpcp}},
+                    "rhythm": {"bpm": 120.0, "danceability": 1.5},
+                }
+            )
+
+        def entry(summary_json, model):
+            value = {
+                "mean_embedding": embedding,
+                "music_extractor_summary_json": summary_json,
+            }
+            value.update(evaluation.similarity_input_metrics(value, fake_sha(model)))
+            return value
+
+        compatible_summary = summary([1.0, 2.0, 3.0], [1.0, 0.0])
+        incompatible_summary = summary([1.0, 2.0], [0.0, 0.0])
+        anchor = entry(compatible_summary, "model-a")
+        candidates = [
+            entry(incompatible_summary, "model-b"),
+            entry(incompatible_summary, "model-a"),
+            entry(compatible_summary, "model-a"),
+            entry(summary([1.0, 2.0, 3.0], [1e-50, 0.0]), "model-a"),
+            entry(summary([1.0, 2.0, 3.0], [1e50, 0.0]), "model-a"),
+        ]
+        self.assertTrue(all(c["mean_embedding_valid"] for c in candidates))
+        self.assertTrue(all(c["music_extractor_summary_valid"] for c in candidates))
+        counts = evaluation.similarity_pair_counts(anchor, candidates)
+        self.assertEqual(counts["mean_embedding"], 4)
+        self.assertEqual(counts["summary_mfcc"], 3)
+        self.assertEqual(counts["summary_chroma"], 1)
+        self.assertEqual(counts["summary_spectral_centroid"], 5)
+        self.assertEqual(counts["music_extractor_summary_fully_comparable"], 1)
 
 
 if __name__ == "__main__":
