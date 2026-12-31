@@ -1,0 +1,33 @@
+{% extends "base.html" %}
+{% block title %}Host tools &amp; settings{% endblock %}
+{% block content %}
+<section class="host-tools" aria-labelledby="host-tools-page-title">
+  <header class="page-header">
+    <p class="page-kicker">Instance management</p>
+    <h1 id="host-tools-page-title">Host tools &amp; settings</h1>
+    <p class="page-description">Manage Library Metadata and data sources here, separately from listening and browsing. Opening these pages does not contact an external service.</p>
+  </header>
+
+  <div class="host-tools-grid">
+    <section class="host-tool-card" aria-labelledby="host-tools-metadata">
+      <h3 id="host-tools-metadata">Library Metadata</h3>
+      <p>Review missing or conflicting Metadata, compare original and corrected values, and keep a history of your changes.</p>
+      <a class="button button-secondary" href="/metadata" hx-get="/metadata" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">Open Metadata Coverage</a>
+    </section>
+
+    <section class="host-tool-card" aria-labelledby="host-tools-musicbrainz">
+      <h3 id="host-tools-musicbrainz">MusicBrainz tools</h3>
+      <p>Choose one Album to inspect its codes, checks, saved responses, and source credits. Online actions require your explicit choice.</p>
+      <a class="button button-secondary" href="/albums" hx-get="/albums" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">Choose an Album</a>
+    </section>
+
+    <section class="host-tool-card" aria-labelledby="host-tools-credits">
+      <h3 id="host-tools-credits">Data Credits</h3>
+      <p>Review data sources, license terms, and how your files and extra data are handled.</p>
+      <a class="button button-secondary" href="/credits" hx-get="/credits" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">Open Data Credits and licenses</a>
+    </section>
+  </div>
+
+  <p class="host-tools-note">Metadata review works offline. MusicBrainz verification, search, refresh, and supplementary caching happen only after you press their explicit action buttons on an Album's tool page.</p>
+</section>
+{% endblock %}

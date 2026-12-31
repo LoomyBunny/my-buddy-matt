@@ -1,0 +1,30 @@
+{% if full_listens.is_empty() %}
+<p class="empty-note" data-recent-empty>No Full Listens yet. Earn a Full Listen by playing a Track, Album, or Mix to begin local listening history.</p>
+{% else %}
+<ol class="recent-track-list">
+  {% for listen in full_listens %}
+  <li class="recent-track" data-full-listen-id="{{ listen.id }}">
+    <div class="recent-track-header">
+      <div class="recent-track-identity">
+        <a class="recent-track-title" href="{{ listen.track.url }}" hx-get="{{ listen.track.url }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">{{ listen.track.title }}</a>
+        <span class="recent-track-artist">{{ listen.track.artist_names }}</span>
+        <span class="recent-track-context">
+          {% match listen.mix_id %}{% when Some with (id) %}Mix #{{ id }} · {% when None %}{% endmatch %}
+          {{ listen.track.album_title }} · {% if listen.is_autoplay %}Autoplay{% else %}Manual start{% endif %}
+        </span>
+      </div>
+      <time datetime="{{ listen.crossed_at }}" title="{{ listen.crossed_at }}" data-local-datetime>{{ listen.crossed_at_display() }}</time>
+    </div>
+    <details class="recent-track-details">
+      <summary>Full Listen details</summary>
+      <dl>
+        <div><dt>Session</dt><dd><code>{{ listen.session_id }}</code> · <a href="/recent?view=sessions" hx-get="/recent?view=sessions" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">View Session grouping</a></dd></div>
+        <div><dt>Context</dt><dd>{{ listen.track.album_title }} · {% if listen.is_autoplay %}Autoplay{% else %}Manual start{% endif %}</dd></div>
+        <div><dt>Full Listen</dt><dd><time datetime="{{ listen.crossed_at }}" title="{{ listen.crossed_at }}" data-local-datetime>{{ listen.crossed_at_display() }}</time> <code class="recent-exact-timestamp">{{ listen.crossed_at }}</code></dd></div>
+        <div><dt>Recorded</dt><dd><time datetime="{{ listen.recorded_at }}" title="{{ listen.recorded_at }}" data-local-datetime>{{ listen.recorded_at_display() }}</time> <code class="recent-exact-timestamp">{{ listen.recorded_at }}</code></dd></div>
+      </dl>
+    </details>
+  </li>
+  {% endfor %}
+</ol>
+{% endif %}

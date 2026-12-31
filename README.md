@@ -102,7 +102,7 @@ container's initial Library scan before selecting work.
 
 The app generates four daily Mix candidates from local listening history and embedded genres: Popular 30, Popular 90, Deep Cuts, and Discovery. Candidates are ephemeral — nothing is saved until you play a Track, which saves an immutable Mix snapshot. Track and Mix pages include persistent Like, Dislike, Not interested, and Exclude Artist controls; feedback changes future Mix and Up Next candidates without altering saved Mixes or listening history, and HTMX submission preserves the active Playback Session.
 
-Optional sonic Enrichment (BPM, key, energy, loudness, genre scores) is imported through `POST /api/enrichment/import`; only pinned model hashes are accepted. The container entrypoint supervises the app and one Essentia subprocess **in the same container**. After the initial Library scan, automatic mode analyzes only Tracks with no Enrichment row—current or stale rows are both skipped—and then exits without a restart loop. Later container starts repeat that selection, while persistent sidecars resume interrupted imports without repeating inference. Automatic imports use a transactional `require_absent` check so a competing importer cannot be overwritten. Explicit Album/Track runs remain available for deliberate reanalysis. See `docs/adr/0013-container-startup-essentia-enrichment.md` and `docs/essentia-batch.md`. The offline `/metadata` page reports real Library coverage and missing or conflicting metadata without making network requests.
+Optional sonic Enrichment (BPM, key, energy, loudness, genre scores) is imported through `POST /api/enrichment/import`; only pinned model hashes are accepted. The container entrypoint supervises the app and one Essentia subprocess **in the same container**. After the initial Library scan, automatic mode imports Enrichment only for Tracks with no Enrichment row—current or stale rows are both skipped—and then exits without a restart loop. Later container starts repeat that selection, while persistent sidecars resume interrupted imports without repeating inference. Automatic imports use a transactional `require_absent` check so a competing importer cannot be overwritten. Explicit Album/Track runs remain available for deliberate repeat Enrichment imports. See `docs/adr/0013-container-startup-essentia-enrichment.md` and `docs/essentia-batch.md`. The offline `/metadata` page opens with a concise issue summary; `issue` or `after` explicitly reveals coverage/provenance tables and bounded Track Metadata rows without making network requests.
 
 When `MIX_EMBEDDING_WEIGHT` is positive, anchored Mix and stateless local recommendation scoring adds mean-embedding cosine similarity, scaled from `[-1, 1]` to `[0, 1]`. Only vectors with identical, non-empty `models.embedding.sha256` provenance are compared. Missing, zero, or invalid embeddings and unknown or mismatched model identities receive a neutral `0.5` and never exclude a Track. The default weight `0.0` preserves the existing scoring, Mix selection/weights JSON, and ordering, and does not read embedding BLOBs or model provenance.
 
@@ -115,6 +115,16 @@ These opt-in signals retain the greedy full-Library stateless ordering, whose co
 ### Playback and recommendation contracts
 
 Playback Sessions, idempotent Full Listens, Mix Candidate saving, cursor-paginated Recent queries, listening aggregates, persistent prepared Up Next reads, and the stateless local recommendation endpoint are specified in [docs/playback-api.md](docs/playback-api.md). The active Playback Queue remains client-held; prepared lists and recommendations use local Library, Full Listen, Metadata, and Enrichment data without outbound calls.
+
+**Recent is flat by default:** `/recent` and the dashboard's five-Track **Continue Listening** preview show individual Full Listens newest first with Artist/Album and Manual start/Autoplay/Mix context. `/recent?view=sessions` is the optional grouped representation, with Sessions ordered by their latest Full Listen and qualifying Tracks grouped under the original manual selection. This presentation choice does not change Session-scoped attribution or persistence; the dated amendment is in [ADR-0007](docs/adr/0007-session-scoped-full-listens-and-fixed-auto-play.md).
+
+### Search, browse, artwork, and Host tools
+
+Global Search is submit-based, with up to six repeated Best Matches, direct matches before Artist-expanded results, exact/prefix/substring ordering, and independent 25-item Artist/Album/Track pages. Matching uses literal `%`/`_` characters and SQLite's ASCII-oriented `lower()` behavior; it does not claim full Unicode casefolding. Artists and Albums browse have independent server-side `q`/`page` filtering, and Albums browse matches titles only. See [docs/search-library.md](docs/search-library.md).
+
+Same-origin Artist/Album/Track artwork endpoints read conventional sidecars and embedded pictures from the configured Library without outbound requests or artwork persistence. Raster MIME is validated from bytes, paths must remain beneath the Music root, and missing/malformed/failed images retain deterministic SVG placeholders. Display corrections never become file lookup keys. See [docs/artwork.md](docs/artwork.md) for aggregate budgets, overload behavior, and the accepted trusted-local-writer containment risk.
+
+The secondary **Host tools & settings** destination groups Metadata, MusicBrainz, and Credits. Bare `/metadata` skips detail queries; advanced evidence remains explicitly available. MusicBrainz actions remain offline until pressed, and Purge requires both the native confirmation checkbox and independent server-side `confirmation=purge` validation. See [docs/host-tools-ui.md](docs/host-tools-ui.md).
 
 ### Read-only MusicBrainz/Picard pilot
 
@@ -225,7 +235,8 @@ SKIP_BUILD=1 IMAGE=ghcr.io/loomybunny/my-buddy-matt:latest ./scripts/container-s
 With Firefox, geckodriver, and ffmpeg installed, this boots the real app and checks the
 persistent volume/mute controls in headless Firefox. It covers Candidate saving
 and local Queue playback, keyboard input, native volume events, narrow layouts,
-HTMX Session preservation, full-reload Session destruction with volume
+compact player Details and open-Up-Next clearance, HTMX Session preservation,
+full-reload Session destruction with volume
 persistence, invalid or blocked browser storage, and verification that volume
 changes do not request the audio again or modify Media Files. The debug binary
 is rebuilt automatically so embedded assets are current; set `SKIP_BUILD=1` to
@@ -242,9 +253,9 @@ override the executable used to create the disposable 60-second FLAC fixture.
 
 With Firefox, geckodriver, and ffmpeg installed, this focused check boots the
 real binary with temporary fixture-derived Ogg audio and uses headless Firefox
-through WebDriver. It types matching and nonmatching Artist queries, checks
-keyboard focus and the empty state, follows repeated HTMX navigations, and
-verifies Daily Artists stability, restart determinism, rescan recomputation,
+through WebDriver. It submits matching, nonmatching, and blank Artist queries,
+checks keyboard focus and the conditional empty state, follows repeated HTMX
+navigations, and verifies Daily Artists stability, restart determinism, rescan recomputation,
 and unchanged SQLite schema. It uses only Python's standard library:
 
 ```sh
@@ -255,17 +266,21 @@ The debug binary is rebuilt automatically so embedded assets are current. Set
 `SKIP_BUILD=1` to reuse it, or set `BIN`, `FIREFOX`, `GECKODRIVER`, or `FFMPEG`
 to override tool locations.
 
-### Recent Sessions browser acceptance test
+### Recent browser acceptance test
 
 With Firefox, geckodriver, and ffmpeg installed, this focused check boots the
-real binary and verifies server-rendered Playback Sessions on `/recent`, the
-dashboard, and Mix pages. It covers manual Track/Album/Mix headers, autoplay
-counts, latest-Full-Listen ordering, keyboard-expandable ordered Full Listens,
-post-context grouping, empty states, dashboard limits and links, HTMX keyset
-pagination beyond 100 Sessions, responsive layouts, and exact-zero volume
-persistence. A real Album playback explicitly skips its starting Track before a
-later auto-played Track earns a Full Listen; the test verifies that only the
-later Track is stored and rendered, with no Track Skip or raw Play Event row.
+real binary and verifies track-centric, reverse-chronological Full Listens on
+`/recent` and the dashboard, plus optional Session grouping at
+`/recent?view=sessions`. It checks exact ordered Full Listen IDs/timestamps
+(including ties), Artist/context and localized timestamps, manual
+Track/Album/Mix grouping, starting-Track/autoplay attribution, keyboard-
+expandable Full Listen details, post-context grouping, empty states, dashboard
+limits and links, HTMX keyset pagination beyond 100 Sessions, responsive
+layouts, and exact-zero volume persistence. Mix pages are checked for the four-card picker
+and absence of embedded Recent history. A real Album playback explicitly skips
+its starting Track before a later auto-played Track earns a Full Listen; the
+test verifies that only the later Track is stored and rendered, with no Track
+Skip or raw Play Event row.
 It uses only Python's standard library:
 
 ```sh

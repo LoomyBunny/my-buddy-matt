@@ -3,7 +3,7 @@ use std::fmt::{Display, Formatter};
 use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, Local, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -335,7 +335,28 @@ pub struct FullListenResponse {
     pub counts_toward_mix: bool,
 }
 
+/// Server fallback for the browser's locale-aware timestamp formatter. The
+/// exact RFC 3339 value remains in datetime/title attributes and in Details.
+fn display_timestamp(value: &str) -> String {
+    DateTime::parse_from_rfc3339(value)
+        .map(|timestamp| {
+            timestamp
+                .with_timezone(&Local)
+                .format("%b %-d, %Y · %-I:%M %p")
+                .to_string()
+        })
+        .unwrap_or_else(|_| value.to_string())
+}
+
 impl FullListenResponse {
+    pub fn crossed_at_display(&self) -> String {
+        display_timestamp(&self.crossed_at)
+    }
+
+    pub fn recorded_at_display(&self) -> String {
+        display_timestamp(&self.recorded_at)
+    }
+
     fn from_row(row: FullListenRow) -> Self {
         let is_autoplay = row.track_playback_id != row.starting_track_playback_id;
         Self {
@@ -757,6 +778,16 @@ pub struct PlaybackSessionResponse {
     pub full_listens: Vec<FullListenResponse>,
 }
 
+impl PlaybackSessionResponse {
+    pub fn started_at_display(&self) -> String {
+        display_timestamp(&self.started_at)
+    }
+
+    pub fn latest_full_listen_at_display(&self) -> String {
+        display_timestamp(&self.latest_full_listen_at)
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct PlaybackSessionsPage {
     pub sessions: Vec<PlaybackSessionResponse>,
@@ -1151,7 +1182,7 @@ pub async fn mix_play_stats(
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_timestamp, validate_client_id};
+    use super::{display_timestamp, normalize_timestamp, validate_client_id};
 
     #[test]
     fn client_ids_and_timestamps_have_a_stable_contract() {
@@ -1163,5 +1194,14 @@ mod tests {
             "2026-12-25T11:00:00.000Z"
         );
         assert!(normalize_timestamp("yesterday", "crossed_at").is_err());
+    }
+
+    #[test]
+    fn display_timestamps_are_human_readable() {
+        let exact = "2026-12-25T12:00:00.000Z";
+        let display = display_timestamp(exact);
+        assert_ne!(display, exact);
+        assert!(!display.contains('T'));
+        assert!(display.contains("2026"));
     }
 }

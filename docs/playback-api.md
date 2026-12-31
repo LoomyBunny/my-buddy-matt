@@ -76,7 +76,9 @@ This operation is separate from Full Listen submission. It requires no raw `star
 
 ## Recent and audit queries
 
-### Grouped Sessions
+Recent has two representations of the same earned Full Listen rows. **The default is flat:** `/recent` and dashboard **Continue Listening** show individual Full Listens, so multiple qualifying Tracks from one Session are separate entries. **`GET /recent?view=sessions` is the optional grouped representation:** Sessions are ordered by their latest Full Listen and qualifying Tracks are nested under the original manual selection. This is a presentation choice only; Session attribution, Mix Play rules, and persistence are unchanged (see ADR-0007's 2026-12-31 amendment).
+
+### Grouped Sessions (optional `?view=sessions`)
 
 ```http
 GET /api/playback-sessions?limit=25&cursor=v1.123
@@ -111,7 +113,7 @@ Each Session's `full_listens` array is ordered by `crossed_at`, then Full Listen
 
 The single-Session route returns the same Session object or `404`.
 
-The server-rendered `GET /recent` page accepts the same `limit` and opaque `cursor` query parameters and defaults to 25 Sessions. Its **Older Sessions** link passes `next_cursor` unchanged through HTMX; subsequent pages also provide a **Newest Sessions** link. The dashboard previews five Sessions and the Mix page previews twelve, using the same grouped query rather than the flat audit feed. Every surface renders the original manual selection and starting Track, autoplay Full Listen counts, and a native expandable ordered list of qualifying Tracks. Sessions without Full Listens and Track Skips are absent.
+The server-rendered `GET /recent` page accepts the same `limit` and opaque `cursor` query parameters and defaults to 25 flat Full Listens ordered by `crossed_at` descending and Full Listen ID descending, including deterministic ties. `GET /recent?view=sessions` explicitly selects the grouped Session view. **Older** and **Newest** links preserve the selected view and pass `next_cursor` unchanged through HTMX. The dashboard's Continue Listening section previews five flat Full Listens with the same context and ordering; `/mixes` embeds no Recent history. Flat view renders Track title, Artist/Album/listening context, Manual start/Autoplay and optional Mix attribution, localized timestamps, and exact RFC 3339 values in its disclosure. Session view renders the original manual selection and starting Track, autoplay Full Listen counts, and a native expandable ordered list of qualifying Tracks. Sessions without Full Listens and Track Skips are absent from both representations.
 
 ### Flat Full Listen audit feed
 
@@ -130,7 +132,7 @@ This uses the same limit/cursor rules and returns:
 }
 ```
 
-Rows are ordered by `crossed_at` descending and ID descending. Recent rendering should consume the grouped Session query above, not flatten this audit feed.
+Rows are ordered by `crossed_at` descending and ID descending. The default flat Recent page and dashboard Continue Listening consume this feed; `?view=sessions` consumes the grouped Session query above.
 
 ### Listening aggregates
 
@@ -394,3 +396,13 @@ The `local-mix-v1` profile uses only local SQLite state: the existing all-time F
 8. After every selected/prepared boundary is exhausted, Genre Continuation uses the route above with the final Track as its pinned anchor and a rolling 50-Track exclusion window. It does not call prepared Up Next, refill, or `/api/recommendations/local`. The player prefetches one candidate during continuation playback, shares pending requests across repeated boundaries, independently filters recent IDs, and stops on an empty result or visible failure. A new manual selection or full reload aborts this phase and resets its window.
 
 The server deliberately does not store this active Queue or Genre Continuation history.
+
+## Playback-preserving navigation and Queue visibility
+
+Ordinary internal links and forms use the existing Askama/HTMX fragment pattern, so they do not remount the player or end the active Session. `#content` is the explicit HTMX history element: cache hits and cache-miss responses replace only its contents, never the sibling player, audio elements, client Session, or Queue. Legacy body snapshots are discarded once. Raw history cache-miss XHRs carry a navigation generation and a capture-phase load guard, so an aborted or out-of-order response cannot install stale content, titles, or focus after newer navigation. HTMX POST actions render the updated fragment directly; non-HTMX POST clients retain their existing redirect behavior. External attribution links remain ordinary external navigation. Dashboard Daily Mix cards link to stable `/mixes?candidate={kind}#mix-candidate-{kind}` Candidate URLs, and hash navigation focuses the target after an HTMX swap or history restore rather than the generic page H1.
+
+The selected Candidate detail and saved-Mix detail own **Play Mix** controls that synchronously capture their complete rendered Track context in order before any prepared Up Next append. Candidate summary cards expose only Open Mix and a first-Track trigger; they do not offer a context-incomplete Play Mix button. Individual Candidate and saved-Mix Track buttons remain Track-only selections. An unsaved Candidate Play Mix starts audio immediately with a provisional first-Track selection, but its Session selection is not fingerprint-final until confirmed, ready media playback has triggered the Candidate save and that save has returned a valid immutable Mix ID. Qualifying Full Listens during a slow save retain their first-crossing evidence in a Session-local pending list; no Full Listen is submitted as either Track or Mix while the save is unresolved. Success adopts the saved Mix before releasing pending listens in Queue order, including later Queue Tracks. Saved Candidates and immutable Mixes bypass this gate.
+
+A Candidate save failure (including exhaustion of its initial attempt plus two automatic retries for network/5xx failures) never pauses or replaces audio. The persistent player shows the accessible alert **“Mix not saved; listening history paused”** and a **Retry** control. Listens that crossed while unresolved are marked **unrecorded** and are not backfilled after Retry. Further listens remain blocked while failed or retry-pending. Retry success adopts the saved Mix before any later Full Listen, including later Queue Tracks, and a persistent status explains that earlier Full Listens remain unrecorded. Individual Candidate Track saves are independent: they retain intentional Track attribution and do not pause history or show the dedicated Play Mix warning. Candidate saving still occurs only after confirmed, ready media playback, never merely from viewing or clicking a control with failed/blockable audio.
+
+The persistent player's native **Up Next** disclosure renders only the upcoming entries in the existing client-held Session Queue. It remains available in the desktop player and the compact player's expanded Details layout. Prepared appends, skips, auto-play, refills, Genre Continuation, and new selections update that view without creating a server-held Queue or changing playback order. A ResizeObserver plus explicit player/Queue updates maintains `--player-height`, including an open Queue, so main/sidebar clearance follows the measured player. Track controls have Track/Artist/context-specific accessible names; the current row exposes its loading/playing/paused/ended/error state visually and through `aria-current` plus a described state label. Album context controls are labeled **Play Album**, **Play from here**, and **Play Mix** as appropriate.

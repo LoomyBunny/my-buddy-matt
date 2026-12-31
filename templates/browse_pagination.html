@@ -1,0 +1,16 @@
+<p class="search-limit-note">{{ results.pagination.summary }}</p>
+{% if results.pagination.total_pages > 1 %}
+<nav class="search-pagination" aria-label="{{ pagination_label }}">
+  {% match results.pagination.previous_url %}
+  {% when Some with (url) %}
+  <a href="{{ url }}" hx-get="{{ url }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true" rel="prev" data-search-page-link data-search-category="browse">Previous</a>
+  {% when None %}
+  {% endmatch %}
+  <span>Page {{ results.pagination.page }} of {{ results.pagination.total_pages }}</span>
+  {% match results.pagination.next_url %}
+  {% when Some with (url) %}
+  <a href="{{ url }}" hx-get="{{ url }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true" rel="next" data-search-page-link data-search-category="browse">Next</a>
+  {% when None %}
+  {% endmatch %}
+</nav>
+{% endif %}

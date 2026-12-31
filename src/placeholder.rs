@@ -1,6 +1,6 @@
 //! Deterministic SVG placeholders for Artists and Albums.
 //!
-//! When no downloaded image is available (Phase 2), a placeholder is computed
+//! When no local or embedded image is available, a placeholder is computed
 //! purely from the name: a hash determines the color and shape, and initials
 //! are extracted from the name. The same name always produces the same
 //! placeholder. Nothing is stored — zero schema changes.

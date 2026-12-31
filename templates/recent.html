@@ -1,24 +1,37 @@
 {% extends "base.html" %}
+{% block title %}Recent{% endblock %}
 {% block content %}
 <nav class="breadcrumbs" aria-label="Breadcrumb">
   <a href="/library" hx-get="/library" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">Library</a>
   <span aria-hidden="true">/</span>
-  <span>Recent Sessions</span>
+  <span>Recent</span>
 </nav>
 <section class="recent-sessions" aria-labelledby="recent-page-title">
-  <h2 id="recent-page-title">Recent Sessions</h2>
-  <p>Playback Sessions with Full Listens, grouped under their original manual Track, Album, or Mix selection.</p>
+  <div class="section-header page-header">
+    <div>
+      <h1 id="recent-page-title">Recent</h1>
+      <p class="page-description">{% if show_sessions %}Playback Sessions with Full Listens, grouped under their original manual Track, Album, or Mix selection.{% else %}Full Listens, newest first, with Artist and listening context. Open Details for Session grouping and exact timestamps.{% endif %}</p>
+    </div>
+    <nav class="recent-view-switch" aria-label="Recent history view">
+      <a href="/recent" hx-get="/recent" hx-target="#content" hx-swap="outerHTML" hx-push-url="true"{% if !show_sessions %} aria-current="page"{% endif %}>Tracks</a>
+      <a href="/recent?view=sessions" hx-get="/recent?view=sessions" hx-target="#content" hx-swap="outerHTML" hx-push-url="true"{% if show_sessions %} aria-current="page"{% endif %}>Sessions</a>
+    </nav>
+  </div>
+  {% if show_sessions %}
   {% include "recent_list.html" %}
+  {% else %}
+  {% include "recent_tracks.html" %}
+  {% endif %}
   {% if pagination.visible %}
-  <nav class="recent-pagination" aria-label="Recent Session pages">
+  <nav class="recent-pagination" aria-label="Recent history pages">
     {% match pagination.newest_url %}
     {% when Some with (url) %}
-    <a href="{{ url }}" hx-get="{{ url }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true" rel="first">Newest Sessions</a>
+    <a href="{{ url }}" hx-get="{{ url }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true" rel="first">Newest</a>
     {% when None %}
     {% endmatch %}
     {% match pagination.next_url %}
     {% when Some with (url) %}
-    <a href="{{ url }}" hx-get="{{ url }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true" rel="next">Older Sessions</a>
+    <a href="{{ url }}" hx-get="{{ url }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true" rel="next">Older</a>
     {% when None %}
     {% endmatch %}
   </nav>

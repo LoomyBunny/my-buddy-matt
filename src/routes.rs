@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use askama::Template;
 use axum::body::Body;
-use axum::extract::{Path, Query, State};
+use axum::extract::{FromRequest, Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post, put};
@@ -16,6 +16,7 @@ use sqlx::SqlitePool;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
 
+use crate::artwork;
 use crate::db::HOST_ROLE;
 use crate::enrichment;
 use crate::feedback;
@@ -26,6 +27,7 @@ use crate::musicbrainz::{self, MusicBrainzService};
 use crate::placeholder::Placeholder;
 use crate::playback::{self, FullListenRequest};
 use crate::scan_lifecycle;
+use crate::search;
 use crate::up_next;
 
 const HTMX_JS: &[u8] = include_bytes!("../static/htmx.min.js");
@@ -128,9 +130,13 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/api/musicbrainz/albums/:id/baseline",
             get(album_musicbrainz_baseline),
         )
+        .route("/host-tools", get(host_tools_page))
         .route("/credits", get(credits_page))
         .route("/tracks/:id", get(track_page))
         .route("/tracks/:id/audio", get(track_audio))
+        .route("/tracks/:id/artwork", get(track_artwork))
+        .route("/albums/:id/artwork", get(album_artwork))
+        .route("/artists/:id/artwork", get(artist_artwork))
         .route("/api/status", get(status))
         .route("/api/playback-sessions", get(list_playback_sessions))
         .route(
@@ -232,6 +238,7 @@ struct LibraryTemplate<'a> {
     scan_state: &'a str,
     scanning: bool,
     artists: Vec<ArtistRow>,
+    artist_total: usize,
     scan: Option<ScanStatus>,
     scan_errors: Vec<ScanError>,
 }
@@ -243,6 +250,7 @@ struct LibraryLiveTemplate<'a> {
     scan_state: &'a str,
     scanning: bool,
     artists: Vec<ArtistRow>,
+    artist_total: usize,
     scan: Option<ScanStatus>,
     scan_errors: Vec<ScanError>,
 }
@@ -253,6 +261,14 @@ struct LibraryData {
     scan_errors: Vec<ScanError>,
     scanning: bool,
     scan_state: String,
+}
+
+const LIBRARY_ARTIST_PREVIEW_COUNT: usize = 25;
+
+fn library_artist_preview(artists: &mut Vec<ArtistRow>) -> usize {
+    let total = artists.len();
+    artists.truncate(LIBRARY_ARTIST_PREVIEW_COUNT);
+    total
 }
 
 #[derive(sqlx::FromRow, Clone)]
@@ -267,6 +283,12 @@ struct AlbumSummary {
     title: String,
     album_artist_name: String,
     track_count: i64,
+}
+
+impl AlbumSummary {
+    fn placeholder_svg(&self) -> String {
+        Placeholder::from_name(&self.title).svg()
+    }
 }
 
 #[derive(Template)]
@@ -323,11 +345,39 @@ struct MixPreview {
     url: String,
 }
 
+#[derive(Debug, Clone)]
+struct SearchFormView {
+    action: &'static str,
+    query: String,
+    label: &'static str,
+    input_id: &'static str,
+    required: bool,
+}
+
+impl SearchFormView {
+    fn new(
+        action: &'static str,
+        query: &str,
+        label: &'static str,
+        input_id: &'static str,
+        required: bool,
+    ) -> Self {
+        Self {
+            action,
+            query: query.to_string(),
+            label,
+            input_id,
+            required,
+        }
+    }
+}
+
 #[derive(Template)]
 #[template(path = "dashboard.html")]
 struct DashboardTemplate {
     htmx: bool,
-    recent: Vec<playback::PlaybackSessionResponse>,
+    search: SearchFormView,
+    full_listens: Vec<playback::FullListenResponse>,
     mix_previews: Vec<MixPreview>,
     random_artists: Vec<ArtistCard>,
 }
@@ -336,38 +386,40 @@ struct DashboardTemplate {
 #[template(path = "artists.html")]
 struct ArtistsPageTemplate {
     htmx: bool,
-    artists: Vec<ArtistCard>,
+    search: SearchFormView,
+    results: search::BrowseResults<search::ArtistMatch>,
+    pagination_label: &'static str,
 }
 
 #[derive(Template)]
 #[template(path = "albums.html")]
 struct AlbumsPageTemplate {
     htmx: bool,
-    albums: Vec<AlbumSummary>,
-}
-
-#[derive(sqlx::FromRow)]
-struct SearchTrackRow {
-    id: i64,
-    title: String,
-    artist_names: String,
-    album_title: String,
+    search: SearchFormView,
+    results: search::BrowseResults<search::AlbumMatch>,
+    pagination_label: &'static str,
 }
 
 #[derive(Template)]
 #[template(path = "search.html")]
 struct SearchTemplate {
     htmx: bool,
-    query: String,
-    artists: Vec<ArtistBasic>,
-    albums: Vec<AlbumSummary>,
-    tracks: Vec<SearchTrackRow>,
-    has_results: bool,
+    search: SearchFormView,
+    results: search::Results,
 }
 
 #[derive(Debug, Deserialize)]
 struct SearchQuery {
     q: Option<String>,
+    artist_page: Option<String>,
+    album_page: Option<String>,
+    track_page: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BrowseQuery {
+    q: Option<String>,
+    page: Option<String>,
 }
 
 #[derive(Template)]
@@ -384,6 +436,7 @@ struct AlbumTracksTemplate {
 struct TrackDetailRow {
     id: i64,
     title: String,
+    normalized_identity_key: Option<String>,
     preferred_media_file_id: Option<i64>,
     album_id: i64,
     album_title: String,
@@ -411,11 +464,21 @@ struct MediaFileView {
     identity_diagnostic: Option<String>,
 }
 
+struct TrackMetadataView {
+    title: String,
+    artist_names: String,
+    album_title: String,
+    genres: String,
+    artists_corrected: bool,
+}
+
 #[derive(Template)]
 #[template(path = "track.html")]
 struct TrackTemplate {
     htmx: bool,
     track: TrackDetailRow,
+    metadata: TrackMetadataView,
+    feedback: feedback::FeedbackView,
     album_placeholder_svg: String,
     duration_display: String,
     artists: Vec<ArtistBasic>,
@@ -508,21 +571,22 @@ async fn dashboard_page(
 ) -> Result<Html<String>, Response> {
     let host = load_host(&state.pool).await?;
 
-    // Grouped Playback Sessions, not individual Full Listen callbacks.
-    let recent = playback::recent_sessions(&state.pool, host.id, 5, None)
+    // Continue Listening is a compact, reverse-chronological Track preview.
+    // Optional Session grouping remains available at /recent?view=sessions.
+    let full_listens = playback::recent_full_listens(&state.pool, host.id, 5, None)
         .await
         .map_err(playback::error_response)?
-        .sessions;
+        .full_listens;
 
     // Preview every Mix kind without generating or saving candidates just to
-    // render the dashboard. The full candidates are available at /mixes.
+    // render the dashboard. Each preview deep-links to its stable candidate.
     let mix_previews: Vec<MixPreview> = MixKind::ALL
         .into_iter()
         .map(|kind| MixPreview {
             kind,
             kind_label: kind.label().to_string(),
             description: kind.description().to_string(),
-            url: "/mixes".to_string(),
+            url: format!("/mixes?candidate={}#{}", kind.as_str(), kind.anchor_id()),
         })
         .collect();
 
@@ -536,136 +600,108 @@ async fn dashboard_page(
 
     let template = DashboardTemplate {
         htmx: is_htmx(&headers),
-        recent,
+        search: SearchFormView::new(
+            "/search",
+            "",
+            "Search Artists, Albums, and Tracks",
+            "library-search",
+            true,
+        ),
+        full_listens,
         mix_previews,
         random_artists,
     };
     render_template(&template)
 }
 
+const MAX_SEARCH_QUERY_CHARS: usize = 200;
+
+fn normalize_query(raw: Option<String>) -> Result<String, Response> {
+    let query = raw.unwrap_or_default().trim().to_string();
+    if query.chars().count() > MAX_SEARCH_QUERY_CHARS {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Search query must contain at most 200 characters",
+        )
+            .into_response());
+    }
+    Ok(query)
+}
+
 async fn search_page(
     State(state): State<Arc<AppState>>,
-    Query(search): Query<SearchQuery>,
+    Query(params): Query<SearchQuery>,
     headers: HeaderMap,
 ) -> Result<Html<String>, Response> {
-    let query = search.q.unwrap_or_default();
-    let query = query.trim().to_string();
-
-    let (artists, albums, tracks) = if query.is_empty() {
-        (Vec::new(), Vec::new(), Vec::new())
-    } else {
-        let artists = sqlx::query_as::<_, ArtistBasic>(
-            "SELECT ar.id, ar.name FROM artists ar \
-             WHERE instr(lower(ar.name), lower(?)) > 0 AND ( \
-               EXISTS ( \
-                 SELECT 1 FROM albums a JOIN tracks t ON t.album_id = a.id \
-                 WHERE a.album_artist_id = ar.id AND t.preferred_media_file_id IS NOT NULL \
-               ) OR EXISTS ( \
-                 SELECT 1 FROM track_artists ta JOIN tracks t ON t.id = ta.track_id \
-                 WHERE ta.artist_id = ar.id AND t.preferred_media_file_id IS NOT NULL \
-               ) \
-             ) \
-             ORDER BY lower(ar.name), ar.name, ar.id LIMIT 25",
-        )
-        .bind(&query)
-        .fetch_all(&state.pool)
-        .await
-        .map_err(|error| internal_error(error, "failed to search Artists"))?;
-
-        let albums = sqlx::query_as::<_, AlbumSummary>(
-            "SELECT a.id, a.title, ar.name AS album_artist_name, \
-               (SELECT COUNT(*) FROM tracks t \
-                WHERE t.album_id = a.id AND t.preferred_media_file_id IS NOT NULL) AS track_count \
-             FROM albums a \
-             JOIN artists ar ON ar.id = a.album_artist_id \
-             WHERE instr(lower(a.title), lower(?)) > 0 AND EXISTS ( \
-               SELECT 1 FROM tracks t \
-               WHERE t.album_id = a.id AND t.preferred_media_file_id IS NOT NULL \
-             ) \
-             ORDER BY lower(a.title), a.title, a.id LIMIT 25",
-        )
-        .bind(&query)
-        .fetch_all(&state.pool)
-        .await
-        .map_err(|error| internal_error(error, "failed to search Albums"))?;
-
-        let tracks = sqlx::query_as::<_, SearchTrackRow>(
-            "SELECT t.id, t.title, \
-               COALESCE(( \
-                 SELECT group_concat(ordered_artists.name, ', ') FROM ( \
-                   SELECT ar.name AS name FROM track_artists ta \
-                   JOIN artists ar ON ar.id = ta.artist_id \
-                   WHERE ta.track_id = t.id \
-                   ORDER BY ta.position, ar.name \
-                 ) ordered_artists \
-               ), album_artist.name) AS artist_names, \
-               a.title AS album_title \
-             FROM tracks t \
-             JOIN albums a ON a.id = t.album_id \
-             JOIN artists album_artist ON album_artist.id = a.album_artist_id \
-             WHERE t.preferred_media_file_id IS NOT NULL \
-               AND instr(lower(t.title), lower(?)) > 0 \
-             ORDER BY lower(t.title), t.title, t.id LIMIT 25",
-        )
-        .bind(&query)
-        .fetch_all(&state.pool)
-        .await
-        .map_err(|error| internal_error(error, "failed to search Tracks"))?;
-
-        (artists, albums, tracks)
+    let query = normalize_query(params.q)?;
+    let requested = search::Pages {
+        artists: search::page_number(params.artist_page.as_deref()),
+        albums: search::page_number(params.album_page.as_deref()),
+        tracks: search::page_number(params.track_page.as_deref()),
     };
-
-    let has_results = !artists.is_empty() || !albums.is_empty() || !tracks.is_empty();
+    let results = search::search(&state.pool, &query, requested)
+        .await
+        .map_err(|error| internal_error(error, "failed to search the Library"))?;
     let template = SearchTemplate {
         htmx: is_htmx(&headers),
-        query,
-        artists,
-        albums,
-        tracks,
-        has_results,
+        search: SearchFormView::new(
+            "/search",
+            &results.query,
+            "Search Artists, Albums, and Tracks",
+            "library-search",
+            true,
+        ),
+        results,
     };
     render_template(&template)
 }
 
 async fn artists_page(
     State(state): State<Arc<AppState>>,
+    Query(params): Query<BrowseQuery>,
     headers: HeaderMap,
 ) -> Result<Html<String>, Response> {
-    let data = load_library_data(&state.pool).await?;
-    let artists: Vec<ArtistCard> = data.artists.iter().map(artist_card).collect();
-
+    let query = normalize_query(params.q)?;
+    let page = search::page_number(params.page.as_deref());
+    let results = search::browse_artists(&state.pool, &query, page)
+        .await
+        .map_err(|error| internal_error(error, "failed to load Artists"))?;
     let template = ArtistsPageTemplate {
         htmx: is_htmx(&headers),
-        artists,
+        search: SearchFormView::new(
+            "/artists",
+            &results.query,
+            "Search Artists",
+            "artist-search",
+            false,
+        ),
+        results,
+        pagination_label: "Artist pages",
     };
     render_template(&template)
 }
 
 async fn albums_page(
     State(state): State<Arc<AppState>>,
+    Query(params): Query<BrowseQuery>,
     headers: HeaderMap,
 ) -> Result<Html<String>, Response> {
-    // Albums need a destination for the sidebar, but album-grid thumbnails
-    // and search are explicitly deferred by issue #12.
-    let albums = sqlx::query_as::<_, AlbumSummary>(
-        "SELECT a.id, a.title, ar.name AS album_artist_name, \
-            (SELECT COUNT(*) FROM tracks t \
-             WHERE t.album_id = a.id AND t.preferred_media_file_id IS NOT NULL) AS track_count \
-         FROM albums a \
-         JOIN artists ar ON ar.id = a.album_artist_id \
-         WHERE EXISTS ( \
-           SELECT 1 FROM tracks t \
-           WHERE t.album_id = a.id AND t.preferred_media_file_id IS NOT NULL \
-         ) \
-         ORDER BY lower(a.title), a.title, a.id",
-    )
-    .fetch_all(&state.pool)
-    .await
-    .map_err(|error| internal_error(error, "failed to load Albums"))?;
-
+    let query = normalize_query(params.q)?;
+    let page = search::page_number(params.page.as_deref());
+    let results = search::browse_albums(&state.pool, &query, page)
+        .await
+        .map_err(|error| internal_error(error, "failed to load Albums"))?;
     let template = AlbumsPageTemplate {
         htmx: is_htmx(&headers),
-        albums,
+        search: SearchFormView::new(
+            "/albums",
+            &results.query,
+            "Search Albums",
+            "album-search",
+            false,
+        ),
+        results,
+        pagination_label: "Album pages",
     };
     render_template(&template)
 }
@@ -677,18 +713,20 @@ async fn library_page(
     let data = load_library_data(&state.pool).await?;
     let music_dir = state.music_dir.display().to_string();
     let LibraryData {
-        artists,
+        mut artists,
         scan,
         scan_errors,
         scanning,
         scan_state,
     } = data;
+    let artist_total = library_artist_preview(&mut artists);
     let template = LibraryTemplate {
         music_dir: &music_dir,
         htmx: is_htmx(&headers),
         scan_state: &scan_state,
         scanning,
         artists,
+        artist_total,
         scan,
         scan_errors,
     };
@@ -699,17 +737,19 @@ async fn library_fragment(State(state): State<Arc<AppState>>) -> Result<Html<Str
     let data = load_library_data(&state.pool).await?;
     let music_dir = state.music_dir.display().to_string();
     let LibraryData {
-        artists,
+        mut artists,
         scan,
         scan_errors,
         scanning,
         scan_state,
     } = data;
+    let artist_total = library_artist_preview(&mut artists);
     let template = LibraryLiveTemplate {
         music_dir: &music_dir,
         scan_state: &scan_state,
         scanning,
         artists,
+        artist_total,
         scan,
         scan_errors,
     };
@@ -729,18 +769,20 @@ async fn rescan(
     if is_htmx(&headers) {
         let data = load_library_data(&state.pool).await?;
         let LibraryData {
-            artists,
+            mut artists,
             scan,
             scan_errors,
             scanning,
             scan_state,
         } = data;
         let music_dir = state.music_dir.display().to_string();
+        let artist_total = library_artist_preview(&mut artists);
         let template = LibraryLiveTemplate {
             music_dir: &music_dir,
             scan_state: &scan_state,
             scanning,
             artists,
+            artist_total,
             scan,
             scan_errors,
         };
@@ -969,6 +1011,12 @@ struct AlbumMusicBrainzTemplate {
 }
 
 #[derive(Template)]
+#[template(path = "host_tools.html")]
+struct HostToolsTemplate {
+    htmx: bool,
+}
+
+#[derive(Template)]
 #[template(path = "credits.html")]
 struct CreditsTemplate {
     htmx: bool,
@@ -992,6 +1040,11 @@ struct SupplementaryMusicBrainzForm {
     entity_type: Option<String>,
     mbid: String,
     refresh: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PurgeMusicBrainzForm {
+    confirmation: Option<String>,
 }
 
 async fn album_musicbrainz_page(
@@ -1160,7 +1213,7 @@ async fn reject_album_musicbrainz_candidate(
     State(state): State<Arc<AppState>>,
     Path((id, mbid)): Path<(i64, String)>,
     headers: HeaderMap,
-) -> Result<Redirect, Response> {
+) -> Result<Response, Response> {
     require_explicit_instance_action(&headers, &state.expected_authorities)?;
     let host = load_host(&state.pool).await?;
     state
@@ -1168,21 +1221,56 @@ async fn reject_album_musicbrainz_candidate(
         .reject_candidate(id, host.id, &mbid)
         .await
         .map_err(musicbrainz_error_response)?;
-    Ok(Redirect::to(&format!("/albums/{id}/musicbrainz")))
+    if is_htmx(&headers) {
+        render_album_musicbrainz_page(
+            state,
+            &headers,
+            id,
+            Some("The explicitly selected candidate was rejected.".into()),
+        )
+        .await
+    } else {
+        Ok(Redirect::to(&format!("/albums/{id}/musicbrainz")).into_response())
+    }
 }
 
 async fn purge_album_musicbrainz(
     State(state): State<Arc<AppState>>,
     Path(id): Path<i64>,
     headers: HeaderMap,
-) -> Result<Redirect, Response> {
+    request: Request,
+) -> Result<Response, Response> {
+    // Authority is deliberately checked before any body/form extraction. The
+    // extractor still runs below only after this guard, preserving Axum's
+    // content-type and malformed-urlencoding rejections without letting them
+    // bypass the explicit Instance-action boundary.
     require_explicit_instance_action(&headers, &state.expected_authorities)?;
+    let Form(form) = Form::<PurgeMusicBrainzForm>::from_request(request, &())
+        .await
+        .map_err(IntoResponse::into_response)?;
+    if form.confirmation.as_deref() != Some("purge") {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "explicit purge confirmation is required",
+        )
+            .into_response());
+    }
     state
         .musicbrainz
         .purge(id)
         .await
         .map_err(musicbrainz_error_response)?;
-    Ok(Redirect::to(&format!("/albums/{id}/musicbrainz")))
+    if is_htmx(&headers) {
+        render_album_musicbrainz_page(
+            state,
+            &headers,
+            id,
+            Some("This Album's cached responses and verification were purged.".into()),
+        )
+        .await
+    } else {
+        Ok(Redirect::to(&format!("/albums/{id}/musicbrainz")).into_response())
+    }
 }
 
 async fn cache_album_musicbrainz_supplementary(
@@ -1206,6 +1294,12 @@ async fn cache_album_musicbrainz_supplementary(
         .map_err(musicbrainz_error_response)?;
     render_album_musicbrainz_page(state, &headers, id,
         Some("Supplementary raw response cached with CC BY-NC-SA 3.0 provenance; its fields remain unused and undisplayed.".into())).await
+}
+
+async fn host_tools_page(headers: HeaderMap) -> Result<Html<String>, Response> {
+    render_template(&HostToolsTemplate {
+        htmx: is_htmx(&headers),
+    })
 }
 
 async fn credits_page(headers: HeaderMap) -> Result<Html<String>, Response> {
@@ -1339,7 +1433,8 @@ async fn track_page(
     headers: HeaderMap,
 ) -> Result<Html<String>, Response> {
     let track = sqlx::query_as::<_, TrackDetailRow>(
-        "SELECT t.id, t.title, t.preferred_media_file_id, t.album_id, a.title AS album_title, \
+        "SELECT t.id, t.title, t.normalized_identity_key, t.preferred_media_file_id, \
+                t.album_id, a.title AS album_title, \
                 ar.id AS album_artist_id, ar.name AS album_artist_name, \
                 t.disc_number, t.track_number, t.year, t.genre, t.duration_ms \
          FROM tracks t \
@@ -1356,6 +1451,17 @@ async fn track_page(
     if track.preferred_media_file_id.is_none() {
         return Err(not_found());
     }
+
+    let host = load_host(&state.pool).await?;
+    let effective = corrections::load_effective_metadata(&state.pool, host.id, id)
+        .await
+        .map_err(|error| internal_error(error, "failed to load effective Track Metadata"))?
+        .ok_or_else(not_found)?;
+    let return_to = format!("/tracks/{id}");
+    let feedback_view =
+        feedback::load_track_view(&state.pool, host.id, id, &format!("track:{id}"), &return_to)
+            .await
+            .map_err(|error| internal_error(error, "failed to load Track feedback"))?;
 
     let artists = sqlx::query_as::<_, ArtistBasic>(
         "SELECT ar.id, ar.name FROM track_artists ta \
@@ -1388,15 +1494,41 @@ async fn track_page(
         })
         .collect();
     let duration_display = format_duration(track.duration_ms);
-    let artist_names = artists
+    let mut artist_names = artists
         .iter()
         .map(|artist| artist.name.as_str())
         .collect::<Vec<_>>()
         .join(", ");
-    let album_placeholder_svg = Placeholder::from_name(&track.album_title).svg();
+    if artist_names.is_empty() {
+        artist_names = track.album_artist_name.clone();
+    }
+    let display_value = |value: &str| {
+        if value.trim().is_empty() {
+            "Unknown".to_string()
+        } else {
+            value.to_string()
+        }
+    };
+    let metadata = TrackMetadataView {
+        title: display_value(&effective.title),
+        artist_names: display_value(&effective.artist_names),
+        album_title: display_value(&effective.album_title),
+        genres: if effective.genres.is_empty() {
+            "Unknown / neutral".to_string()
+        } else {
+            effective.genres.join(", ")
+        },
+        artists_corrected: effective
+            .corrected_fields
+            .iter()
+            .any(|field| field == "artist_names"),
+    };
+    let album_placeholder_svg = Placeholder::from_name(&metadata.album_title).svg();
     let template = TrackTemplate {
         htmx: is_htmx(&headers),
         track,
+        metadata,
+        feedback: feedback_view,
         album_placeholder_svg,
         duration_display,
         artists,
@@ -1405,6 +1537,95 @@ async fn track_page(
         available,
     };
     render_template(&template)
+}
+
+#[derive(Debug, Deserialize)]
+struct TrackArtworkQuery {
+    placeholder: Option<String>,
+}
+
+async fn track_artwork(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+    Query(query): Query<TrackArtworkQuery>,
+) -> Result<Response, Response> {
+    let source = artwork::track_source(&state.pool, id)
+        .await
+        .map_err(|error| internal_error(error, "failed to resolve Track artwork"))?
+        .ok_or_else(not_found)?;
+    serve_artwork(&state, source, query.placeholder.as_deref()).await
+}
+
+async fn album_artwork(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+) -> Result<Response, Response> {
+    let source = artwork::album_source(&state.pool, id)
+        .await
+        .map_err(|error| internal_error(error, "failed to resolve Album artwork"))?
+        .ok_or_else(not_found)?;
+    serve_artwork(&state, source, None).await
+}
+
+async fn artist_artwork(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+) -> Result<Response, Response> {
+    let source = artwork::artist_source(&state.pool, id)
+        .await
+        .map_err(|error| internal_error(error, "failed to resolve Artist artwork"))?
+        .ok_or_else(not_found)?;
+    serve_artwork(&state, source, None).await
+}
+
+async fn serve_artwork(
+    state: &AppState,
+    source: artwork::Source,
+    placeholder_override: Option<&str>,
+) -> Result<Response, Response> {
+    let artwork = match artwork::load(&state.music_dir, &source).await {
+        Ok(artwork) => artwork,
+        Err(artwork::LoadError::Busy) => {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                [(header::RETRY_AFTER, "1")],
+                "artwork resolver busy",
+            )
+                .into_response());
+        }
+        Err(error) => {
+            return Err(internal_error(error, "failed to read local artwork"));
+        }
+    };
+    let (bytes, content_type) = match artwork {
+        Some(artwork) => (artwork.bytes, artwork.content_type),
+        None => {
+            let placeholder_svg = match placeholder_override {
+                Some(name) if !name.is_empty() && name.chars().count() <= 512 => {
+                    Placeholder::from_name(name).svg()
+                }
+                Some(_) => {
+                    // Do not cover a caller's corrected inline SVG with the
+                    // raw scanner title. The image error path preserves that
+                    // inline fallback without weakening the 512-char bound.
+                    return Err(
+                        (StatusCode::BAD_REQUEST, "invalid artwork placeholder").into_response()
+                    );
+                }
+                None => source.placeholder_svg(),
+            };
+            (placeholder_svg.into_bytes(), "image/svg+xml; charset=utf-8")
+        }
+    };
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::CONTENT_LENGTH, bytes.len().to_string())
+        .header(header::CACHE_CONTROL, "private, no-cache")
+        .header("x-content-type-options", "nosniff")
+        .header("content-security-policy", "default-src 'none'; sandbox")
+        .body(Body::from(bytes))
+        .map_err(|error| internal_error(error, "failed to build artwork response"))
 }
 
 async fn track_audio(
@@ -1800,6 +2021,7 @@ async fn mix_play_stats(
 #[derive(Debug, Deserialize)]
 struct MixPageQuery {
     genre: Option<String>,
+    candidate: Option<String>,
 }
 
 #[derive(Template)]
@@ -1807,8 +2029,9 @@ struct MixPageQuery {
 struct MixesTemplate {
     htmx: bool,
     candidates: Vec<mixes::MixCandidate>,
-    recent: Vec<playback::PlaybackSessionResponse>,
+    selected_candidate: MixKind,
     genre_enabled: bool,
+    feedback_views: HashMap<i64, feedback::FeedbackView>,
 }
 
 #[derive(Template)]
@@ -1816,6 +2039,40 @@ struct MixesTemplate {
 struct MixDetailTemplate {
     htmx: bool,
     mix: mixes::SavedMix,
+    feedback_views: HashMap<i64, feedback::FeedbackView>,
+}
+
+impl MixesTemplate {
+    fn feedback_for(&self, track_id: &i64) -> &feedback::FeedbackView {
+        self.feedback_views
+            .get(track_id)
+            .expect("every rendered Mix Track has a feedback view")
+    }
+}
+
+impl MixDetailTemplate {
+    fn feedback_for(&self, track_id: &i64) -> &feedback::FeedbackView {
+        self.feedback_views
+            .get(track_id)
+            .expect("every rendered saved Mix Track has a feedback view")
+    }
+}
+
+async fn load_mix_feedback_views(
+    state: &AppState,
+    user_id: i64,
+    tracks: &[mixes::MixTrack],
+    context: &str,
+    return_to: &str,
+) -> Result<HashMap<i64, feedback::FeedbackView>, Response> {
+    let mut views = HashMap::new();
+    for track in tracks {
+        let view = feedback::load_track_view(&state.pool, user_id, track.id, context, return_to)
+            .await
+            .map_err(|error| internal_error(error, "failed to load Mix Track feedback"))?;
+        views.insert(track.id, view);
+    }
+    Ok(views)
 }
 
 struct RecentPagination {
@@ -1829,16 +2086,94 @@ struct RecentPagination {
 struct RecentTemplate {
     htmx: bool,
     recent: Vec<playback::PlaybackSessionResponse>,
+    full_listens: Vec<playback::FullListenResponse>,
+    show_sessions: bool,
     pagination: RecentPagination,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecentPageQuery {
+    limit: Option<i64>,
+    cursor: Option<String>,
+    view: Option<String>,
+}
+
+impl RecentPageQuery {
+    fn limit(&self) -> i64 {
+        self.limit.unwrap_or(25)
+    }
+}
+
+fn parse_mix_candidate(value: Option<&str>) -> Result<Option<MixKind>, Response> {
+    value
+        .map(|value| {
+            MixKind::from_str(value)
+                .ok_or_else(|| (StatusCode::BAD_REQUEST, "unknown Mix candidate").into_response())
+        })
+        .transpose()
+}
+
+fn mix_return_path(candidate: Option<MixKind>, genre_enabled: bool) -> String {
+    let mut parameters = Vec::new();
+    if let Some(candidate) = candidate {
+        parameters.push(format!("candidate={}", candidate.as_str()));
+    }
+    if !genre_enabled {
+        parameters.push("genre=off".to_string());
+    }
+    let mut path = if parameters.is_empty() {
+        "/mixes".to_string()
+    } else {
+        format!("/mixes?{}", parameters.join("&"))
+    };
+    if let Some(candidate) = candidate {
+        path.push_str(&format!("#{}", candidate.anchor_id()));
+    }
+    path
+}
+
+fn recent_pagination(
+    next_cursor: Option<String>,
+    limit: i64,
+    has_cursor: bool,
+    show_sessions: bool,
+) -> RecentPagination {
+    let mut newest = format!("/recent?limit={limit}");
+    if show_sessions {
+        newest.push_str("&view=sessions");
+    }
+    let next_url = next_cursor.map(|cursor| format!("{newest}&cursor={cursor}"));
+    let newest_url = has_cursor.then_some(newest);
+    RecentPagination {
+        visible: next_url.is_some() || newest_url.is_some(),
+        newest_url,
+        next_url,
+    }
+}
+
+fn selected_mix_candidate(
+    candidates: &[mixes::MixCandidate],
+    requested: Option<MixKind>,
+) -> MixKind {
+    requested
+        .filter(|requested| {
+            candidates
+                .iter()
+                .any(|candidate| candidate.kind == *requested)
+        })
+        .or_else(|| candidates.first().map(|candidate| candidate.kind))
+        .unwrap_or(MixKind::Popular30)
 }
 
 async fn mixes_page(
     State(state): State<Arc<AppState>>,
     Query(query): Query<MixPageQuery>,
     headers: HeaderMap,
-) -> Result<Html<String>, Response> {
+) -> Result<Response, Response> {
     let host = load_host(&state.pool).await?;
     let genre_enabled = query.genre.as_deref() != Some("off");
+    let requested_candidate = parse_mix_candidate(query.candidate.as_deref())?;
     let mut weights = state.mix_weights.clone();
     if !genre_enabled {
         weights.genre = 0.0;
@@ -1853,30 +2188,60 @@ async fn mixes_page(
     )
     .await
     .map_err(mix_error_response)?;
-    let recent = playback::recent_sessions(&state.pool, host.id, 12, None)
-        .await
-        .map_err(playback::error_response)?
-        .sessions;
-    let template = MixesTemplate {
-        htmx: is_htmx(&headers),
-        candidates,
-        recent,
+    render_mixes_page(
+        &state,
+        host.id,
+        &headers,
         genre_enabled,
+        candidates,
+        requested_candidate,
+    )
+    .await
+}
+
+async fn render_mixes_page(
+    state: &AppState,
+    user_id: i64,
+    headers: &HeaderMap,
+    genre_enabled: bool,
+    candidates: Vec<mixes::MixCandidate>,
+    requested_candidate: Option<MixKind>,
+) -> Result<Response, Response> {
+    let selected_candidate = selected_mix_candidate(&candidates, requested_candidate);
+    let context = format!("mix-candidate:{}", selected_candidate.as_str());
+    let return_to = mix_return_path(Some(selected_candidate), genre_enabled);
+    let feedback_views = match candidates
+        .iter()
+        .find(|candidate| candidate.kind == selected_candidate)
+    {
+        Some(candidate) => {
+            load_mix_feedback_views(state, user_id, &candidate.tracks, &context, &return_to).await?
+        }
+        None => HashMap::new(),
     };
-    render_template(&template)
+    let template = MixesTemplate {
+        htmx: is_htmx(headers),
+        candidates,
+        selected_candidate,
+        genre_enabled,
+        feedback_views,
+    };
+    render_template(&template).map(|html| html.into_response())
 }
 
 async fn refresh_mixes(
     State(state): State<Arc<AppState>>,
     Query(query): Query<MixPageQuery>,
-) -> Result<Redirect, Response> {
+    headers: HeaderMap,
+) -> Result<Response, Response> {
     let host = load_host(&state.pool).await?;
     let genre_enabled = query.genre.as_deref() != Some("off");
+    let candidate = parse_mix_candidate(query.candidate.as_deref())?;
     let mut weights = state.mix_weights.clone();
     if !genre_enabled {
         weights.genre = 0.0;
     }
-    mixes::daily_candidates(
+    let candidates = mixes::daily_candidates(
         &state.pool,
         &state.mix_cache,
         host.id,
@@ -1886,11 +2251,19 @@ async fn refresh_mixes(
     )
     .await
     .map_err(mix_error_response)?;
-    Ok(Redirect::to(if genre_enabled {
-        "/mixes"
+    if is_htmx(&headers) {
+        render_mixes_page(
+            &state,
+            host.id,
+            &headers,
+            genre_enabled,
+            candidates,
+            candidate,
+        )
+        .await
     } else {
-        "/mixes?genre=off"
-    }))
+        Ok(Redirect::to(&mix_return_path(candidate, genre_enabled)).into_response())
+    }
 }
 
 async fn mix_detail_page(
@@ -1903,39 +2276,67 @@ async fn mix_detail_page(
         .await
         .map_err(mix_error_response)?
         .ok_or_else(not_found)?;
+    let context = format!("saved-mix:{id}");
+    let return_to = format!("/mixes/{id}");
+    let feedback_views =
+        load_mix_feedback_views(&state, host.id, &mix.tracks, &context, &return_to).await?;
     let template = MixDetailTemplate {
         htmx: is_htmx(&headers),
         mix,
+        feedback_views,
     };
     render_template(&template)
 }
 
 async fn recent_page(
     State(state): State<Arc<AppState>>,
-    Query(query): Query<RecentQuery>,
+    Query(query): Query<RecentPageQuery>,
     headers: HeaderMap,
 ) -> Result<Html<String>, Response> {
     let host = load_host(&state.pool).await?;
-    let page =
-        playback::recent_sessions(&state.pool, host.id, query.limit(), query.cursor.as_deref())
-            .await
-            .map_err(playback::error_response)?;
-    let next_url = page
-        .next_cursor
-        .as_ref()
-        .map(|cursor| format!("/recent?limit={}&cursor={cursor}", page.limit));
-    let newest_url = query
-        .cursor
-        .as_ref()
-        .map(|_| format!("/recent?limit={}", page.limit));
-    let pagination = RecentPagination {
-        visible: next_url.is_some() || newest_url.is_some(),
-        newest_url,
-        next_url,
+    let show_sessions = match query.view.as_deref() {
+        None | Some("tracks") => false,
+        Some("sessions") => true,
+        Some(_) => {
+            return Err(
+                (StatusCode::BAD_REQUEST, "view must be tracks or sessions").into_response()
+            );
+        }
+    };
+    let (recent, full_listens, pagination) = if show_sessions {
+        let page =
+            playback::recent_sessions(&state.pool, host.id, query.limit(), query.cursor.as_deref())
+                .await
+                .map_err(playback::error_response)?;
+        let pagination = recent_pagination(
+            page.next_cursor,
+            page.limit,
+            query.cursor.is_some(),
+            show_sessions,
+        );
+        (page.sessions, Vec::new(), pagination)
+    } else {
+        let page = playback::recent_full_listens(
+            &state.pool,
+            host.id,
+            query.limit(),
+            query.cursor.as_deref(),
+        )
+        .await
+        .map_err(playback::error_response)?;
+        let pagination = recent_pagination(
+            page.next_cursor,
+            page.limit,
+            query.cursor.is_some(),
+            show_sessions,
+        );
+        (Vec::new(), page.full_listens, pagination)
     };
     let template = RecentTemplate {
         htmx: is_htmx(&headers),
-        recent: page.sessions,
+        recent,
+        full_listens,
+        show_sessions,
         pagination,
     };
     render_template(&template)
@@ -2034,7 +2435,16 @@ async fn styles_css() -> Response {
 
 #[cfg(test)]
 mod tests {
-    use super::{ArtistCard, ArtistRow, DailyArtistsCache};
+    use askama::Template;
+    use axum::http::StatusCode;
+
+    use super::{
+        ArtistCard, ArtistRow, DailyArtistsCache, SearchFormView, SearchTemplate,
+        library_artist_preview, mix_return_path, normalize_query, parse_mix_candidate,
+        recent_pagination,
+    };
+    use crate::mixes::MixKind;
+    use crate::search;
 
     fn artists(count: i64) -> Vec<ArtistRow> {
         (1..=count)
@@ -2086,5 +2496,112 @@ mod tests {
         let second = cache.artists_for_day(&remaining, 1, "2026-12-25");
         assert_eq!(second.len(), 2);
         assert!(!ids(&second).contains(&first[0].id));
+    }
+
+    #[test]
+    fn library_artist_preview_stops_at_twenty_five_and_preserves_the_total() {
+        let mut boundary = artists(25);
+        assert_eq!(library_artist_preview(&mut boundary), 25);
+        assert_eq!(boundary.len(), 25);
+
+        let mut truncated = artists(26);
+        assert_eq!(library_artist_preview(&mut truncated), 26);
+        assert_eq!(truncated.len(), 25);
+
+        let mut empty = artists(0);
+        assert_eq!(library_artist_preview(&mut empty), 0);
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn search_htmx_fragment_keeps_the_shell_and_player_out_of_the_swap() {
+        let fragment = SearchTemplate {
+            htmx: true,
+            search: SearchFormView::new(
+                "/search",
+                "",
+                "Search Artists, Albums, and Tracks",
+                "library-search",
+                true,
+            ),
+            results: search::Results::blank(),
+        }
+        .render()
+        .unwrap();
+        assert!(fragment.contains("<main id=\"content\" hx-history-elt>"));
+        assert!(fragment.contains("data-search-form"));
+        assert!(fragment.contains("data-search-results"));
+        assert!(fragment.contains("data-search-region-status"));
+        assert!(fragment.contains("data-search-region-error"));
+        assert!(fragment.contains("for=\"library-search\""));
+        assert!(fragment.contains(">Search Artists, Albums, and Tracks</label>"));
+        assert!(!fragment.contains("<!doctype html>"));
+        assert!(!fragment.contains("id=\"sidebar\""));
+        assert!(!fragment.contains("id=\"player\""));
+
+        let full_page = SearchTemplate {
+            htmx: false,
+            search: SearchFormView::new(
+                "/search",
+                "",
+                "Search Artists, Albums, and Tracks",
+                "library-search",
+                true,
+            ),
+            results: search::Results::blank(),
+        }
+        .render()
+        .unwrap();
+        assert!(full_page.contains("<!doctype html>"));
+        assert!(full_page.contains("id=\"sidebar\""));
+        assert!(full_page.contains("id=\"player\""));
+    }
+
+    #[test]
+    fn search_query_boundaries_are_trimmed_and_bounded() {
+        assert_eq!(
+            normalize_query(Some("  Needle  ".to_string())).unwrap(),
+            "Needle"
+        );
+        assert_eq!(normalize_query(Some("   ".to_string())).unwrap(), "");
+        assert_eq!(normalize_query(Some("x".repeat(200))).unwrap().len(), 200);
+        let response = normalize_query(Some("x".repeat(201))).unwrap_err();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn mix_candidate_selection_and_return_links_are_stable() {
+        let selected = match parse_mix_candidate(Some("discovery")) {
+            Ok(selected) => selected,
+            Err(_) => panic!("known candidate should parse"),
+        };
+        assert_eq!(selected, Some(MixKind::Discovery));
+        assert!(parse_mix_candidate(Some("unknown")).is_err());
+        assert_eq!(
+            mix_return_path(selected, false),
+            "/mixes?candidate=discovery&genre=off#mix-candidate-discovery"
+        );
+        assert_eq!(mix_return_path(None, true), "/mixes");
+        assert_eq!(MixKind::Discovery.anchor_id(), "mix-candidate-discovery");
+    }
+
+    #[test]
+    fn recent_pagination_preserves_the_selected_view() {
+        let tracks = recent_pagination(Some("v1.9".to_string()), 25, true, false);
+        assert_eq!(tracks.newest_url.as_deref(), Some("/recent?limit=25"));
+        assert_eq!(
+            tracks.next_url.as_deref(),
+            Some("/recent?limit=25&cursor=v1.9")
+        );
+
+        let sessions = recent_pagination(Some("v1.9".to_string()), 100, true, true);
+        assert_eq!(
+            sessions.newest_url.as_deref(),
+            Some("/recent?limit=100&view=sessions")
+        );
+        assert_eq!(
+            sessions.next_url.as_deref(),
+            Some("/recent?limit=100&view=sessions&cursor=v1.9")
+        );
     }
 }

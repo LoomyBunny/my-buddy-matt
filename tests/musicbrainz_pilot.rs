@@ -1019,7 +1019,11 @@ async fn http_candidates_require_membership_explicit_choice_and_exclusive_confir
     }
     assert_eq!(transport.count(), 0, "GET and Mixes never call MusicBrainz");
     let library = get(&app, "/library");
-    assert!(library.body.contains("href=\"/credits\""));
+    assert!(library.body.contains("href=\"/host-tools\""));
+    let host_tools = get(&app, "/host-tools");
+    assert_eq!(host_tools.status, 200);
+    assert!(host_tools.body.contains("href=\"/credits\""));
+    assert!(host_tools.body.contains("href=\"/metadata\""));
     let pilot = get(&app, &format!("/albums/{}/musicbrainz", fixture.album_id));
     assert!(
         pilot
@@ -1505,6 +1509,11 @@ async fn variants_refresh_purge_credits_and_supplementary_non_use_are_enforced()
         "https://creativecommons.org/licenses/by-nc-sa/3.0/",
         "Derived modification",
         "refresh current verification's core responses",
+        "Cached responses and destructive Purge",
+        "name=\"confirmation\" value=\"purge\" required",
+        "This works without JavaScript",
+        "Raw Tag observations and file provenance",
+        "Optional supplementary raw cache",
     ] {
         assert!(page.body.contains(expected), "missing {expected}");
     }
@@ -1588,11 +1597,65 @@ async fn variants_refresh_purge_credits_and_supplementary_non_use_are_enforced()
     .unwrap();
     assert_ne!(latest_supplementary, supplementary_fetched);
 
-    let purged = post_form(
+    let purge_path = format!("/albums/{}/musicbrainz/purge", fixture.album_id);
+    let cross_site_purge = http_request(
         &app,
-        &format!("/albums/{}/musicbrainz/purge", fixture.album_id),
-        "",
+        "POST",
+        &purge_path,
+        Some("text/plain"),
+        Some("not a form"),
+        &[
+            ("Origin", "https://attacker.example"),
+            ("Sec-Fetch-Site", "cross-site"),
+        ],
     );
+    assert_eq!(
+        cross_site_purge.status, 403,
+        "authority precedes unsupported form encoding: {}",
+        cross_site_purge.body
+    );
+    let origin = format!("http://{}", app.address);
+    let same_origin = [
+        ("Origin", origin.as_str()),
+        ("Sec-Fetch-Site", "same-origin"),
+    ];
+    let malformed = http_request(
+        &app,
+        "POST",
+        &purge_path,
+        Some("application/x-www-form-urlencoded"),
+        Some("confirmation=%ZZ"),
+        &same_origin,
+    );
+    assert_eq!(malformed.status, 400, "{}", malformed.body);
+    let unsupported = http_request(
+        &app,
+        "POST",
+        &purge_path,
+        Some("text/plain"),
+        Some("confirmation=purge"),
+        &same_origin,
+    );
+    assert_eq!(unsupported.status, 415, "{}", unsupported.body);
+    let unconfirmed = post_form(&app, &purge_path, "");
+    assert_eq!(unconfirmed.status, 400, "{}", unconfirmed.body);
+    let remaining = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM musicbrainz_raw_responses")
+        .fetch_one(&fixture.pool)
+        .await
+        .unwrap();
+    assert!(remaining > 0, "unconfirmed purge deleted cached responses");
+    let unconfirmed_htmx = post_form_htmx(&app, &purge_path, "");
+    assert_eq!(unconfirmed_htmx.status, 400, "{}", unconfirmed_htmx.body);
+    let incorrect_htmx = post_form_htmx(&app, &purge_path, "confirmation=nope");
+    assert_eq!(incorrect_htmx.status, 400, "{}", incorrect_htmx.body);
+    let remaining_after_htmx_rejections =
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM musicbrainz_raw_responses")
+            .fetch_one(&fixture.pool)
+            .await
+            .unwrap();
+    assert_eq!(remaining_after_htmx_rejections, remaining);
+
+    let purged = post_form(&app, &purge_path, "confirmation=purge");
     assert_eq!(purged.status, 303, "{}", purged.body);
     for table in [
         "musicbrainz_raw_responses",
@@ -1614,6 +1677,21 @@ async fn variants_refresh_purge_credits_and_supplementary_non_use_are_enforced()
             .unwrap();
     assert_eq!(observations, 7, "purge preserves local Tag observations");
     assert_eq!(fixture.product_snapshot().await, before_product);
+
+    let purged_fragment = post_form_htmx(&app, &purge_path, "confirmation=purge");
+    assert_eq!(purged_fragment.status, 200, "{}", purged_fragment.body);
+    assert!(
+        purged_fragment
+            .body
+            .contains("<main id=\"content\" hx-history-elt>")
+    );
+    assert!(
+        purged_fragment
+            .body
+            .contains("cached responses and verification were purged")
+    );
+    assert!(!purged_fragment.body.contains("<!doctype html>"));
+    assert!(!purged_fragment.body.contains("id=\"player\""));
 }
 
 #[tokio::test]

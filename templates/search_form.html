@@ -1,0 +1,9 @@
+<form class="search-box search-box-compact" action="{{ search.action }}" method="get" role="search" hx-get="{{ search.action }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true" data-search-form>
+  <label for="{{ search.input_id }}">{{ search.label }}</label>
+  <div class="search-controls">
+    <input type="search" id="{{ search.input_id }}" name="q" value="{{ search.query }}" autocomplete="off" maxlength="200"{% if search.required %} required{% endif %} data-search-input>
+    <button type="submit" class="button button-primary" data-search-submit>Search</button>
+  </div>
+  <p class="search-request-status" data-search-status role="status" aria-live="polite" aria-atomic="true"></p>
+  <p class="search-request-error" data-search-error role="alert" tabindex="-1" hidden></p>
+</form>

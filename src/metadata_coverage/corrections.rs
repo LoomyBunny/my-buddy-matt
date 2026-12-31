@@ -1276,6 +1276,7 @@ async fn load_host(pool: &SqlitePool) -> Result<HostRow> {
 #[derive(Debug, FromRow)]
 struct PageTrackRow {
     title: String,
+    album_id: i64,
     album_title: String,
     normalized_identity_key: Option<String>,
     identity_diagnostic: Option<String>,
@@ -1366,6 +1367,7 @@ struct HistoryView {
 #[derive(Debug)]
 struct CorrectionPageView {
     track_id: i64,
+    album_id: i64,
     original_title: String,
     original_artist_names: String,
     original_album_title: String,
@@ -1519,7 +1521,7 @@ async fn build_view(
     error: String,
 ) -> Result<CorrectionPageView, CorrectionError> {
     let track = sqlx::query_as::<_, PageTrackRow>(
-        "SELECT t.title, a.title AS album_title, t.normalized_identity_key, \
+        "SELECT t.title, t.album_id, a.title AS album_title, t.normalized_identity_key, \
                 preferred.identity_diagnostic, preferred.path AS preferred_path, t.genre AS legacy_genre \
          FROM tracks t JOIN albums a ON a.id = t.album_id \
          LEFT JOIN media_files preferred \
@@ -1624,6 +1626,7 @@ async fn build_view(
 
     Ok(CorrectionPageView {
         track_id,
+        album_id: track.album_id,
         original_title: track.title,
         original_artist_names: artist_names,
         original_album_title: track.album_title,

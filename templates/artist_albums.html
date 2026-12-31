@@ -1,15 +1,19 @@
 {% extends "base.html" %}
+{% block title %}{{ artist.name }}{% endblock %}
 {% block content %}
       <nav class="breadcrumbs" aria-label="Breadcrumb">
         <a href="/artists" hx-get="/artists" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">Artists</a>
         <span aria-hidden="true">/</span>
         <span>{{ artist.name }}</span>
       </nav>
-      <section class="artist">
-        <header class="entity-header artist-header">
-          <div class="entity-image artist-header-image">{{ artist_placeholder_svg|safe }}</div>
+      <section class="artist" aria-labelledby="artist-page-title">
+        <header class="entity-header artist-header page-header">
+          <div class="entity-image artist-header-image artwork-frame">
+            {{ artist_placeholder_svg|safe }}
+            <img class="artwork-image" src="/artists/{{ artist.id }}/artwork" alt="" data-artwork onerror="this.hidden=true">
+          </div>
           <div>
-            <h2>{{ artist.name }}</h2>
+            <h1 id="artist-page-title">{{ artist.name }}</h1>
             <p class="entity-kicker">Artist</p>
           </div>
         </header>
@@ -19,8 +23,14 @@
         <ul class="album-list">
           {% for album in albums %}
           <li>
-            <a href="/albums/{{ album.id }}" hx-get="/albums/{{ album.id }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">{{ album.title }}</a>
-            <span class="list-meta">Album Artist: {{ album.album_artist_name }} &middot; {{ album.track_count }} Tracks</span>
+            <div class="list-artwork artwork-frame">
+              {{ album.placeholder_svg()|safe }}
+              <img class="artwork-image" src="/albums/{{ album.id }}/artwork" alt="" loading="lazy" data-artwork onerror="this.hidden=true">
+            </div>
+            <div class="list-item-copy">
+              <a href="/albums/{{ album.id }}" hx-get="/albums/{{ album.id }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">{{ album.title }}</a>
+              <span class="list-meta">Album Artist: {{ album.album_artist_name }} &middot; {{ album.track_count }} Tracks</span>
+            </div>
           </li>
           {% endfor %}
         </ul>

@@ -14,22 +14,99 @@
   var seek = document.getElementById("player-seek");
   var statusLabel = document.getElementById("player-status");
   var errorLabel = document.getElementById("player-error");
+  var mixSaveStatus = document.getElementById("player-mix-save-status");
+  var mixSaveWarning = document.getElementById("player-mix-save-warning");
+  var mixSaveWarningText = document.getElementById("player-mix-save-warning-text");
+  var mixSaveRetry = document.getElementById("player-mix-save-retry");
   var volumeSlider = document.getElementById("player-volume");
   var muteToggle = document.getElementById("player-mute");
   var thumbnail = document.getElementById("player-thumbnail");
   var navToggle = document.getElementById("nav-toggle");
   var sidebar = document.getElementById("sidebar");
   var sidebarOverlay = document.getElementById("sidebar-overlay");
+  var queueToggle = document.getElementById("player-queue-toggle");
+  var queueCount = document.getElementById("player-queue-count");
+  var queueList = document.getElementById("player-queue-list");
+  var queueEmpty = document.getElementById("player-queue-empty");
+  var queueDrawer = document.getElementById("player-queue");
+  var queueRenderSignature = null;
+  var playerExpand = document.getElementById("player-expand");
+  var playerExpandLabel = document.getElementById("player-expand-label");
+  var playerDetails = document.getElementById("player-details");
+  var queueSummary = document.getElementById("player-queue-summary");
+  var playerExpanded = false;
+  var playerResizeObserver = null;
 
-  // Play buttons carry SVG rendered by Rust. This keeps Unicode initials,
-  // hashing, escaping, and colors identical in every placeholder placement.
-  function updateThumbnail(albumPlaceholder) {
-    if (thumbnail) {
-      thumbnail.innerHTML = albumPlaceholder || "";
+  // Keep the server-rendered SVG underneath local artwork. The image URL uses
+  // stable Track identity; a display Album title is only a fallback hint.
+  function updateThumbnail(track) {
+    if (!thumbnail) {
+      return;
     }
+    thumbnail.innerHTML = track ? track.albumPlaceholder || "" : "";
+    if (!track) {
+      return;
+    }
+    var image = document.createElement("img");
+    image.className = "artwork-image";
+    var artworkUrl = "/tracks/" + encodeURIComponent(String(track.id)) + "/artwork";
+    if (track.album) {
+      artworkUrl += "?placeholder=" + encodeURIComponent(track.album);
+    }
+    image.src = artworkUrl;
+    image.alt = "";
+    image.setAttribute("data-artwork", "");
+    thumbnail.appendChild(image);
   }
 
+  document.addEventListener("error", function (event) {
+    var image = event.target;
+    if (image && image.tagName === "IMG" && image.hasAttribute("data-artwork")) {
+      // This also covers rejected fallback hints: the corrected inline SVG
+      // remains visible instead of being covered by a raw-title response.
+      image.hidden = true;
+    }
+  }, true);
+
   var mobileNavigation = window.matchMedia("(max-width: 700px)");
+
+  function syncPlayerHeight() {
+    if (!player) {
+      return;
+    }
+    var height = Math.ceil(player.getBoundingClientRect().height);
+    document.documentElement.style.setProperty("--player-height", height + "px");
+  }
+
+  function syncPlayerDetails() {
+    if (!player || !playerExpand || !playerDetails) {
+      syncPlayerHeight();
+      return;
+    }
+    var compact = mobileNavigation.matches;
+    var expanded = compact && playerExpanded;
+    playerDetails.hidden = compact && !playerExpanded;
+    playerExpand.hidden = !compact;
+    player.setAttribute("data-expanded", expanded ? "true" : "false");
+    playerExpand.setAttribute("aria-expanded", expanded ? "true" : "false");
+    playerExpand.setAttribute(
+      "aria-label",
+      expanded ? "Collapse player details" : "Expand player details"
+    );
+    if (playerExpandLabel) {
+      playerExpandLabel.textContent = expanded ? "Less" : "Details";
+    }
+    syncPlayerHeight();
+  }
+
+  if (player && typeof ResizeObserver === "function") {
+    playerResizeObserver = new ResizeObserver(syncPlayerHeight);
+    playerResizeObserver.observe(player);
+  }
+  window.addEventListener("resize", syncPlayerHeight);
+  if (queueDrawer) {
+    queueDrawer.addEventListener("toggle", syncPlayerHeight);
+  }
 
   function setNavigationOpen(open) {
     if (!navToggle || !sidebar) {
@@ -66,6 +143,8 @@
 
   function syncNavigationViewport() {
     setNavigationOpen(false);
+    playerExpanded = false;
+    syncPlayerDetails();
   }
 
   if (typeof mobileNavigation.addEventListener === "function") {
@@ -77,9 +156,18 @@
 
   function syncActiveNavigation() {
     var path = window.location.pathname;
-    var section = "home";
-    if (path.indexOf("/library") === 0) {
+    var section = "";
+    if (path === "/") {
+      section = "home";
+    } else if (path.indexOf("/search") === 0) {
+      section = "search";
+    } else if (path.indexOf("/library") === 0) {
       section = "library";
+    } else if (
+      path.indexOf("/metadata") === 0 || path === "/credits" ||
+      /^\/albums\/[^/]+\/musicbrainz/.test(path) || path.indexOf("/host-tools") === 0
+    ) {
+      section = "host-tools";
     } else if (path.indexOf("/mixes") === 0) {
       section = "mixes";
     } else if (path.indexOf("/recent") === 0) {
@@ -90,32 +178,65 @@
       section = "albums";
     }
     document.querySelectorAll("[data-nav]").forEach(function (link) {
-      var active = link.getAttribute("data-nav") === section;
+      var active = Boolean(section) && link.getAttribute("data-nav") === section;
+      var exactPage = link.getAttribute("href") === path;
       link.classList.toggle("active", active);
       if (active) {
-        link.setAttribute("aria-current", "page");
+        link.setAttribute("aria-current", exactPage ? "page" : "location");
       } else {
         link.removeAttribute("aria-current");
       }
     });
   }
 
-  function filterArtistCards(input) {
-    var query = input.value.trim().toLowerCase();
-    var cards = document.querySelectorAll("#artist-grid .artist-card");
-    var visible = 0;
-    cards.forEach(function (card) {
-      var name = (card.getAttribute("data-artist-name") || card.textContent).toLowerCase();
-      var matches = name.indexOf(query) !== -1;
-      card.hidden = !matches;
-      if (matches) {
-        visible += 1;
-      }
-    });
-    var emptyMessage = document.getElementById("artist-search-empty");
-    if (emptyMessage) {
-      emptyMessage.hidden = visible !== 0;
+  function syncDocumentTitle() {
+    var content = document.getElementById("content");
+    if (!content) {
+      return;
     }
+    var heading = content.querySelector("h1");
+    if (!heading) {
+      return;
+    }
+    var title = heading.getAttribute("data-document-title") ||
+      heading.textContent.replace(/\s+/g, " ").trim();
+    if (title) {
+      document.title = title + " · my-buddy-matt";
+    }
+  }
+
+  function focusNewContent() {
+    var content = document.getElementById("content");
+    if (!content) {
+      return;
+    }
+    var heading = content.querySelector("h1");
+    var focusTarget = heading || content;
+    focusTarget.setAttribute("tabindex", "-1");
+    focusTarget.focus();
+  }
+
+  function syncContentAnchor() {
+    if (!window.location.hash) {
+      return false;
+    }
+    var id;
+    try {
+      id = decodeURIComponent(window.location.hash.slice(1));
+    } catch (error) {
+      return false;
+    }
+    var target = document.getElementById(id);
+    var content = document.getElementById("content");
+    if (!target || !content || !content.contains(target)) {
+      return false;
+    }
+    if (!target.hasAttribute("tabindex")) {
+      target.setAttribute("tabindex", "-1");
+    }
+    target.scrollIntoView({ block: "start" });
+    target.focus({ preventScroll: true });
+    return true;
   }
 
   if (navToggle) {
@@ -123,6 +244,28 @@
       setNavigationOpen(!document.body.classList.contains("nav-open"));
     });
   }
+  if (playerExpand) {
+    playerExpand.addEventListener("click", function () {
+      if (playerExpanded && playerDetails && playerDetails.contains(document.activeElement)) {
+        playerExpand.focus();
+      }
+      playerExpanded = !playerExpanded;
+      syncPlayerDetails();
+    });
+  }
+  var initialContent = document.getElementById("content");
+  if (initialContent) {
+    initialContent.setAttribute("tabindex", "-1");
+  }
+  document.addEventListener("click", function (event) {
+    var skipLink = event.target.closest ? event.target.closest(".skip-link") : null;
+    var content = document.getElementById("content");
+    if (skipLink && content) {
+      event.preventDefault();
+      content.setAttribute("tabindex", "-1");
+      content.focus();
+    }
+  });
   if (sidebarOverlay) {
     sidebarOverlay.addEventListener("click", function () {
       setNavigationOpen(false);
@@ -165,11 +308,37 @@
       setNavigationOpen(false);
     }
   });
-  document.addEventListener("input", function (event) {
-    if (event.target.id === "artist-search") {
-      filterArtistCards(event.target);
+  var localDateTimeFormatter = null;
+  var localDateTimeFormatterFailed = false;
+
+  function syncLocalTimes(root) {
+    if (!root || !root.querySelectorAll) {
+      return;
     }
-  });
+    if (!localDateTimeFormatter && !localDateTimeFormatterFailed && typeof Intl !== "undefined") {
+      try {
+        localDateTimeFormatter = new Intl.DateTimeFormat(undefined, {
+          dateStyle: "medium",
+          timeStyle: "short",
+        });
+      } catch (error) {
+        localDateTimeFormatterFailed = true;
+      }
+    }
+    root.querySelectorAll("time[data-local-datetime]").forEach(function (time) {
+      var exact = time.getAttribute("datetime");
+      var date = new Date(exact);
+      if (!exact || Number.isNaN(date.getTime())) {
+        return;
+      }
+      if (localDateTimeFormatter) {
+        time.textContent = localDateTimeFormatter.format(date);
+      } else {
+        time.textContent = date.toLocaleString();
+      }
+      time.title = exact;
+    });
+  }
 
   var scanDetailsOpen = false;
   var scanDismissed = false;
@@ -208,18 +377,730 @@
     }
   });
 
-  document.addEventListener("htmx:afterSwap", function () {
+  // HTMX 2.0.4 defaults history snapshots to body when hx-history-elt is
+  // absent. #content carries that attribute in the shell, so both cache hits
+  // and full-document cache misses replace only main content, never the
+  // sibling player/audio elements. Discard pre-attribute body snapshots once;
+  // restoring one would otherwise remount the player before any event handler
+  // could protect it.
+  var historyGeneration = 0;
+  var historyRequest = null;
+  var historyCacheVersionKey = "my-buddy-matt:content-history-v1";
+  try {
+    if (!window.localStorage.getItem(historyCacheVersionKey)) {
+      window.localStorage.removeItem("htmx-history-cache");
+      window.localStorage.setItem(historyCacheVersionKey, "1");
+    }
+  } catch (error) {
+    // HTMX also falls back to cache-miss requests when storage is unavailable.
+  }
+
+  function normalizeHistoryPath(path) {
+    try {
+      var url = new URL(path, window.location.href);
+      var normalized = url.pathname + url.search;
+      return normalized.length > 1 ? normalized.replace(/\/+$/, "") : normalized;
+    } catch (error) {
+      return String(path || "").split("#")[0].replace(/\/+$/, "") || "/";
+    }
+  }
+
+  function supersedeHistoryRequest() {
+    historyGeneration += 1;
+    if (historyRequest && historyRequest.xhr.readyState !== 4) {
+      historyRequest.xhr.abort();
+    }
+    historyRequest = null;
+  }
+
+  // Vendored HTMX's raw history XHR emits historyCacheMiss but not the normal
+  // beforeRequest/beforeSwap events. Register a capture-phase load guard before
+  // HTMX assigns xhr.onload. A superseded response is stopped before its swap,
+  // title update, or historyRestore event; abort alone is insufficient when an
+  // old load callback is already queued.
+  document.addEventListener("htmx:historyCacheMiss", function (event) {
+    if (!event.detail || !event.detail.xhr) {
+      return;
+    }
+    if (historyRequest) {
+      supersedeHistoryRequest();
+    }
+    var xhr = event.detail.xhr;
+    var request = {
+      xhr: xhr,
+      generation: historyGeneration,
+      path: normalizeHistoryPath(event.detail.path ||
+        (window.location.pathname + window.location.search)),
+    };
+    historyRequest = request;
+
+    function stale() {
+      return request.generation !== historyGeneration || request.path !==
+        normalizeHistoryPath(window.location.pathname + window.location.search);
+    }
+    function cleanup() {
+      if (historyRequest === request) {
+        historyRequest = null;
+      }
+    }
+    xhr.addEventListener("load", function (loadEvent) {
+      if (stale()) {
+        // The capture listener runs before the vendored onload property. Clear
+        // it as defense in depth as well as stopping this event immediately.
+        xhr.onload = null;
+        loadEvent.preventDefault();
+        loadEvent.stopImmediatePropagation();
+      }
+      cleanup();
+    }, true);
+    xhr.addEventListener("error", cleanup);
+    xhr.addEventListener("abort", cleanup);
+  });
+
+  // Search is submit-based. Request identity, not a global focus Boolean,
+  // determines which response may clear state or move focus.
+  var searchRequest = null;
+  var searchGeneration = 0;
+  var retiredSearchXhrs = new WeakSet();
+  var contentGeneration = 0;
+  var contentGenerations = new WeakMap();
+
+  function staleContentRequestForXhr(xhr) {
+    var generation = contentGenerations.get(xhr) || 0;
+    return retiredSearchXhrs.has(xhr) || (generation > 0 && generation < contentGeneration);
+  }
+
+  function guardStaleContentXhr(xhr) {
+    if (!xhr || xhr.__staleContentGuard) {
+      return;
+    }
+    xhr.__staleContentGuard = true;
+    // A prevented beforeSwap is too late for HTMX's URL update path in some
+    // responses. Suppress the retired XHR's load handler itself so it cannot
+    // swap, retitle, focus, or push its stale URL after newer navigation.
+    xhr.addEventListener("load", function (loadEvent) {
+      if (staleContentRequestForXhr(xhr)) {
+        xhr.onload = null;
+        loadEvent.preventDefault();
+        loadEvent.stopImmediatePropagation();
+      }
+    }, true);
+  }
+
+  function markContentRequest(event) {
+    if (!event.detail || !event.detail.target || event.detail.target.id !== "content" ||
+        !event.detail.xhr) {
+      return;
+    }
+    contentGenerations.set(event.detail.xhr, contentGeneration);
+    guardStaleContentXhr(event.detail.xhr);
+  }
+
+  function staleContentRequest(event) {
+    if (!event.detail || !event.detail.xhr) {
+      return false;
+    }
+    return staleContentRequestForXhr(event.detail.xhr);
+  }
+
+  function searchFormFor(element) {
+    if (!element) {
+      return null;
+    }
+    if (element.matches && element.matches("[data-search-form]")) {
+      return element;
+    }
+    return element.closest ? element.closest("[data-search-form]") : null;
+  }
+
+  function searchRegionFor(element) {
+    if (!element) {
+      return null;
+    }
+    if (element.matches && element.matches("[data-search-results]")) {
+      return element;
+    }
+    return element.closest ? element.closest("[data-search-results]") : null;
+  }
+
+  function searchPageLinkFor(element) {
+    return element && element.closest ? element.closest("[data-search-page-link]") : null;
+  }
+
+  function searchContextFor(event) {
+    var element = event.detail && event.detail.elt ? event.detail.elt : event.target;
+    var form = searchFormFor(element);
+    var pageLink = searchPageLinkFor(element);
+    if (!form && !pageLink) {
+      return null;
+    }
+    return {
+      form: form,
+      pageLink: pageLink,
+      region: pageLink ? searchRegionFor(element) : null,
+    };
+  }
+
+  function setSearchPending(form, pending) {
+    if (!form) {
+      return;
+    }
+    if (pending) {
+      form.setAttribute("aria-busy", "true");
+    } else {
+      form.removeAttribute("aria-busy");
+    }
+    var submit = form.querySelector("[data-search-submit]");
+    if (submit) {
+      submit.disabled = pending;
+    }
+    var status = form.querySelector("[data-search-status]");
+    if (status) {
+      status.textContent = pending ? "Searching…" : "";
+    }
+    var error = form.querySelector("[data-search-error]");
+    if (pending && error) {
+      error.hidden = true;
+      error.textContent = "";
+    }
+  }
+
+  function setSearchRegionPending(region, pending) {
+    if (!region) {
+      return;
+    }
+    if (pending) {
+      region.setAttribute("aria-busy", "true");
+    } else {
+      region.removeAttribute("aria-busy");
+    }
+    var status = region.querySelector("[data-search-region-status]");
+    if (status) {
+      status.textContent = pending ? "Loading results…" : "";
+      status.hidden = !pending;
+    }
+    var error = region.querySelector("[data-search-region-error]");
+    if (pending && error) {
+      error.hidden = true;
+      error.textContent = "";
+    }
+  }
+
+  function retireSearchRequest(request) {
+    if (!request || request.retired) {
+      return;
+    }
+    request.retired = true;
+    retiredSearchXhrs.add(request.xhr);
+  }
+
+  function retiredSearchRequest(event) {
+    return Boolean(
+      event.detail && event.detail.xhr && retiredSearchXhrs.has(event.detail.xhr)
+    );
+  }
+
+  function clearSearchRequest(request) {
+    if (!request) {
+      return;
+    }
+    setSearchPending(request.form, false);
+    setSearchRegionPending(request.region, false);
+    if (request.pageLink) {
+      request.pageLink.removeAttribute("aria-disabled");
+    }
+    if (searchRequest === request) {
+      searchRequest = null;
+    }
+  }
+
+  function supersedeSearchRequest() {
+    var previous = searchRequest;
+    searchGeneration += 1;
+    contentGeneration += 1;
+    retireSearchRequest(previous);
+    searchRequest = null;
+    if (!previous) {
+      return;
+    }
+    clearSearchRequest(previous);
+    if (previous.xhr && previous.xhr.readyState !== 4) {
+      previous.xhr.abort();
+    }
+  }
+
+  function matchingSearchRequest(event) {
+    var request = searchRequest;
+    if (!request || request.retired || !event.detail || event.detail.xhr !== request.xhr ||
+        request.generation !== searchGeneration) {
+      return null;
+    }
+    return request;
+  }
+
+  function completeSearchSwap(event, contentSwap, swapped) {
+    if (retiredSearchRequest(event) || staleContentRequest(event)) {
+      return { stale: true, target: null };
+    }
+    if (!contentSwap || !searchRequest) {
+      return { stale: false, target: null };
+    }
+    var request = searchRequest;
+    if (!event.detail || event.detail.xhr !== request.xhr ||
+        request.generation !== searchGeneration) {
+      // A different, non-retired full-page navigation is newer than this search.
+      supersedeSearchRequest();
+      return { stale: false, target: null };
+    }
+    clearSearchRequest(request);
+    if (event.detail.successful === false) {
+      return { stale: false, target: null };
+    }
+    var region = swapped && swapped.matches && swapped.matches("[data-search-results]")
+      ? swapped
+      : swapped && swapped.querySelector
+        ? swapped.querySelector("[data-search-results]")
+        : null;
+    if (!region) {
+      return { stale: false, target: null };
+    }
+    var category = request.pageLink
+      ? request.pageLink.getAttribute("data-search-category") ||
+        (request.pageLink.closest("[data-search-category]")
+          ? request.pageLink.closest("[data-search-category]").getAttribute("data-search-category")
+          : null)
+      : null;
+    // A category pager announces that category, not the overall total. Browse
+    // pagination uses the summary above its rows, never the below-row pager.
+    var announcement = category
+      ? region.querySelector("[data-search-focus='" + category + "']")
+      : region.querySelector("[data-search-focus]");
+    announcement = announcement || region.querySelector("[role='status'][tabindex='-1']");
+    var focusTarget = announcement || region;
+    if (!focusTarget.hasAttribute("tabindex")) {
+      focusTarget.setAttribute("tabindex", "-1");
+    }
+    return { stale: false, target: focusTarget };
+  }
+
+  function failSearchRequest(event) {
+    var request = matchingSearchRequest(event);
+    if (!request) {
+      return;
+    }
+    retireSearchRequest(request);
+    searchRequest = null;
+    clearSearchRequest(request);
+    var error = request.form
+      ? request.form.querySelector("[data-search-error]")
+      : request.region && request.region.querySelector("[data-search-region-error]");
+    if (error) {
+      error.textContent = request.form
+        ? "Search could not be completed. Try again."
+        : "Results could not be loaded. Try again.";
+      error.hidden = false;
+      error.focus();
+    }
+  }
+
+  function cancelSearchRequest(event) {
+    var request = matchingSearchRequest(event);
+    if (!request) {
+      return;
+    }
+    request.aborted = true;
+    retireSearchRequest(request);
+    searchRequest = null;
+    clearSearchRequest(request);
+  }
+
+  document.addEventListener("htmx:beforeSwap", function (event) {
+    if (retiredSearchRequest(event) || staleContentRequest(event)) {
+      // Superseded Search/content requests must not replace newer content/focus.
+      event.preventDefault();
+    }
+  });
+  document.addEventListener("htmx:beforeRequest", function (event) {
+    var context = searchContextFor(event);
+    var fullContent = Boolean(
+      event.detail && event.detail.target && event.detail.target.id === "content"
+    );
+    if (fullContent || context) {
+      supersedeSearchRequest();
+      if (fullContent) {
+        supersedeHistoryRequest();
+        supersedeFeedbackRequests();
+      }
+      markContentRequest(event);
+    }
+    if (!context || !event.detail || !event.detail.xhr) {
+      return;
+    }
+    var request = {
+      xhr: event.detail.xhr,
+      generation: searchGeneration,
+      form: context.form,
+      pageLink: context.pageLink,
+      region: context.region,
+      aborted: false,
+      retired: false,
+    };
+    searchRequest = request;
+    setSearchPending(request.form, true);
+    setSearchRegionPending(request.region, true);
+    if (request.pageLink) {
+      request.pageLink.setAttribute("aria-disabled", "true");
+    }
+  });
+  document.addEventListener("htmx:sendError", failSearchRequest);
+  document.addEventListener("htmx:responseError", failSearchRequest);
+  document.addEventListener("htmx:timeout", failSearchRequest);
+  document.addEventListener("htmx:abort", cancelSearchRequest);
+  document.addEventListener("htmx:sendAbort", cancelSearchRequest);
+  document.addEventListener("htmx:afterRequest", function (event) {
+    var request = matchingSearchRequest(event);
+    if (!request) {
+      return;
+    }
+    if (event.detail.successful === true) {
+      // Normally completeSearchSwap has already cleared this request.
+      searchRequest = null;
+      clearSearchRequest(request);
+    } else if (request.aborted) {
+      cancelSearchRequest(event);
+    } else if (event.detail.xhr && event.detail.xhr.status === 0) {
+      // sendError/sendAbort follows in the vendored HTMX. Clear visible pending
+      // state now while retaining identity for that terminal notification.
+      setSearchPending(request.form, false);
+      setSearchRegionPending(request.region, false);
+    } else {
+      failSearchRequest(event);
+    }
+  });
+
+  document.addEventListener("htmx:afterSwap", function (event) {
+    var detail = event.detail || {};
+    var swapped = detail.elt || event.target;
+    var target = detail.target;
     syncScanPanel(document.getElementById("scan-status"));
     syncActiveNavigation();
+    syncLocalTimes(swapped);
+    syncTrackRows();
+    syncQueueDrawer();
+    // In the vendored HTMX, afterSwap detail.elt is the swapped element and
+    // detail.target is its swap target. Only a full #content replacement gets
+    // page-level title/focus treatment; feedback and scan fragments stay quiet.
+    var contentSwap = Boolean(
+      target && target.id === "content" && swapped && swapped.id === "content"
+    );
+    var searchSwap = completeSearchSwap(event, contentSwap, swapped);
+    if (contentSwap && !searchSwap.stale) {
+      syncDocumentTitle();
+    }
+    if (contentSwap && !searchSwap.stale && !syncContentAnchor()) {
+      if (searchSwap.target) {
+        searchSwap.target.focus();
+      } else {
+        focusNewContent();
+      }
+    }
   });
   document.addEventListener("htmx:pushedIntoHistory", syncActiveNavigation);
+  document.addEventListener("htmx:historyRestore", function (event) {
+    supersedeSearchRequest();
+    syncActiveNavigation();
+    syncDocumentTitle();
+    syncLocalTimes(event.target);
+    syncTrackRows();
+    syncQueueDrawer();
+    syncContentAnchor();
+    if (window.location.hash) {
+      // Vendored cache hits schedule their old scroll position before this
+      // event. Reapply the valid anchor on the next turn so that older scroll
+      // cannot win over the restored fragment's focus/scroll priority.
+      window.setTimeout(function () {
+        syncContentAnchor();
+      }, 0);
+    }
+  });
   window.addEventListener("popstate", function () {
+    // This listener is registered before HTMX installs window.onpopstate, so
+    // the old raw history XHR is fenced before vendored restore begins.
+    supersedeSearchRequest();
+    supersedeHistoryRequest();
+    supersedeFeedbackRequests();
     setNavigationOpen(false);
     syncActiveNavigation();
+    // Title, localized times, row state, and hash focus are synchronized by
+    // historyRestore after the new content exists, never against the old page.
   });
 
   syncScanPanel(document.getElementById("scan-status"));
   syncActiveNavigation();
+  syncDocumentTitle();
+  syncLocalTimes(document);
+  syncPlayerDetails();
+  // Initial load never moves focus. Anchor focus is reserved for HTMX/history
+  // navigation, while the browser retains its native initial hash scrolling.
+
+  var feedbackGenerations = Object.create(null);
+  var feedbackRequests = new WeakMap();
+
+  function supersedeFeedbackRequests() {
+    Object.keys(feedbackGenerations).forEach(function (identity) {
+      feedbackGenerations[identity] += 1;
+    });
+  }
+
+  function feedbackContainer(target) {
+    return target && target.closest ? target.closest("[data-feedback]") : null;
+  }
+
+  function feedbackEventTarget(event) {
+    return event.detail && event.detail.elt ? event.detail.elt : event.target;
+  }
+
+  function feedbackRequest(event) {
+    return event.detail && event.detail.xhr
+      ? feedbackRequests.get(event.detail.xhr) || null
+      : null;
+  }
+
+  function feedbackRequestCurrent(request) {
+    return Boolean(request && feedbackGenerations[request.identity] === request.generation);
+  }
+
+  function setFeedbackControls(container, pending) {
+    if (!container || !container.querySelectorAll) {
+      return;
+    }
+    Array.prototype.forEach.call(
+      container.querySelectorAll("button, input, select, textarea"),
+      function (control) {
+        if (pending) {
+          if (!control.disabled) {
+            control.disabled = true;
+            control.setAttribute("data-feedback-disabled-by-request", "");
+          }
+        } else if (control.hasAttribute("data-feedback-disabled-by-request")) {
+          control.disabled = false;
+          control.removeAttribute("data-feedback-disabled-by-request");
+        }
+      }
+    );
+  }
+
+  function feedbackPending(target) {
+    var container = feedbackContainer(target);
+    if (!container) {
+      return;
+    }
+    container.setAttribute("data-feedback-state", "pending");
+    container.setAttribute("aria-busy", "true");
+    setFeedbackControls(container, true);
+    var status = container.querySelector("[data-feedback-status]");
+    var error = container.querySelector("[data-feedback-error]");
+    if (status) {
+      status.textContent = "Saving feedback…";
+    }
+    if (error) {
+      error.hidden = true;
+      error.textContent = "";
+    }
+  }
+
+  function feedbackFailed(target) {
+    var container = feedbackContainer(target);
+    if (!container || container.getAttribute("data-feedback-state") === "error") {
+      return;
+    }
+    container.setAttribute("data-feedback-state", "error");
+    container.setAttribute("aria-busy", "false");
+    setFeedbackControls(container, false);
+    var status = container.querySelector("[data-feedback-status]");
+    var error = container.querySelector("[data-feedback-error]");
+    if (status) {
+      // The alert below is the single error announcement.
+      status.textContent = "";
+    }
+    if (error) {
+      error.textContent = "Feedback could not be confirmed. The request failed or its result was lost. Reload to check current feedback before trying again.";
+      error.hidden = false;
+    }
+  }
+
+  document.addEventListener("htmx:beforeRequest", function (event) {
+    var target = feedbackEventTarget(event);
+    var container = feedbackContainer(target);
+    if (!container) {
+      return;
+    }
+    var identity = container.getAttribute("data-feedback-identity") || container.id;
+    var generation = (feedbackGenerations[identity] || 0) + 1;
+    feedbackGenerations[identity] = generation;
+    if (event.detail && event.detail.xhr) {
+      feedbackRequests.set(event.detail.xhr, {
+        identity: identity,
+        generation: generation,
+        container: container,
+        rejected: false,
+      });
+    }
+    feedbackPending(target);
+  });
+  document.addEventListener("htmx:beforeSwap", function (event) {
+    var request = feedbackRequest(event);
+    if (!request) {
+      return;
+    }
+    var xhr = event.detail.xhr;
+    var responseIdentity = xhr.getResponseHeader
+      ? xhr.getResponseHeader("HX-Feedback-Identity")
+      : null;
+    var responseContainer = xhr.getResponseHeader
+      ? xhr.getResponseHeader("HX-Feedback-Container")
+      : null;
+    if (!feedbackRequestCurrent(request) ||
+        (responseIdentity && responseIdentity !== request.identity) ||
+        (responseContainer && responseContainer !== request.container.id)) {
+      request.rejected = true;
+      event.preventDefault();
+    }
+  });
+  document.addEventListener("htmx:afterRequest", function (event) {
+    var request = feedbackRequest(event);
+    if (!feedbackRequestCurrent(request)) {
+      return;
+    }
+    if (!event.detail.successful || request.rejected) {
+      feedbackFailed(request.container);
+    } else {
+      setFeedbackControls(request.container, false);
+    }
+  });
+  document.addEventListener("htmx:sendError", function (event) {
+    var request = feedbackRequest(event);
+    if (feedbackRequestCurrent(request)) {
+      feedbackFailed(request.container);
+    }
+  });
+  document.addEventListener("htmx:timeout", function (event) {
+    var request = feedbackRequest(event);
+    if (feedbackRequestCurrent(request)) {
+      feedbackFailed(request.container);
+    }
+  });
+  document.addEventListener("htmx:afterSwap", function (event) {
+    var request = feedbackRequest(event);
+    if (request && !feedbackRequestCurrent(request)) {
+      return;
+    }
+    // Here afterSwap detail.elt is the new feedback section, not the form.
+    var container = feedbackEventTarget(event);
+    if (!container || !container.matches || !container.matches("[data-feedback]")) {
+      return;
+    }
+    if (request && (container.getAttribute("data-feedback-identity") !== request.identity ||
+        container.id !== request.container.id)) {
+      return;
+    }
+    container.setAttribute("aria-busy", "false");
+    setFeedbackControls(container, false);
+    var status = container.querySelector("[data-feedback-status]");
+    if (status && status.textContent.trim()) {
+      // Only the latest identity-matched result may take focus.
+      status.focus({ preventScroll: true });
+    }
+  });
+
+  function formForHtmxEvent(event) {
+    var element = event.detail && event.detail.elt;
+    var form = element && element.closest ? element.closest("form") : null;
+    // Track feedback and Search own their pending/error live regions/focus.
+    if (form && (form.closest("[data-feedback]") || form.closest("[data-search-form]"))) {
+      return null;
+    }
+    return form;
+  }
+
+  function setFormBusy(form, busy) {
+    if (!form) {
+      return;
+    }
+    form.classList.toggle("is-pending", busy);
+    var pending = form.querySelector("[data-form-pending]");
+    if (busy && !pending && !form.querySelector(".htmx-indicator")) {
+      pending = document.createElement("span");
+      pending.className = "pending-indicator form-pending";
+      pending.setAttribute("data-form-pending", "");
+      pending.setAttribute("role", "status");
+      pending.setAttribute("aria-live", "polite");
+      pending.textContent = "Working…";
+      form.appendChild(pending);
+    }
+    if (pending) {
+      pending.hidden = !busy;
+    }
+    if (busy) {
+      form.setAttribute("aria-busy", "true");
+    } else {
+      form.removeAttribute("aria-busy");
+    }
+  }
+
+  function clearFormError(form) {
+    if (!form) {
+      return;
+    }
+    var error = form.querySelector("[data-form-error]");
+    if (error) {
+      error.hidden = true;
+      error.textContent = "";
+    }
+  }
+
+  function showFormError(form, message) {
+    if (!form) {
+      return;
+    }
+    var error = form.querySelector("[data-form-error]");
+    if (!error) {
+      error = document.createElement("p");
+      error.className = "form-error error-state";
+      error.setAttribute("data-form-error", "");
+      error.setAttribute("role", "alert");
+      form.appendChild(error);
+    }
+    error.textContent = message;
+    error.hidden = false;
+  }
+
+  document.addEventListener("htmx:beforeRequest", function (event) {
+    var form = formForHtmxEvent(event);
+    clearFormError(form);
+    setFormBusy(form, true);
+  });
+  document.addEventListener("htmx:afterRequest", function (event) {
+    setFormBusy(formForHtmxEvent(event), false);
+  });
+  document.addEventListener("htmx:responseError", function (event) {
+    showFormError(
+      formForHtmxEvent(event),
+      "The request could not be completed. Please try again."
+    );
+  });
+  document.addEventListener("htmx:sendError", function (event) {
+    showFormError(
+      formForHtmxEvent(event),
+      "The request could not be sent. Check your connection and try again."
+    );
+  });
+  document.addEventListener("htmx:timeout", function (event) {
+    showFormError(
+      formForHtmxEvent(event),
+      "The request timed out. Check your connection and try again."
+    );
+  });
 
   if (!audioElA || !toggle) {
     return;
@@ -532,6 +1413,61 @@
     }
   }
 
+  function syncQueueDrawer() {
+    var session = activeSession;
+    var firstUpcomingIndex = session && session.active ? session.index + 1 : 0;
+    var upcoming = session && session.active
+      ? session.queue.slice(firstUpcomingIndex)
+      : [];
+    var signature = JSON.stringify({
+      session: session ? session.id : "",
+      active: Boolean(session && session.active),
+      index: firstUpcomingIndex,
+      state: session ? session.queueState : "idle",
+      ids: upcoming.map(function (track) { return track.id; }),
+    });
+    if (queueCount) {
+      queueCount.textContent = String(upcoming.length);
+    }
+    if (queueToggle) {
+      queueToggle.setAttribute(
+        "aria-label",
+        "Up Next, " + upcoming.length + (upcoming.length === 1 ? " Track" : " Tracks")
+      );
+    }
+    if (signature === queueRenderSignature) {
+      syncPlayerHeight();
+      return;
+    }
+    queueRenderSignature = signature;
+    if (queueEmpty) {
+      queueEmpty.hidden = upcoming.length > 0;
+      queueEmpty.textContent = session && session.queueState === "refilling"
+        ? "Preparing more Up Next…"
+        : "No upcoming Tracks in the current Queue.";
+    }
+    if (!queueList) {
+      syncPlayerHeight();
+      return;
+    }
+    queueList.hidden = upcoming.length === 0;
+    queueList.textContent = "";
+    upcoming.forEach(function (track) {
+      var item = document.createElement("li");
+      item.setAttribute("data-track-id", String(track.id));
+      var title = document.createElement("span");
+      title.className = "player-queue-track-title";
+      title.textContent = track.title;
+      var meta = document.createElement("span");
+      meta.className = "player-queue-track-meta";
+      meta.textContent = [track.artists, track.album].filter(Boolean).join(" · ");
+      item.appendChild(title);
+      item.appendChild(meta);
+      queueList.appendChild(item);
+    });
+    syncPlayerHeight();
+  }
+
   function syncSessionData() {
     var sessionActive = Boolean(activeSession && activeSession.active);
     var playbackActive = Boolean(sessionActive && currentTrackPlayback);
@@ -564,6 +1500,14 @@
     setPlayerData("full-listen-state", currentTrackPlayback
       ? currentTrackPlayback.fullListenState
       : "none");
+    if (queueSummary) {
+      queueSummary.textContent = sessionActive
+        ? "Queue " + (activeSession.index + 1) + " of " + activeSession.queue.length +
+          " · " + activeSession.queueState
+        : "Queue details appear during playback.";
+    }
+    syncQueueDrawer();
+    syncCandidateMixUI();
   }
 
   function isCurrentSession(session, generation) {
@@ -576,11 +1520,15 @@
 
   // The request body is serialized once. Every retry therefore has identical
   // IDs, evidence, and first-crossing timestamp, as required by the API.
-  function requestWithRetry(path, method, payload, onRetry) {
+  function requestWithRetry(path, method, payload, onRetry, maxRetries) {
     var body = JSON.stringify(payload);
     var attempt = 0;
     return new Promise(function (resolve, reject) {
       function scheduleRetry() {
+        if (Number.isFinite(maxRetries) && attempt >= maxRetries) {
+          reject(new Error(method + " " + path + " exhausted its retry budget"));
+          return;
+        }
         attempt += 1;
         var delay = Math.min(10000, 250 * Math.pow(2, attempt - 1));
         if (onRetry) {
@@ -630,7 +1578,7 @@
       return cached.promise;
     }
     var payload = { generation_key: generationKey, track_id: trackId };
-    var promise = requestWithRetry("/api/mix-candidates/save", "POST", payload).then(function (result) {
+    var promise = requestWithRetry("/api/mix-candidates/save", "POST", payload, null, 2).then(function (result) {
       markMixSaved(generationKey, result.mix_id);
       return result;
     });
@@ -642,6 +1590,122 @@
       }
     });
     return promise;
+  }
+
+  function syncCandidateMixUI() {
+    var session = activeSession;
+    var dedicated = Boolean(session && session.active && session.candidateMixGenerationKey);
+    var state = dedicated ? session.candidateMixSaveState : "not-applicable";
+    var failedOnce = Boolean(dedicated && session.candidateMixFailedOnce);
+    var unrecorded = dedicated ? session.unrecordedFullListenCount : 0;
+    setPlayerData("candidate-mix-save-state", state);
+    setPlayerData("unrecorded-full-listen-count", String(unrecorded || 0));
+
+    if (mixSaveWarning) {
+      mixSaveWarning.hidden = !dedicated || (state !== "failed" && !(state === "pending" && failedOnce));
+    }
+    if (mixSaveWarningText) {
+      mixSaveWarningText.textContent = "Mix not saved; listening history paused";
+    }
+    if (mixSaveRetry) {
+      mixSaveRetry.hidden = !dedicated || (state !== "failed" && !(state === "pending" && failedOnce));
+      mixSaveRetry.disabled = state === "pending";
+    }
+    if (!mixSaveStatus) {
+      return;
+    }
+    var message = "";
+    if (dedicated && state === "pending") {
+      message = failedOnce
+        ? "Saving Mix; listening history remains paused…"
+        : "Saving Mix; listening history is paused…";
+    } else if (dedicated && state === "failed" && unrecorded > 0) {
+      message = "Full Listens while the Mix is unsaved are unrecorded.";
+    } else if (dedicated && state === "saved" && unrecorded > 0) {
+      message = "Mix saved; listening history resumed. Earlier Full Listens remain unrecorded.";
+    }
+    mixSaveStatus.textContent = message;
+    mixSaveStatus.hidden = !message;
+    if (dedicated && state === "pending") {
+      mixSaveStatus.setAttribute("aria-busy", "true");
+    } else {
+      mixSaveStatus.removeAttribute("aria-busy");
+    }
+  }
+
+  function markFullListenUnrecorded(session, playback) {
+    if (playback.fullListenState !== "unrecorded") {
+      session.unrecordedFullListenCount += 1;
+    }
+    playback.fullListenCaptured = true;
+    playback.fullListenState = "unrecorded";
+  }
+
+  function failDedicatedCandidateSave(session) {
+    session.candidateMixSaved = false;
+    session.candidateMixSaveState = "failed";
+    session.candidateMixFailedOnce = true;
+    session.candidateMixSavePromise = null;
+    var pending = session.pendingFullListens;
+    session.pendingFullListens = [];
+    pending.forEach(function (record) {
+      markFullListenUnrecorded(session, record.playback);
+    });
+    if (activeSession === session) {
+      syncSessionData();
+    }
+  }
+
+  function saveDedicatedCandidateMix(session, generationKey, trackId) {
+    if (session.candidateMixSaveState === "pending" || session.candidateMixSaved) {
+      return session.candidateMixSavePromise;
+    }
+    session.candidateMixGenerationKey = generationKey;
+    session.candidateMixTrackId = trackId;
+    session.candidateMixSaveState = "pending";
+    session.candidateMixSaved = false;
+    if (activeSession === session) {
+      syncSessionData();
+    }
+    var promise = saveMixCandidate(generationKey, trackId);
+    session.candidateMixSavePromise = promise;
+    promise.then(function (result) {
+      var mixId = Number(result.mix_id);
+      if (!Number.isFinite(mixId) || mixId <= 0 || session.fullListenStarted) {
+        // Full Listen submission is gated below, so fullListenStarted here would
+        // indicate a broken invariant. Fail closed rather than rewriting a
+        // fingerprint or silently retaining provisional Track attribution.
+        failDedicatedCandidateSave(session);
+        return;
+      }
+      // Finalize selection before releasing any deferred listen. Every payload
+      // flushed below therefore has the saved Mix in its Session fingerprint.
+      session.selection = { kind: "mix", id: mixId };
+      session.candidateMixSaved = true;
+      session.candidateMixSaveState = "saved";
+      session.candidateMixFailedOnce = false;
+      session.candidateMixSavePromise = null;
+      if (activeSession === session) {
+        syncSessionData();
+      }
+      flushPendingFullListens(session);
+    }, function () {
+      failDedicatedCandidateSave(session);
+    });
+    return promise;
+  }
+
+  function retryCandidateMixSave() {
+    var session = activeSession;
+    if (!session || !session.active || !session.candidateMixGenerationKey ||
+        session.candidateMixSaveState === "pending" || session.candidateMixSaved) {
+      return;
+    }
+    return saveDedicatedCandidateMix(
+      session,
+      session.candidateMixGenerationKey,
+      session.candidateMixTrackId || session.startingTrackId
+    );
   }
 
   function saveCandidateForConfirmedPlayback() {
@@ -656,31 +1720,44 @@
     // Incomplete Session setup, blocked play promises, and missing/failed audio
     // never reach this boundary and therefore cannot save an ephemeral Candidate.
     playback.mixSaveRequested = true;
+    if (session.candidateMixGenerationKey) {
+      // Dedicated Play Mix has one Session-wide save gate. A failure is retried
+      // only by its visible Retry control, never silently by a later Queue Track.
+      if (session.candidateMixSaveState === "idle") {
+        saveDedicatedCandidateMix(session, playback.mixGenerationKey, playback.trackId);
+      }
+      return;
+    }
+
+    // Individual Candidate Track buttons intentionally remain Track selections.
+    // Their independent Candidate save neither adopts a Mix nor pauses history.
     saveMixCandidate(playback.mixGenerationKey, playback.trackId).catch(function () {
       if (currentTrackPlayback === playback) {
-        // Permanent failures can be retried by a later confirmed playing event
-        // or manual pick; retryable network failures are handled inside the
-        // idempotent request itself.
         playback.mixSaveRequested = false;
       }
     });
   }
 
-  function captureFullListen() {
-    var playback = currentTrackPlayback;
-    var session = activeSession;
-    if (!playback || !session || !session.active || playback.fullListenCaptured) {
-      return;
-    }
-    var reported = reportedDurationMs();
-    var qualifying = qualifyingDurationMs();
-    var threshold = Math.ceil(qualifying / 2);
-    if (reported <= 0 || qualifying <= 0 || playback.listenedMs < threshold) {
+  function submitFullListen(session, record) {
+    var playback = record.playback;
+    if (session.candidateMixGenerationKey && !session.candidateMixSaved) {
+      // Defense in depth: no caller can finalize the provisional fingerprint.
+      if (session.candidateMixSaveState === "failed") {
+        markFullListenUnrecorded(session, playback);
+      } else {
+        playback.fullListenState = "pending";
+        session.pendingFullListens.push(record);
+      }
+      if (activeSession === session) {
+        syncSessionData();
+      }
       return;
     }
 
-    playback.fullListenCaptured = true;
     playback.fullListenState = "recording";
+    // Selection is final before this fingerprint boundary. Dedicated Candidate
+    // Play Mix reaches here only after saveDedicatedCandidateMix adopts the Mix.
+    session.fullListenStarted = true;
     var payload = {
       session: {
         selection: {
@@ -691,15 +1768,17 @@
         starting_track_playback_id: session.startingTrackPlaybackId,
         started_at: session.startedAt,
       },
-      track_id: currentTrack.id,
-      duration_ms: reported,
-      listened_ms: playback.listenedMs,
-      position_ms: Math.min(currentPositionMs(), reported),
-      crossed_at: new Date().toISOString(),
+      track_id: record.trackId,
+      duration_ms: record.durationMs,
+      listened_ms: record.listenedMs,
+      position_ms: record.positionMs,
+      crossed_at: record.crossedAt,
     };
     var path = "/api/playback-sessions/" + encodeURIComponent(session.id) +
       "/track-playbacks/" + encodeURIComponent(playback.id) + "/full-listen";
-    syncSessionData();
+    if (activeSession === session) {
+      syncSessionData();
+    }
     requestWithRetry(path, "PUT", payload, function () {
       playback.fullListenState = "retrying";
       if (currentTrackPlayback === playback) {
@@ -726,6 +1805,55 @@
         syncSessionData();
       }
     });
+  }
+
+  function flushPendingFullListens(session) {
+    if (!session.candidateMixSaved || session.candidateMixSaveState !== "saved") {
+      return;
+    }
+    var pending = session.pendingFullListens;
+    session.pendingFullListens = [];
+    pending.forEach(function (record) {
+      submitFullListen(session, record);
+    });
+  }
+
+  function captureFullListen() {
+    var playback = currentTrackPlayback;
+    var session = activeSession;
+    if (!playback || !session || !session.active || playback.fullListenCaptured) {
+      return;
+    }
+    var reported = reportedDurationMs();
+    var qualifying = qualifyingDurationMs();
+    var threshold = Math.ceil(qualifying / 2);
+    if (reported <= 0 || qualifying <= 0 || playback.listenedMs < threshold) {
+      return;
+    }
+
+    // Capture first-crossing evidence once, even when submission must wait.
+    // Later samples cannot rewrite crossed_at/listened_ms in the idempotency
+    // payload while a slow Candidate save is outstanding.
+    playback.fullListenCaptured = true;
+    var record = {
+      playback: playback,
+      trackId: currentTrack.id,
+      durationMs: reported,
+      listenedMs: playback.listenedMs,
+      positionMs: Math.min(currentPositionMs(), reported),
+      crossedAt: new Date().toISOString(),
+    };
+    if (session.candidateMixGenerationKey && !session.candidateMixSaved) {
+      if (session.candidateMixSaveState === "failed") {
+        markFullListenUnrecorded(session, playback);
+      } else {
+        playback.fullListenState = "pending";
+        session.pendingFullListens.push(record);
+      }
+      syncSessionData();
+      return;
+    }
+    submitFullListen(session, record);
   }
 
   function sampleAccumulator(finalSample, positionOverride) {
@@ -886,6 +2014,7 @@
     if (statusLabel && statusLabel.textContent !== nextMessage) {
       statusLabel.textContent = nextMessage;
     }
+    syncPlayerHeight();
     if (player && previousState !== state && typeof CustomEvent === "function") {
       player.dispatchEvent(
         new CustomEvent("player:statuschange", {
@@ -992,6 +2121,72 @@
       playbackState === "error" || total === null || total <= 0;
   }
 
+  function syncTrackRows() {
+    var buttons = document.querySelectorAll("[data-play-track]");
+    Array.prototype.forEach.call(buttons, function (button, index) {
+      var isCurrent = Boolean(currentTrack &&
+        Number(button.getAttribute("data-track-id")) === currentTrack.id);
+      var row = button.closest("li");
+      var stateContainer = row || button.parentNode;
+      var stateLabel = button._playbackStateLabel || null;
+      var describedBy = button.getAttribute("aria-describedby");
+      // HTMX history restores HTML, not JavaScript expando properties. Recover
+      // the persisted label within this row so Back/Forward cannot duplicate it.
+      if (!stateLabel && stateContainer && describedBy) {
+        var existingLabels = stateContainer.querySelectorAll("[data-track-playback-state]");
+        for (var labelIndex = 0; labelIndex < existingLabels.length; labelIndex += 1) {
+          if (existingLabels[labelIndex].id === describedBy) {
+            stateLabel = existingLabels[labelIndex];
+            button._playbackStateLabel = stateLabel;
+            break;
+          }
+        }
+      }
+      if (!isCurrent) {
+        button.removeAttribute("aria-current");
+        button.removeAttribute("aria-describedby");
+        button.removeAttribute("data-playback-state");
+        if (row) {
+          row.removeAttribute("data-current-track");
+          row.removeAttribute("data-playback-state");
+        }
+        if (stateLabel) {
+          stateLabel.parentNode.removeChild(stateLabel);
+          button._playbackStateLabel = null;
+        }
+        return;
+      }
+
+      var stateText = {
+        idle: "Current Track",
+        loading: "Loading",
+        playing: "Playing",
+        paused: "Paused",
+        ended: "Ended",
+        error: "Playback error",
+      }[playbackState] || "Current Track";
+      button.setAttribute("aria-current", "true");
+      button.setAttribute("data-playback-state", playbackState);
+      if (row) {
+        row.setAttribute("data-current-track", "true");
+        row.setAttribute("data-playback-state", playbackState);
+      }
+      if (!stateLabel) {
+        stateLabel = document.createElement("span");
+        stateLabel.className = "track-playback-state";
+        stateLabel.setAttribute("data-track-playback-state", "");
+        // Album rows are CSS grids. Keep the badge inside their existing
+        // metadata cell rather than adding a fourth grid item.
+        var stateParent = row ? row.querySelector(".track-meta") : null;
+        (stateParent || stateContainer).appendChild(stateLabel);
+        button._playbackStateLabel = stateLabel;
+      }
+      stateLabel.id = "track-playback-state-" + index;
+      stateLabel.textContent = stateText;
+      button.setAttribute("aria-describedby", stateLabel.id);
+    });
+  }
+
   function syncControls() {
     var selected = hasTrack();
     var action = "Play";
@@ -1033,10 +2228,12 @@
     if (!selected) {
       clearError();
       setPlaybackState("idle");
-      updateThumbnail("");
+      updateThumbnail(null);
     }
 
     updateProgress();
+    syncTrackRows();
+    syncPlayerHeight();
   }
 
   function playbackErrorMessage() {
@@ -1177,7 +2374,7 @@
     syncControls();
   }
 
-  function loadQueueTrack(index, trackPlaybackId, options) {
+  function loadQueueTrack(index, trackPlaybackId, options, thumbnailUpdated) {
     var session = activeSession;
     if (!session || !session.active || session.queueState !== "ready" ||
         index < 0 || index >= session.queue.length) {
@@ -1188,7 +2385,7 @@
     currentTrackPlayback = {
       id: trackPlaybackId,
       trackId: currentTrack.id,
-      mixGenerationKey: options.mixGenerationKey || null,
+      mixGenerationKey: options.mixGenerationKey || currentTrack.mixGenerationKey || null,
       mixSaveRequested: false,
       listenedMs: 0,
       lastPositionMs: 0,
@@ -1201,7 +2398,9 @@
     rememberGenreTrack(session, currentTrack.id);
     seeking = false;
     clearError();
-    updateThumbnail(currentTrack.albumPlaceholder);
+    if (!thumbnailUpdated) {
+      updateThumbnail(currentTrack);
+    }
     syncTrackIdentity();
     setPlaybackState("loading");
     syncControls();
@@ -1767,6 +2966,15 @@
     var session = {
       id: createPlaybackId("session"),
       selection: { kind: selection.kind, id: Number(selection.id) },
+      candidateMixGenerationKey: options.candidateMixGenerationKey || null,
+      candidateMixSaved: false,
+      candidateMixSaveState: options.candidateMixGenerationKey ? "idle" : "not-applicable",
+      candidateMixFailedOnce: false,
+      candidateMixTrackId: null,
+      candidateMixSavePromise: null,
+      pendingFullListens: [],
+      unrecordedFullListenCount: 0,
+      fullListenStarted: false,
       startingTrackId: context[0].id,
       startingTrackPlaybackId: createPlaybackId("playback"),
       startedAt: new Date().toISOString(),
@@ -1801,7 +3009,10 @@
     audio.removeAttribute("src");
     audio.load();
     clearError();
-    updateThumbnail(currentTrack.albumPlaceholder);
+    // Update art before the synchronous loading status event. The initial
+    // loadQueueTrack call below receives thumbnailUpdated=true to avoid a
+    // duplicate replacement; subsequent Queue loads update normally.
+    updateThumbnail(currentTrack);
     syncTrackIdentity();
     setPlaybackState("loading", "Starting " + currentTrack.title);
     syncControls();
@@ -1811,7 +3022,7 @@
     // call stack. When enabled, the prepared read may complete the Queue later,
     // but audio and the context-only fallback never wait for it.
     syncSessionData();
-    loadQueueTrack(0, session.startingTrackPlaybackId, options);
+    loadQueueTrack(0, session.startingTrackPlaybackId, options, true);
     if (options.upNext !== false) {
       readPreparedUpNext(session, generation, session.startingTrackId);
     }
@@ -1866,15 +3077,39 @@
 
     var mixTrigger = target.closest ? target.closest("[data-play-mix]") : null;
     if (mixTrigger) {
-      var mixContainer = mixTrigger.closest(".mix-detail") || mixTrigger.closest(".mix-card");
+      var mixContainer = mixTrigger.closest(".mix-detail") ||
+        mixTrigger.closest("[data-selected-mix-kind]");
       var mixContext = contextTracks(mixContainer);
       var mixId = Number(mixTrigger.getAttribute("data-mix-id"));
-      if (mixContext.length > 0 && mixId > 0) {
+      var mixGenerationKey = mixTrigger.getAttribute("data-mix-generation-key") || null;
+      if (mixContext.length > 0 && (mixId > 0 || mixGenerationKey)) {
         event.preventDefault();
-        beginManualSession({ kind: "mix", id: mixId }, mixContext, {});
+        if (mixId > 0) {
+          // A Candidate that already has a saved ID is played as that immutable
+          // Mix, not as a new Candidate-save workflow.
+          mixContext.forEach(function (track) { track.mixGenerationKey = null; });
+          beginManualSession({ kind: "mix", id: mixId }, mixContext, {});
+        } else {
+          // Unsaved Candidates use their first Track until confirmed playback
+          // saves the Candidate and supplies its immutable Mix ID.
+          beginManualSession(
+            { kind: "track", id: mixContext[0].id },
+            mixContext,
+            {
+              mixGenerationKey: mixGenerationKey,
+              candidateMixGenerationKey: mixGenerationKey,
+            }
+          );
+        }
       }
     }
   });
+
+  if (mixSaveRetry) {
+    mixSaveRetry.addEventListener("click", function () {
+      retryCandidateMixSave();
+    });
+  }
 
   toggle.addEventListener("click", function () {
     if (!hasTrack()) {
@@ -1967,6 +3202,10 @@
   });
   addAudioListener("playing", function () {
     if (currentTrackPlayback) {
+      // Open the Candidate save gate before any sample on this same event can
+      // cross the Full Listen threshold. Audio has already been dispatched;
+      // only attribution/history submission waits for the save.
+      saveCandidateForConfirmedPlayback();
       if (currentTrackPlayback.accumulating && !currentTrackPlayback.buffering) {
         sampleAccumulator(false);
       }
@@ -1975,7 +3214,6 @@
       currentTrackPlayback.accumulating = !seeking && !audio.seeking;
       setPlaybackState("playing");
       syncControls();
-      saveCandidateForConfirmedPlayback();
     }
   });
   addAudioListener("pause", function () {

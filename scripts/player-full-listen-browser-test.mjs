@@ -771,7 +771,7 @@ try {
     return true;
   `);
   await click(`a[href="/tracks/${a2}"]`);
-  await waitForScript(`return location.pathname === "/tracks/${a2}" && document.querySelector("#content h2")?.textContent === "Album A Two";`, "HTMX Track navigation");
+  await waitForScript(`return location.pathname === "/tracks/${a2}" && document.querySelector("#content h1")?.textContent === "Album A Two";`, "HTMX Track navigation");
   assert.equal(await execute(`return window.__persistentPlayer === document.getElementById("player") && window.__persistentAudio === document.getElementById("player-audio");`), true);
   state = await playerState();
   assert.equal(state.sessionId, htmxSession);
@@ -852,10 +852,10 @@ try {
   assert.equal((await api("/api/full-listens?limit=100")).full_listens.length, 1);
 
   // Candidate Track buttons are Track-only but independently save the Mix.
-  await driver("POST", `/session/${sessionId}/url`, { url: `${browserUrl}/mixes` });
-  await waitForScript(`return document.readyState === "complete" && Boolean(document.querySelector('[data-mix-kind="discovery"] [data-play-track]'));`, "Mix Candidates");
+  await driver("POST", `/session/${sessionId}/url`, { url: `${browserUrl}/mixes?candidate=discovery#mix-candidate-discovery` });
+  await waitForScript(`return document.readyState === "complete" && Boolean(document.querySelector('[data-selected-mix-kind="discovery"] [data-play-track]'));`, "selected Discovery Candidate");
   const candidateIds = await execute(`
-    return Array.from(document.querySelectorAll('[data-mix-kind="discovery"] [data-play-track]'))
+    return Array.from(document.querySelectorAll('[data-selected-mix-kind="discovery"] [data-play-track]'))
       .map((button) => Number(button.getAttribute("data-track-id")));
   `);
   assert.equal(candidateIds.length, 4);
@@ -897,7 +897,7 @@ try {
   await rename(missingFile, failedFile);
 
   await clickTrackImmediately(
-    `[data-mix-kind="discovery"] [data-play-track][data-track-id="${candidateIds[0]}"]`,
+    `[data-selected-mix-kind="discovery"] [data-play-track][data-track-id="${candidateIds[0]}"]`,
     candidateIds[0],
     "Candidate Track click",
   );
@@ -947,10 +947,10 @@ try {
 
   // A fresh page's Candidate save is an idempotent retry of the same immutable
   // Mix, not another Mix or a raw started event.
-  await driver("POST", `/session/${sessionId}/url`, { url: `${browserUrl}/mixes` });
-  await waitForScript(`return document.readyState === "complete" && Boolean(document.querySelector('[data-mix-kind="discovery"] [data-play-track]'));`, "Candidate reload");
+  await driver("POST", `/session/${sessionId}/url`, { url: `${browserUrl}/mixes?candidate=discovery#mix-candidate-discovery` });
+  await waitForScript(`return document.readyState === "complete" && Boolean(document.querySelector('[data-selected-mix-kind="discovery"] [data-play-track]'));`, "selected Candidate reload");
   await clickTrackImmediately(
-    `[data-mix-kind="discovery"] [data-play-track][data-track-id="${candidateIds[0]}"]`,
+    `[data-selected-mix-kind="discovery"] [data-play-track][data-track-id="${candidateIds[0]}"]`,
     candidateIds[0],
     "Candidate save retry Track click",
   );

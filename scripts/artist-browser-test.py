@@ -291,8 +291,8 @@ class Browser:
 
 def daily_artists(browser):
     return browser.execute(
-        "return Array.from(document.querySelectorAll('.dashboard-artist-grid .artist-card'))"
-        ".map(card => ({name: card.querySelector('.artist-card-name').textContent.trim(),"
+        "return Array.from(document.querySelectorAll('.dashboard-artist-row .artist-chip'))"
+        ".map(card => ({name: card.querySelector('.artist-chip-name').textContent.trim(),"
         " href: card.getAttribute('href')}));"
     )
 
@@ -300,15 +300,17 @@ def daily_artists(browser):
 def visible_artist_names(browser):
     return browser.execute(
         "return Array.from(document.querySelectorAll('#artist-grid .artist-card'))"
-        ".filter(card => !card.hidden && card.getClientRects().length > 0)"
-        ".map(card => card.getAttribute('data-artist-name'));"
+        ".map(card => card.querySelector('.artist-card-name').textContent.trim());"
     )
 
 
 def wait_for_visible_artists(browser, expected, message):
     expected = sorted(expected)
     wait_until(
-        lambda: sorted(visible_artist_names(browser)) == expected,
+        lambda: sorted(visible_artist_names(browser)) == expected
+        and browser.execute(
+            "return !document.querySelector('[data-search-form]').hasAttribute('aria-busy');"
+        ),
         message,
     )
     assert sorted(visible_artist_names(browser)) == expected
@@ -321,6 +323,27 @@ def clear_search_with_keyboard(browser):
         lambda: browser.execute("return document.getElementById('artist-search').value")
         == "",
         "keyboard search clearing",
+    )
+
+
+def submit_artist_search(browser, query):
+    browser.execute("document.getElementById('artist-search').focus();")
+    clear_search_with_keyboard(browser)
+    if query:
+        browser.send_keys("#artist-search", query)
+    browser.key(ENTER)
+    expected = query.strip()
+    wait_until(
+        lambda: browser.execute(
+            "const expected = arguments[0];"
+            "const params = new URLSearchParams(location.search);"
+            "return location.pathname === '/artists'"
+            " && (expected ? params.get('q') === expected : location.search === '')"
+            " && document.getElementById('artist-search').value === expected"
+            " && Boolean(document.querySelector('[data-search-results]'));",
+            expected,
+        ),
+        f"submit Artist search {query!r}",
     )
 
 
@@ -370,22 +393,21 @@ def exercise_browser(browser, app, artist_files, data_dir):
         "return {type: input.type, autocomplete: input.autocomplete,"
         " labels: Array.from(input.labels).map(label => label.textContent.trim()),"
         " cards: document.querySelectorAll('#artist-grid .artist-card').length,"
-        " emptyHidden: empty.hidden, emptyRole: empty.getAttribute('role'),"
-        " emptyLive: empty.getAttribute('aria-live'), emptyText: empty.textContent.trim()};"
+        " required: input.required, emptyPresent: Boolean(empty),"
+        " busy: document.querySelector('[data-search-form]').hasAttribute('aria-busy')};"
     )
     assert semantics == {
         "type": "search",
         "autocomplete": "off",
         "labels": ["Search Artists"],
         "cards": len(ARTISTS),
-        "emptyHidden": True,
-        "emptyRole": "status",
-        "emptyLive": "polite",
-        "emptyText": "No Artists match your filter.",
+        "required": False,
+        "emptyPresent": False,
+        "busy": False,
     }, semantics
 
     # Start on the persistent Artists navigation link, then use real Tab key
-    # events to reach the search field through the Albums and Credits links.
+    # events to reach the search field through Albums and secondary Host tools.
     browser.execute("document.querySelector('.sidebar-nav a[href=\"/artists\"]').focus();")
     browser.key(TAB)
     assert browser.execute(
@@ -393,7 +415,7 @@ def exercise_browser(browser, app, artist_files, data_dir):
     )
     browser.key(TAB)
     assert browser.execute(
-        "return document.activeElement === document.querySelector('.sidebar-nav a[href=\"/credits\"]');"
+        "return document.activeElement === document.querySelector('.host-tools-nav a[href=\"/host-tools\"]');"
     )
     browser.key(TAB)
     wait_until(
@@ -410,54 +432,51 @@ def exercise_browser(browser, app, artist_files, data_dir):
     )
     assert focus["visible"] and focus["outline"] >= 2 and focus["outlineStyle"] != "none", focus
 
-    # WebDriver types each character into the focused search input. Leading and
-    # trailing whitespace and case must not prevent a matching filter.
-    browser.send_keys("#artist-search", "  BETA  ")
-    wait_for_visible_artists(browser, ["Beta Artist"], "case-insensitive trimmed matching query")
-    assert browser.execute("return document.getElementById('artist-search').value") == "  BETA  "
-    assert browser.execute("return document.getElementById('artist-search-empty').hidden")
+    # Search is submit-based. Whitespace is normalized by the server, and a
+    # blank browse submission is allowed to restore the unfiltered page.
+    submit_artist_search(browser, "  BETA  ")
+    wait_for_visible_artists(browser, ["Beta Artist"], "case-insensitive trimmed submit")
+    assert browser.execute("return document.getElementById('artist-search').value") == "BETA"
+    assert browser.execute("return document.getElementById('artist-search-empty') === null")
     assert_htmx_preserved(browser)
 
-    clear_search_with_keyboard(browser)
-    wait_for_visible_artists(browser, ARTISTS, "clearing restores every Artist")
-    assert browser.execute("return document.getElementById('artist-search-empty').hidden")
+    submit_artist_search(browser, "")
+    wait_for_visible_artists(browser, ARTISTS, "blank submit restores every Artist")
+    assert browser.execute("return location.search") == ""
+    assert browser.execute("return document.getElementById('artist-search-empty') === null")
 
-    browser.send_keys("#artist-search", "alpha")
+    submit_artist_search(browser, "alpha")
     wait_for_visible_artists(
         browser,
         ["Alpha Artist", "Alphabet Soup"],
-        "substring query with multiple matches",
+        "substring submit with multiple matches",
     )
-    browser.key(ENTER)
-    assert browser.execute("return location.pathname") == "/artists"
+    assert browser.execute("return new URLSearchParams(location.search).get('q')") == "alpha"
     assert browser.execute("return document.getElementById('artist-search').value") == "alpha"
-    wait_for_visible_artists(browser, ["Alpha Artist", "Alphabet Soup"], "Enter preserves filtering")
 
-    clear_search_with_keyboard(browser)
-    browser.send_keys("#artist-search", "alpha zz")
-    wait_for_visible_artists(browser, [], "nonmatching query empty state")
+    submit_artist_search(browser, "alpha zz")
+    wait_for_visible_artists(browser, [], "nonmatching submit empty state")
     empty = browser.execute(
         "const empty = document.getElementById('artist-search-empty');"
-        "const cards = Array.from(document.querySelectorAll('#artist-grid .artist-card'));"
-        "return {hidden: empty.hidden, display: getComputedStyle(empty).display,"
-        " visible: empty.getClientRects().length > 0,"
-        " allCardsHidden: cards.every(card => card.hidden && card.getClientRects().length === 0)};"
+        "return {present: Boolean(empty),"
+        " visible: Boolean(empty && empty.getClientRects().length > 0),"
+        " cards: document.querySelectorAll('#artist-grid .artist-card').length,"
+        " role: empty && empty.getAttribute('role'),"
+        " live: empty && empty.getAttribute('aria-live'),"
+        " text: empty ? empty.textContent.trim() : ''};"
     )
-    assert empty == {
-        "hidden": False,
-        "display": "block",
-        "visible": True,
-        "allCardsHidden": True,
-    }, empty
+    assert empty["present"] and empty["visible"] and empty["cards"] == 0, empty
+    assert empty["role"] == "status" and empty["live"] == "polite", empty
+    assert "alpha zz" in empty["text"], empty
 
-    clear_search_with_keyboard(browser)
-    wait_for_visible_artists(browser, ARTISTS, "empty state clears with the query")
-    assert browser.execute("return document.getElementById('artist-search-empty').hidden")
+    submit_artist_search(browser, "")
+    wait_for_visible_artists(browser, ARTISTS, "empty state clears with blank submit")
+    assert browser.execute("return document.getElementById('artist-search-empty') === null")
 
-    # Follow a filtered Artist card, return through HTMX, and type again to
-    # prove the delegated input handler works after repeated content swaps.
-    browser.send_keys("#artist-search", "beta")
-    wait_for_visible_artists(browser, ["Beta Artist"], "unique query before Artist navigation")
+    # Follow a filtered Artist card and return through HTMX, then submit again
+    # to prove the final server-rendered form works after repeated content swaps.
+    submit_artist_search(browser, "beta")
+    wait_for_visible_artists(browser, ["Beta Artist"], "unique submit before Artist navigation")
     artist_href = browser.execute(
         "return document.querySelector('.artist-card[data-artist-name=\"Beta Artist\"]').getAttribute('href');"
     )
@@ -465,7 +484,7 @@ def exercise_browser(browser, app, artist_files, data_dir):
     wait_until(
         lambda: browser.execute(
             "return location.pathname === arguments[0]"
-            " && document.querySelector('#content h2')?.textContent === 'Beta Artist';",
+            " && document.querySelector('#content h1')?.textContent === 'Beta Artist';",
             artist_href,
         ),
         "HTMX Artist card navigation",
@@ -474,14 +493,15 @@ def exercise_browser(browser, app, artist_files, data_dir):
 
     browser.click(".breadcrumbs a[href='/artists']")
     wait_for_artists_page(browser)
+    wait_for_visible_artists(browser, ARTISTS, "breadcrumb restores unfiltered Artists")
     assert_htmx_preserved(browser)
-    browser.send_keys("#artist-search", "gamma")
-    wait_for_visible_artists(browser, ["Gamma Waves"], "typing after repeated HTMX swaps")
+    submit_artist_search(browser, "gamma")
+    wait_for_visible_artists(browser, ["Gamma Waves"], "submit after repeated HTMX swaps")
 
     browser.click(".sidebar-nav a[href='/']")
     wait_until(
         lambda: browser.execute(
-            "return location.pathname === '/' && Boolean(document.querySelector('.dashboard-artist-grid'));"
+            "return location.pathname === '/' && Boolean(document.querySelector('.dashboard-artist-row'));"
         ),
         "HTMX Home navigation",
     )
@@ -594,8 +614,8 @@ def main():
             browser = Browser(driver_port, os.environ.get("FIREFOX"))
             exercise_browser(browser, app, artist_files, data_dir)
             print(
-                "Artist browser acceptance passed: real typing and keyboard focus, "
-                "matching/nonmatching filters, empty state, repeated HTMX navigation, "
+                "Artist browser acceptance passed: keyboard focus and submit-based "
+                "matching/nonmatching/blank searches, empty state, repeated HTMX navigation, "
                 "Daily Artists process/restart/rescan semantics, and unchanged SQLite schema."
             )
         except Exception:

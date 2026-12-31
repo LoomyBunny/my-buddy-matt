@@ -305,6 +305,19 @@ impl Issue {
         }
     }
 
+    fn review_label(self) -> &'static str {
+        match self {
+            Self::All => "Tracks with anything to review",
+            Self::Core => "Missing or conflicting Track Metadata",
+            Self::Genres => "Missing or conflicting genres",
+            Self::Identifiers => "Missing or conflicting codes and IDs",
+            Self::Verification => "MusicBrainz checks not confirmed",
+            Self::Enrichment => "Missing or outdated sonic Enrichment",
+            Self::Listens => "Tracks without a Full Listen",
+            Self::Conflicts => "Conflicts to review",
+        }
+    }
+
     fn predicate(self) -> &'static str {
         match self {
             Self::All => {
@@ -644,14 +657,33 @@ struct DetailsView {
 }
 
 #[derive(Debug)]
+struct ReviewIssue {
+    key: &'static str,
+    label: &'static str,
+    count: i64,
+}
+
+impl ReviewIssue {
+    fn new(issue: Issue, count: i64) -> Self {
+        Self {
+            key: issue.as_str(),
+            label: issue.review_label(),
+            count,
+        }
+    }
+}
+
+#[derive(Debug)]
 struct MetadataReport {
     available_tracks: i64,
     unavailable_tracks: i64,
     correction_policy: &'static str,
     metrics: Vec<CoverageMetric>,
     provenance: ProvenanceView,
+    review_issues: Vec<ReviewIssue>,
     selected_issue: Issue,
     details: DetailsView,
+    details_requested: bool,
 }
 
 #[derive(Template)]
@@ -669,6 +701,9 @@ pub async fn page(
     Query(query): Query<MetadataQuery>,
     headers: HeaderMap,
 ) -> std::result::Result<Html<String>, Response> {
+    // A bare /metadata visit is a concise issue summary and does not execute
+    // the detail query. An issue or keyset cursor explicitly requests details.
+    let details_requested = query.issue.is_some() || query.after.is_some();
     let issue = query
         .issue
         .as_deref()
@@ -680,7 +715,7 @@ pub async fn page(
     }
 
     let host = load_host(&pool).await.map_err(internal_error)?;
-    let report = load_report(&pool, host.id, issue, query.after)
+    let report = load_report_with_details(&pool, host.id, issue, query.after, details_requested)
         .await
         .map_err(internal_error)?;
     let template = MetadataTemplate {
@@ -701,15 +736,26 @@ async fn load_host(pool: &SqlitePool) -> Result<Host> {
         .ok_or_else(|| anyhow!("Host User does not exist"))
 }
 
+#[cfg(test)]
 async fn load_report(
     pool: &SqlitePool,
     user_id: i64,
     issue: Issue,
     after: Option<i64>,
 ) -> Result<MetadataReport> {
-    // Two aggregate/read queries total, independent of the number of Tracks.
-    // No per-Track lookup is performed while constructing the report. Detail
-    // counts share the summary scan rather than rescanning the whole Library.
+    load_report_with_details(pool, user_id, issue, after, true).await
+}
+
+async fn load_report_with_details(
+    pool: &SqlitePool,
+    user_id: i64,
+    issue: Issue,
+    after: Option<i64>,
+    include_details: bool,
+) -> Result<MetadataReport> {
+    // The summary uses one aggregate query. Explicitly requested details add
+    // one bounded query, independent of the number of Tracks; no per-Track
+    // lookup is performed while constructing the report.
     let coverage_cte = coverage_cte();
     let all_predicate = Issue::All.predicate();
     let core_predicate = Issue::Core.predicate();
@@ -772,8 +818,9 @@ async fn load_report(
         Issue::Conflicts => summary.conflicts_matching,
     };
 
-    let detail_sql = format!(
-        "{coverage_cte}\
+    let details = if include_details {
+        let detail_sql = format!(
+            "{coverage_cte}\
          SELECT tc.*, \
            CASE WHEN tc.has_artist_correction THEN tc.corrected_artist_names \
               ELSE COALESCE((SELECT group_concat(name, ', ') FROM ( \
@@ -796,42 +843,53 @@ async fn load_report(
              ORDER BY cio.media_file_id, cio.value_order LIMIT {INVALID_EXAMPLE_LIMIT} \
            )), '') AS invalid_identifier_examples \
          FROM track_coverage tc WHERE ({predicate})"
-    );
-    let mut detail_sql = detail_sql;
-    if after.is_some() {
-        detail_sql.push_str(" AND tc.id > ?");
-    }
-    detail_sql.push_str(&format!(" ORDER BY tc.id LIMIT {}", DETAIL_PAGE_SIZE + 1));
-    let mut detail_query = sqlx::query_as::<_, DetailRow>(&detail_sql).bind(user_id);
-    if let Some(after) = after {
-        detail_query = detail_query.bind(after);
-    }
-    let mut rows = detail_query
-        .fetch_all(pool)
-        .await
-        .context("failed to load bounded Metadata Coverage details")?;
-    let has_more = rows.len() > DETAIL_PAGE_SIZE;
-    rows.truncate(DETAIL_PAGE_SIZE);
-    let next_url = if has_more {
-        rows.last().map(|row| {
-            format!(
-                "/metadata?issue={}&after={}#details",
-                issue.as_str(),
-                row.id
-            )
-        })
+        );
+        let mut detail_sql = detail_sql;
+        if after.is_some() {
+            detail_sql.push_str(" AND tc.id > ?");
+        }
+        detail_sql.push_str(&format!(" ORDER BY tc.id LIMIT {}", DETAIL_PAGE_SIZE + 1));
+        let mut detail_query = sqlx::query_as::<_, DetailRow>(&detail_sql).bind(user_id);
+        if let Some(after) = after {
+            detail_query = detail_query.bind(after);
+        }
+        let mut rows = detail_query
+            .fetch_all(pool)
+            .await
+            .context("failed to load bounded Metadata Coverage details")?;
+        let has_more = rows.len() > DETAIL_PAGE_SIZE;
+        rows.truncate(DETAIL_PAGE_SIZE);
+        let next_url = if has_more {
+            rows.last().map(|row| {
+                format!(
+                    "/metadata?issue={}&after={}#details",
+                    issue.as_str(),
+                    row.id
+                )
+            })
+        } else {
+            None
+        };
+        let showing = rows.len();
+        DetailsView {
+            rows: rows.into_iter().map(DetailView::from).collect(),
+            total_matching,
+            showing,
+            has_more,
+            next_url,
+            first_url: format!("/metadata?issue={}#details", issue.as_str()),
+            after,
+        }
     } else {
-        None
-    };
-    let showing = rows.len();
-    let details = DetailsView {
-        rows: rows.into_iter().map(DetailView::from).collect(),
-        total_matching,
-        showing,
-        has_more,
-        next_url,
-        first_url: format!("/metadata?issue={}#details", issue.as_str()),
-        after,
+        DetailsView {
+            rows: Vec::new(),
+            total_matching,
+            showing: 0,
+            has_more: false,
+            next_url: None,
+            first_url: format!("/metadata?issue={}#details", issue.as_str()),
+            after,
+        }
     };
 
     let total = summary.available_tracks;
@@ -879,12 +937,23 @@ async fn load_report(
             total,
         ),
     ];
+    let review_issues = vec![
+        ReviewIssue::new(Issue::All, summary.all_matching),
+        ReviewIssue::new(Issue::Core, summary.core_matching),
+        ReviewIssue::new(Issue::Genres, summary.genres_matching),
+        ReviewIssue::new(Issue::Identifiers, summary.identifiers_matching),
+        ReviewIssue::new(Issue::Conflicts, summary.conflicts_matching),
+        ReviewIssue::new(Issue::Verification, summary.verification_matching),
+        ReviewIssue::new(Issue::Enrichment, summary.enrichment_matching),
+        ReviewIssue::new(Issue::Listens, summary.listens_matching),
+    ];
 
     Ok(MetadataReport {
         available_tracks: summary.available_tracks,
         unavailable_tracks: summary.unavailable_tracks,
         correction_policy: corrections::CORRECTED_METADATA_POLICY_VERSION,
         metrics,
+        review_issues,
         provenance: ProvenanceView {
             core_diagnostic_tracks: summary.core_diagnostic_tracks,
             stale_enrichment: summary.stale_enrichment,
@@ -901,6 +970,7 @@ async fn load_report(
         },
         selected_issue: issue,
         details,
+        details_requested: include_details,
     })
 }
 

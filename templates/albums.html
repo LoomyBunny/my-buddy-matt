@@ -1,20 +1,39 @@
 {% extends "base.html" %}
+{% block title %}Albums{% endblock %}
 {% block content %}
 <section class="albums-page" aria-labelledby="albums-page-title">
-  <div class="section-header">
-    <h2 id="albums-page-title">Albums</h2>
+  <header class="page-header">
+    <p class="page-kicker">Your Library</p>
+    <h1 id="albums-page-title">Albums</h1>
+    <p class="page-description">Browse and search Albums by title.</p>
+  </header>
+  {% include "search_form.html" %}
+  <div data-search-results tabindex="-1" role="region" aria-label="Album results">
+    {% include "search_region_status.html" %}
+    {% if results.pagination.total == 0 && results.query.is_empty() %}
+    <p class="empty-note" data-search-focus="browse" role="status" tabindex="-1" aria-live="polite" aria-atomic="true">No Albums in your Library yet. <a href="/library" hx-get="/library" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">Scan your Library</a> to get started.</p>
+    {% else %}
+      {% if results.pagination.total == 0 %}
+      <p class="empty-note" id="album-search-empty" data-search-focus="browse" role="status" tabindex="-1" aria-live="polite" aria-atomic="true">No Albums match &ldquo;{{ results.query }}&rdquo;.</p>
+      {% else %}
+      <p class="search-limit-note" data-search-focus="browse" role="status" tabindex="-1" aria-live="polite" aria-atomic="true">{{ results.pagination.summary }}</p>
+      <ul class="album-list">
+        {% for album in results.items %}
+        <li>
+          <div class="list-artwork artwork-frame">
+            {{ album.placeholder_svg()|safe }}
+            <img class="artwork-image" src="/albums/{{ album.id }}/artwork" alt="" loading="lazy" data-artwork onerror="this.hidden=true">
+          </div>
+          <div class="list-item-copy">
+            <a href="/albums/{{ album.id }}" hx-get="/albums/{{ album.id }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">{{ album.title }}</a>
+            <span class="list-meta">{{ album.album_artist_name }} &middot; {{ album.track_count }} Tracks</span>
+          </div>
+        </li>
+        {% endfor %}
+      </ul>
+      {% include "browse_pagination.html" %}
+      {% endif %}
+    {% endif %}
   </div>
-  {% if albums.is_empty() %}
-  <p class="empty-note">No Albums in your Library yet. <a href="/library" hx-get="/library" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">Scan your Library</a> to get started.</p>
-  {% else %}
-  <ul class="album-list">
-    {% for album in albums %}
-    <li>
-      <a href="/albums/{{ album.id }}" hx-get="/albums/{{ album.id }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">{{ album.title }}</a>
-      <span class="list-meta">{{ album.album_artist_name }} &middot; {{ album.track_count }} Tracks</span>
-    </li>
-    {% endfor %}
-  </ul>
-  {% endif %}
 </section>
 {% endblock %}

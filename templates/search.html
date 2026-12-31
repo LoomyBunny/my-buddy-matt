@@ -1,69 +1,164 @@
 {% extends "base.html" %}
+{% block title %}Search your Library{% endblock %}
 {% block content %}
 <section class="search-page" aria-labelledby="search-page-title">
-  <div class="section-header">
-    <h2 id="search-page-title">Search your Library</h2>
+  <header class="page-header">
+    <p class="page-kicker">Personal library</p>
+    <h1 id="search-page-title">Search your Library</h1>
+    <p class="page-description">Find Artists, Albums, and Tracks by name. Search runs when you submit the form.</p>
+  </header>
+  {% include "search_form.html" %}
+
+  <div class="search-results-wrapper" data-search-results tabindex="-1" role="region" aria-labelledby="search-results-title">
+    <h2 id="search-results-title" class="visually-hidden">Search results</h2>
+    {% include "search_region_status.html" %}
+    {% if results.query.is_empty() %}
+    <p class="empty-note" data-search-focus="global" role="status" tabindex="-1" aria-live="polite" aria-atomic="true">{{ results.status }}</p>
+    {% else %}
+      {% if results.total == 0 %}
+      <p class="empty-note" id="search-empty" data-search-focus="global" role="status" tabindex="-1" aria-live="polite" aria-atomic="true">{{ results.status }}</p>
+      {% else %}
+      <p class="search-summary" id="search-status" data-search-focus="global" role="status" tabindex="-1" aria-live="polite" aria-atomic="true">{{ results.status }}</p>
+      {% endif %}
+
+      {% if results.show_best_matches && !results.best_matches.is_empty() %}
+      <section class="search-results-section best-matches" aria-labelledby="search-best-title">
+        <h3 id="search-best-title">Best matches</h3>
+        <p class="search-limit-note">Direct name/title matches appear before Artist-expanded results. Leading {{ results.best_matches.len() }} matches across categories are repeated with complete category results below.</p>
+        <ul class="search-results">
+          {% for item in results.best_matches %}
+          <li class="search-result best-match" data-result-kind="{{ item.kind_slug }}" data-best-match>
+            <div class="search-result-artwork artwork-frame">
+              {{ item.placeholder_svg()|safe }}
+              <img class="artwork-image" src="{{ item.artwork_url() }}" alt="" loading="lazy" data-artwork onerror="this.hidden=true">
+            </div>
+            <div class="search-result-copy">
+              <a href="{{ item.url }}" hx-get="{{ item.url }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">{{ item.title }}</a>
+              <span class="list-meta">{{ item.kind_label }} &middot; {{ item.meta }}</span>
+            </div>
+          </li>
+          {% endfor %}
+        </ul>
+      </section>
+      {% endif %}
+
+      {% if !results.artists.items.is_empty() %}
+      <section class="search-results-section" data-search-category="artists" aria-labelledby="search-artists-title">
+        <div class="section-header">
+          <h3 id="search-artists-title">Artists</h3>
+          <span class="search-category-count">{{ results.artists.pagination.total }} total</span>
+        </div>
+        <ul class="search-results">
+          {% for artist in results.artists.items %}
+          <li class="search-result" data-result-kind="artist">
+            <div class="search-result-artwork artwork-frame">
+              {{ artist.placeholder_svg()|safe }}
+              <img class="artwork-image" src="/artists/{{ artist.id }}/artwork" alt="" loading="lazy" data-artwork onerror="this.hidden=true">
+            </div>
+            <div class="search-result-copy">
+              <a href="/artists/{{ artist.id }}" hx-get="/artists/{{ artist.id }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">{{ artist.name }}</a>
+              <span class="list-meta">Artist &middot; {{ artist.album_count }} Albums &middot; {{ artist.track_count }} Tracks</span>
+            </div>
+          </li>
+          {% endfor %}
+        </ul>
+        <p class="search-limit-note" data-search-focus="artists" role="status" tabindex="-1" aria-live="polite" aria-atomic="true">{{ results.artists.pagination.summary }}</p>
+        {% if results.artists.pagination.total_pages > 1 %}
+        <nav class="search-pagination" aria-label="Artist result pages">
+          {% match results.artists.pagination.previous_url %}
+          {% when Some with (url) %}
+          <a href="{{ url }}" hx-get="{{ url }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true" rel="prev" data-search-page-link>Previous</a>
+          {% when None %}
+          {% endmatch %}
+          <span>Page {{ results.artists.pagination.page }} of {{ results.artists.pagination.total_pages }}</span>
+          {% match results.artists.pagination.next_url %}
+          {% when Some with (url) %}
+          <a href="{{ url }}" hx-get="{{ url }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true" rel="next" data-search-page-link>Next</a>
+          {% when None %}
+          {% endmatch %}
+        </nav>
+        {% endif %}
+      </section>
+      {% endif %}
+
+      {% if !results.albums.items.is_empty() %}
+      <section class="search-results-section" data-search-category="albums" aria-labelledby="search-albums-title">
+        <div class="section-header">
+          <h3 id="search-albums-title">Albums</h3>
+          <span class="search-category-count">{{ results.albums.pagination.total }} total</span>
+        </div>
+        <ul class="search-results">
+          {% for album in results.albums.items %}
+          <li class="search-result" data-result-kind="album">
+            <div class="search-result-artwork artwork-frame">
+              {{ album.placeholder_svg()|safe }}
+              <img class="artwork-image" src="/albums/{{ album.id }}/artwork" alt="" loading="lazy" data-artwork onerror="this.hidden=true">
+            </div>
+            <div class="search-result-copy">
+              <a href="/albums/{{ album.id }}" hx-get="/albums/{{ album.id }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">{{ album.title }}</a>
+              <span class="list-meta">{{ album.album_artist_name }} &middot; {{ album.track_count }} Tracks</span>
+            </div>
+          </li>
+          {% endfor %}
+        </ul>
+        <p class="search-limit-note" data-search-focus="albums" role="status" tabindex="-1" aria-live="polite" aria-atomic="true">{{ results.albums.pagination.summary }}</p>
+        {% if results.albums.pagination.total_pages > 1 %}
+        <nav class="search-pagination" aria-label="Album result pages">
+          {% match results.albums.pagination.previous_url %}
+          {% when Some with (url) %}
+          <a href="{{ url }}" hx-get="{{ url }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true" rel="prev" data-search-page-link>Previous</a>
+          {% when None %}
+          {% endmatch %}
+          <span>Page {{ results.albums.pagination.page }} of {{ results.albums.pagination.total_pages }}</span>
+          {% match results.albums.pagination.next_url %}
+          {% when Some with (url) %}
+          <a href="{{ url }}" hx-get="{{ url }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true" rel="next" data-search-page-link>Next</a>
+          {% when None %}
+          {% endmatch %}
+        </nav>
+        {% endif %}
+      </section>
+      {% endif %}
+
+      {% if !results.tracks.items.is_empty() %}
+      <section class="search-results-section" data-search-category="tracks" aria-labelledby="search-tracks-title">
+        <div class="section-header">
+          <h3 id="search-tracks-title">Tracks</h3>
+          <span class="search-category-count">{{ results.tracks.pagination.total }} total</span>
+        </div>
+        <ul class="search-results">
+          {% for track in results.tracks.items %}
+          <li class="search-result" data-result-kind="track">
+            <div class="search-result-artwork artwork-frame">
+              {{ track.placeholder_svg()|safe }}
+              <img class="artwork-image" src="/tracks/{{ track.id }}/artwork" alt="" loading="lazy" data-artwork onerror="this.hidden=true">
+            </div>
+            <div class="search-result-copy">
+              <a href="/tracks/{{ track.id }}" hx-get="/tracks/{{ track.id }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">{{ track.title }}</a>
+              <span class="list-meta">{{ track.artist_names }} &middot; {{ track.album_title }}</span>
+            </div>
+          </li>
+          {% endfor %}
+        </ul>
+        <p class="search-limit-note" data-search-focus="tracks" role="status" tabindex="-1" aria-live="polite" aria-atomic="true">{{ results.tracks.pagination.summary }}</p>
+        {% if results.tracks.pagination.total_pages > 1 %}
+        <nav class="search-pagination" aria-label="Track result pages">
+          {% match results.tracks.pagination.previous_url %}
+          {% when Some with (url) %}
+          <a href="{{ url }}" hx-get="{{ url }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true" rel="prev" data-search-page-link>Previous</a>
+          {% when None %}
+          {% endmatch %}
+          <span>Page {{ results.tracks.pagination.page }} of {{ results.tracks.pagination.total_pages }}</span>
+          {% match results.tracks.pagination.next_url %}
+          {% when Some with (url) %}
+          <a href="{{ url }}" hx-get="{{ url }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true" rel="next" data-search-page-link>Next</a>
+          {% when None %}
+          {% endmatch %}
+        </nav>
+        {% endif %}
+      </section>
+      {% endif %}
+    {% endif %}
   </div>
-  <form class="search-box" action="/search" method="get" role="search" hx-get="/search" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">
-    <label for="library-search">Search Artists, Albums, and Tracks</label>
-    <div class="search-controls">
-      <input type="search" id="library-search" name="q" value="{{ query }}" placeholder="Artist, album, or track..." autocomplete="off" maxlength="200" required>
-      <button type="submit">Search</button>
-    </div>
-  </form>
-
-  {% if query.is_empty() %}
-  <p class="empty-note">Enter an Artist, Album, or Track name to search your Library.</p>
-  {% else %}
-  <p class="search-summary">Results for <strong>&ldquo;{{ query }}&rdquo;</strong></p>
-  {% if has_results %}
-  <p class="search-limit-note">Showing up to 25 results per category.</p>
-  {% endif %}
-  {% if !has_results %}
-  <p class="empty-note" id="search-empty" role="status">No Artists, Albums, or Tracks match your search.</p>
-  {% endif %}
-
-  {% if !artists.is_empty() %}
-  <section class="search-results-section" aria-labelledby="search-artists-title">
-    <h3 id="search-artists-title">Artists</h3>
-    <ul class="search-results">
-      {% for artist in artists %}
-      <li class="search-result" data-result-kind="artist">
-        <a href="/artists/{{ artist.id }}" hx-get="/artists/{{ artist.id }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">{{ artist.name }}</a>
-        <span class="list-meta">Artist</span>
-      </li>
-      {% endfor %}
-    </ul>
-  </section>
-  {% endif %}
-
-  {% if !albums.is_empty() %}
-  <section class="search-results-section" aria-labelledby="search-albums-title">
-    <h3 id="search-albums-title">Albums</h3>
-    <ul class="search-results">
-      {% for album in albums %}
-      <li class="search-result" data-result-kind="album">
-        <a href="/albums/{{ album.id }}" hx-get="/albums/{{ album.id }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">{{ album.title }}</a>
-        <span class="list-meta">{{ album.album_artist_name }} &middot; {{ album.track_count }} Tracks</span>
-      </li>
-      {% endfor %}
-    </ul>
-  </section>
-  {% endif %}
-
-  {% if !tracks.is_empty() %}
-  <section class="search-results-section" aria-labelledby="search-tracks-title">
-    <h3 id="search-tracks-title">Tracks</h3>
-    <ul class="search-results">
-      {% for track in tracks %}
-      <li class="search-result" data-result-kind="track">
-        <a href="/tracks/{{ track.id }}" hx-get="/tracks/{{ track.id }}" hx-target="#content" hx-swap="outerHTML" hx-push-url="true">{{ track.title }}</a>
-        <span class="list-meta">{{ track.artist_names }} &middot; {{ track.album_title }}</span>
-      </li>
-      {% endfor %}
-    </ul>
-  </section>
-  {% endif %}
-  {% endif %}
 </section>
 {% endblock %}

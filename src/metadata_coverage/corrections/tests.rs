@@ -891,11 +891,16 @@ async fn missing_values_are_neutral_and_http_workflow_is_explicit() {
     .unwrap();
     assert_eq!(page.status(), StatusCode::OK);
     let html = response_html(page).await;
-    assert!(html.contains("Review and correct Metadata"));
+    assert!(html.contains("Review Track Metadata"));
+    assert!(html.contains("Original and corrected values"));
     assert!(html.contains("Original Title"));
-    assert!(html.contains("No network request or analysis is started"));
+    assert!(html.contains("starts no network request or Enrichment run"));
     assert!(html.contains("pending / quarantined"));
     assert!(html.contains("/metadata/corrections/"));
+    assert!(html.contains("Correction history and raw values"));
+    assert!(
+        html.contains("Open Album verification evidence, raw Tag observations, and attribution")
+    );
 
     let form = CorrectionForm {
         field: Some("title".to_string()),
