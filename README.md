@@ -108,6 +108,8 @@ When `MIX_EMBEDDING_WEIGHT` is positive, anchored Mix and stateless local recomm
 
 When `MIX_SUMMARY_WEIGHT` is positive, scoring also adds interpretable summary-feature similarity from the MusicExtractor summary: MFCC mean Euclidean distance (timbre), HPCP cosine similarity (harmonic relatedness), spectral centroid/rolloff difference (brightness), and BPM/danceability difference (rhythm). Each sub-signal has its own configurable weight (`MIX_SUMMARY_MFCC_WEIGHT`, `MIX_SUMMARY_CHROMA_WEIGHT`, `MIX_SUMMARY_SPECTRAL_WEIGHT`, `MIX_SUMMARY_RHYTHM_WEIGHT`; defaults `0.25` each) and missing data receives a neutral `0.5` per sub-signal, never exclusion. The default `MIX_SUMMARY_WEIGHT=0.0` preserves existing behavior exactly and does not read summary JSON.
 
+The supplied `docker-compose.yml` forwards every `MIX_*` variable from the environment or Compose `.env` file, so the documented opt-in configuration also works through the standard deployment path.
+
 These opt-in signals retain the greedy full-Library stateless ordering, whose comparison cost grows with the square of the candidate count and the 1280 vector dimensions. Evaluate them on a disposable Library copy before enabling them for a large Library. Prepared Up Next base lists do not use these request-specific anchored transitions.
 
 ### Playback and recommendation contracts

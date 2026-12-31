@@ -3606,6 +3606,17 @@ async fn enrichment_import_persists_valid_sidecar_and_rejects_invalid_sources() 
         "music_extractor_summary",
     );
     let provenance: serde_json::Value = serde_json::from_str(&stored.7).unwrap();
+    assert!(provenance.get("mean_embedding").is_none());
+    assert_eq!(
+        provenance["mean_embedding_provenance"]["bytes"],
+        serde_json::json!(mean_embedding.len())
+    );
+    assert_eq!(
+        provenance["mean_embedding_provenance"]["sha256"]
+            .as_str()
+            .map(str::len),
+        Some(64)
+    );
     assert!(provenance.get("music_extractor_summary").is_none());
     assert_eq!(
         provenance["music_extractor_summary_provenance"]["bytes"],

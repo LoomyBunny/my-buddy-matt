@@ -1,3 +1,5 @@
+mod common;
+
 use my_buddy_matt::db;
 use my_buddy_matt::mixes::{
     LocalRecommendationResponse, MixWeights, RecommendationSelection, SummaryWeights,
@@ -34,10 +36,31 @@ impl Fixture {
         let missing = add_track(&pool, "Missing").await;
 
         // Anchor and Similar have nearly identical summary features.
-        let similar_summary = summary_json(120.0, 1.5, 1500.0, 3000.0, &[1.0, 2.0, 3.0], &[1.0, 0.0, 0.0]);
-        let anchor_summary = summary_json(121.0, 1.6, 1550.0, 3100.0, &[1.1, 2.1, 3.1], &[1.0, 0.0, 0.0]);
+        let similar_summary = summary_json(
+            120.0,
+            1.5,
+            1500.0,
+            3000.0,
+            &[1.0, 2.0, 3.0],
+            &[1.0, 0.0, 0.0],
+        );
+        let anchor_summary = summary_json(
+            121.0,
+            1.6,
+            1550.0,
+            3100.0,
+            &[1.1, 2.1, 3.1],
+            &[1.0, 0.0, 0.0],
+        );
         // Dissimilar has extremely different features across all sub-signals.
-        let dissimilar_summary = summary_json(200.0, 0.1, 8000.0, 12000.0, &[900.0, 900.0, 900.0], &[0.0, 0.0, 1.0]);
+        let dissimilar_summary = summary_json(
+            200.0,
+            0.1,
+            8000.0,
+            12000.0,
+            &[900.0, 900.0, 900.0],
+            &[0.0, 0.0, 1.0],
+        );
 
         set_summary(&pool, anchor, Some(&anchor_summary)).await;
         set_summary(&pool, similar, Some(&similar_summary)).await;
@@ -133,6 +156,20 @@ async fn add_track(pool: &SqlitePool, title: &str) -> i64 {
     track_id
 }
 
+async fn set_embedding(pool: &SqlitePool, track_id: i64, values: &[f32], model_sha256: &str) {
+    let bytes = common::embedding_bytes(values);
+    let provenance = common::embedding_provenance(model_sha256);
+    sqlx::query(
+        "UPDATE track_enrichment SET mean_embedding = ?, provenance_json = ? WHERE track_id = ?",
+    )
+    .bind(bytes)
+    .bind(provenance)
+    .bind(track_id)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
 async fn set_summary(pool: &SqlitePool, track_id: i64, summary_json: Option<&str>) {
     let media_id =
         sqlx::query_scalar::<_, i64>("SELECT preferred_media_file_id FROM tracks WHERE id = ?")
@@ -226,6 +263,53 @@ async fn summary_similarity_flows_from_sqlite_to_local_recommendations() {
         similar_score > dissimilar_score,
         "similar ({similar_score}) should score higher than dissimilar ({dissimilar_score})"
     );
+}
+
+#[tokio::test]
+async fn combined_score_includes_embedding_and_summary_contributions() {
+    let fixture = Fixture::new().await;
+    let model = "a".repeat(64);
+    set_embedding(&fixture.pool, fixture.anchor, &[1.0, 0.0], &model).await;
+    set_embedding(&fixture.pool, fixture.similar, &[-1.0, 0.0], &model).await;
+    set_embedding(&fixture.pool, fixture.dissimilar, &[1.0, 0.0], &model).await;
+
+    let mut embedding_only = weights();
+    embedding_only.embedding = 0.60;
+    let mut summary_only = weights();
+    summary_only.summary = 0.25;
+    summary_only.summary_weights = SummaryWeights {
+        mfcc: 0.25,
+        chroma: 0.25,
+        spectral: 0.25,
+        rhythm: 0.0,
+    };
+    let mut combined_weights = summary_only.clone();
+    combined_weights.embedding = 0.60;
+
+    for (track_id, other_id) in [
+        (fixture.similar, fixture.dissimilar),
+        (fixture.dissimilar, fixture.similar),
+    ] {
+        // One candidate per request keeps every score anchored to the same
+        // current Track; greedy second-position contexts are not comparable.
+        let excluded = &[fixture.missing, other_id];
+        let embedding = recommend(&fixture, &embedding_only, excluded).await;
+        let summary = recommend(&fixture, &summary_only, excluded).await;
+        let combined_response = recommend(&fixture, &combined_weights, excluded).await;
+        assert_eq!(combined_response.returned_count, 1);
+        let track = &combined_response.tracks[0];
+        assert_eq!(track.id, track_id);
+        let embedding_score = embedding.tracks[0].score;
+        let summary_score = summary.tracks[0].score;
+        assert!(
+            (track.score - (embedding_score + summary_score)).abs() < 1e-12,
+            "Track {} combined score {} must include embedding {} and summary {}",
+            track.id,
+            track.score,
+            embedding_score,
+            summary_score
+        );
+    }
 }
 
 #[tokio::test]

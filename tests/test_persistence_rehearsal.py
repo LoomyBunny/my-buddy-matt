@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import argparse
 import copy
 import importlib.util
 import json
@@ -183,6 +184,33 @@ class RehearsalGuardrailTest(unittest.TestCase):
         self.assertIn(f"{music.resolve()}:/music:ro", run_args)
         self.assertIn(f"{data.resolve()}:/data", run_args)
         self.assertIn("MY_BUDDY_MATT_TEST_UP_NEXT_CANDIDATE_LIMIT=2", run_args)
+        self.assertIn("ENRICHMENT_ENABLED=0", run_args)
+
+    def test_enrichment_environment_override_wins_over_default(self):
+        drill = rehearsal.Drill(
+            self.work / "drill", False, {"ENRICHMENT_ENABLED": "1"}
+        )
+        self.addCleanup(drill.close)
+        self.assertEqual(drill.environment["ENRICHMENT_ENABLED"], "1")
+
+    def test_fixture_drill_preserves_default_enrichment_opt_out(self):
+        drill = rehearsal.Drill(self.work / "drill", False)
+        self.addCleanup(drill.close)
+        args = argparse.Namespace(old_image="old", new_image="new")
+
+        class StopDrill(Exception):
+            pass
+
+        # Stop immediately after fixture_drill configures its environment and
+        # resolves the first image, before any container or Music operation.
+        with mock.patch.object(rehearsal, "image_id", side_effect=StopDrill):
+            with self.assertRaises(StopDrill):
+                rehearsal.fixture_drill(args, drill)
+        self.assertEqual(drill.environment["ENRICHMENT_ENABLED"], "0")
+        self.assertEqual(drill.environment["MY_BUDDY_MATT_TEST_UP_NEXT_BATCH_SIZE"], "2")
+        self.assertEqual(
+            drill.environment["MY_BUDDY_MATT_TEST_UP_NEXT_CANDIDATE_LIMIT"], "2"
+        )
 
 
 if __name__ == "__main__":

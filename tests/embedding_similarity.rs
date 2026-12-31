@@ -1,3 +1,5 @@
+mod common;
+
 use my_buddy_matt::db;
 use my_buddy_matt::mixes::{
     DailyGenerationTime, LocalRecommendationResponse, MixCache, MixCandidate, MixKind, MixWeights,
@@ -5,8 +7,6 @@ use my_buddy_matt::mixes::{
 };
 use sqlx::SqlitePool;
 use tempfile::TempDir;
-
-const EMBEDDING_DIMENSIONS: usize = 1280;
 
 struct Fixture {
     _temp: TempDir,
@@ -114,14 +114,7 @@ async fn set_embedding(
             .fetch_one(pool)
             .await
             .unwrap();
-    let bytes = values.map(|values| {
-        let mut embedding = vec![0.0; EMBEDDING_DIMENSIONS];
-        embedding[..values.len()].copy_from_slice(values);
-        embedding
-            .iter()
-            .flat_map(|value| value.to_le_bytes())
-            .collect::<Vec<_>>()
-    });
+    let bytes = values.map(common::embedding_bytes);
     sqlx::query(
         "INSERT INTO track_enrichment \
          (track_id, analyzer_name, analyzer_version, source_media_file_id, source_sha256, \
@@ -132,7 +125,7 @@ async fn set_embedding(
     .bind(media_id)
     .bind("a".repeat(64))
     .bind(bytes)
-    .bind(serde_json::json!({"models": {"embedding": {"sha256": model_sha256}}}).to_string())
+    .bind(common::embedding_provenance(model_sha256))
     .execute(pool)
     .await
     .unwrap();
