@@ -2687,6 +2687,52 @@ fn build_valid_sidecar(source_sha256: &str) -> serde_json::Value {
     })
 }
 
+fn build_music_extractor_summary() -> serde_json::Value {
+    serde_json::from_str(include_str!(
+        "../docs/research/essentia-spike/music-extractor-summary.example.json"
+    ))
+    .expect("recorded MusicExtractor summary fixture")
+}
+
+fn assert_json_values_close(actual: &serde_json::Value, expected: &serde_json::Value, path: &str) {
+    use serde_json::Value;
+
+    match (actual, expected) {
+        (Value::Object(actual), Value::Object(expected)) => {
+            assert_eq!(actual.len(), expected.len(), "object size at {path}");
+            for (key, expected_value) in expected {
+                let actual_value = actual
+                    .get(key)
+                    .unwrap_or_else(|| panic!("missing object key at {path}.{key}"));
+                assert_json_values_close(actual_value, expected_value, &format!("{path}.{key}"));
+            }
+        }
+        (Value::Array(actual), Value::Array(expected)) => {
+            assert_eq!(actual.len(), expected.len(), "array length at {path}");
+            for (index, (actual_value, expected_value)) in actual.iter().zip(expected).enumerate() {
+                assert_json_values_close(actual_value, expected_value, &format!("{path}[{index}]"));
+            }
+        }
+        (Value::Number(actual), Value::Number(expected)) => {
+            let actual = actual.as_f64().expect("actual JSON number");
+            let expected = expected.as_f64().expect("expected JSON number");
+            let tolerance = expected.abs().max(1.0) * 1e-12;
+            assert!(
+                (actual - expected).abs() <= tolerance,
+                "{path}: {actual} differs from {expected} beyond {tolerance}"
+            );
+        }
+        (Value::String(actual), Value::String(expected)) => {
+            assert_eq!(actual, expected, "string at {path}")
+        }
+        (Value::Bool(actual), Value::Bool(expected)) => {
+            assert_eq!(actual, expected, "boolean at {path}")
+        }
+        (Value::Null, Value::Null) => {}
+        _ => panic!("JSON type mismatch at {path}"),
+    }
+}
+
 async fn host_user_id(pool: &sqlx::SqlitePool) -> i64 {
     sqlx::query_scalar::<_, i64>("SELECT id FROM users WHERE role = 'host' LIMIT 1")
         .fetch_one(pool)
@@ -3460,6 +3506,7 @@ async fn enrichment_import_persists_valid_sidecar_and_rejects_invalid_sources() 
     let mut sidecar = build_valid_sidecar(&actual_sha);
     sidecar["mean_embedding"] =
         serde_json::json!((0..1280).map(|index| index as f64).collect::<Vec<_>>());
+    sidecar["music_extractor_summary"] = build_music_extractor_summary();
 
     // A conditional automatic import succeeds while the Track is unscanned.
     let import_body = serde_json::json!({
@@ -3502,7 +3549,7 @@ async fn enrichment_import_persists_valid_sidecar_and_rejects_invalid_sources() 
             .unwrap();
     assert_eq!(enrichment_rows, 1);
 
-    // The row is readable back with sonic descriptors, embedding, and provenance.
+    // The row is readable back with sonic descriptors, embedding, summary, and provenance.
     let stored = sqlx::query_as::<
         _,
         (
@@ -3512,9 +3559,12 @@ async fn enrichment_import_persists_valid_sidecar_and_rejects_invalid_sources() 
             Option<String>,
             String,
             Option<Vec<u8>>,
+            Option<String>,
+            String,
         ),
     >(
-        "SELECT analyzer_name, analyzer_version, bpm, musical_key, source_sha256, mean_embedding \
+        "SELECT analyzer_name, analyzer_version, bpm, musical_key, source_sha256, mean_embedding, \
+         music_extractor_summary_json, provenance_json \
          FROM track_enrichment WHERE track_id = ?",
     )
     .bind(track_id)
@@ -3536,6 +3586,28 @@ async fn enrichment_import_persists_valid_sidecar_and_rejects_invalid_sources() 
             index as f32
         );
     }
+    let summary_json = stored
+        .6
+        .expect("fresh Enrichment persists its MusicExtractor summary");
+    assert!(summary_json.len() <= 200 * 1024);
+    let stored_summary: serde_json::Value = serde_json::from_str(&summary_json).unwrap();
+    assert_json_values_close(
+        &stored_summary,
+        &build_music_extractor_summary(),
+        "music_extractor_summary",
+    );
+    let provenance: serde_json::Value = serde_json::from_str(&stored.7).unwrap();
+    assert!(provenance.get("music_extractor_summary").is_none());
+    assert_eq!(
+        provenance["music_extractor_summary_provenance"]["bytes"],
+        serde_json::json!(summary_json.len())
+    );
+    assert_eq!(
+        provenance["music_extractor_summary_provenance"]["sha256"]
+            .as_str()
+            .map(str::len),
+        Some(64)
+    );
 
     // Wrong SHA-256 is rejected.
     let wrong_sha_sidecar = build_valid_sidecar(&"0".repeat(64));
@@ -3590,6 +3662,24 @@ async fn enrichment_import_persists_valid_sidecar_and_rejects_invalid_sources() 
     assert_eq!(bad.status, 400);
     assert!(bad.body.contains("87"));
 
+    // A present summary must contain the required aggregate descriptor paths.
+    let mut malformed_summary = build_valid_sidecar(&actual_sha);
+    malformed_summary["music_extractor_summary"] = serde_json::json!({
+        "lowlevel": { "mfcc": {} }
+    });
+    let malformed_summary_body = serde_json::json!({
+        "media_file_id": preferred_id,
+        "sidecar": malformed_summary,
+    });
+    let bad_summary = http_post_json(
+        app.port,
+        "/api/enrichment/import",
+        &malformed_summary_body.to_string(),
+    )
+    .unwrap();
+    assert_eq!(bad_summary.status, 400);
+    assert!(bad_summary.body.contains("lowlevel.mfcc.mean"));
+
     // Unknown Media File ID is rejected.
     let missing_body = serde_json::json!({
         "media_file_id": 999999,
@@ -3633,14 +3723,16 @@ async fn enrichment_import_persists_valid_sidecar_and_rejects_invalid_sources() 
     let legacy =
         http_post_json(app.port, "/api/enrichment/import", &legacy_body.to_string()).unwrap();
     assert_eq!(legacy.status, 201, "{}", legacy.body);
-    let legacy_mean = sqlx::query_scalar::<_, Option<Vec<u8>>>(
-        "SELECT mean_embedding FROM track_enrichment WHERE track_id = ?",
+    let legacy_optional = sqlx::query_as::<_, (Option<Vec<u8>>, Option<String>)>(
+        "SELECT mean_embedding, music_extractor_summary_json \
+         FROM track_enrichment WHERE track_id = ?",
     )
     .bind(track_id)
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert!(legacy_mean.is_none());
+    assert!(legacy_optional.0.is_none());
+    assert!(legacy_optional.1.is_none());
 
     // Failed imports and the legacy replacement did not create additional rows.
     let enrichment_count = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM track_enrichment")

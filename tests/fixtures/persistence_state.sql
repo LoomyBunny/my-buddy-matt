@@ -2,7 +2,7 @@
 -- Feedback and Metadata Corrections are seeded separately after the current
 -- migrations so this fixture can prove the 0015 -> current upgrade preserves
 -- every old value before adding reviewed current-state objects and the nullable
--- track_enrichment.mean_embedding column.
+-- track_enrichment.mean_embedding/music_extractor_summary_json columns.
 
 INSERT INTO users (id, display_name, role, created_at)
 VALUES (1, 'Persistence Host', 'host', '2026-01-01T00:00:00.000Z');

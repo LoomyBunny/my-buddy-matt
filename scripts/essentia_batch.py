@@ -41,9 +41,16 @@ import unicodedata
 SCHEMA_VERSION = "my-buddy-matt/essentia-sidecar-v1"
 STATE_SCHEMA_VERSION = "my-buddy-matt/essentia-batch-state-v1"
 REPORT_SCHEMA_VERSION = "my-buddy-matt/essentia-batch-report-v1"
-RUNNER_VERSION = "2"
+RUNNER_VERSION = "3"
 GENRE_COUNT = 87
 EMBEDDING_DIMENSIONS = 1280
+MUSIC_EXTRACTOR_SUMMARY_MAX_BYTES = 200 * 1024
+MUSIC_EXTRACTOR_VECTOR_PATHS = ("lowlevel.mfcc.mean", "tonal.hpcp.mean")
+MUSIC_EXTRACTOR_SCALAR_PATHS = (
+    "lowlevel.spectral_centroid.mean",
+    "rhythm.bpm",
+    "rhythm.danceability",
+)
 USAGE = "personal-noncommercial-evaluation; no model redistribution"
 LICENSE_WARNING = (
     "Official MTG model-page and downloaded license notices conflict; "
@@ -235,11 +242,128 @@ def normalized_label(value: str) -> str:
 
 
 def finite_number(value: Any) -> bool:
-    return (
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and math.isfinite(value)
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def _summary_value(summary: dict[str, Any], path: str) -> Any:
+    value: Any = summary
+    for component in path.split("."):
+        if not isinstance(value, dict) or component not in value:
+            raise BatchError(
+                "sidecar",
+                "InvalidSidecar",
+                f"music_extractor_summary is missing required path {path}",
+            )
+        value = value[component]
+    return value
+
+
+def _validate_summary_json(value: Any, path: str) -> None:
+    if value is None or isinstance(value, (str, bool)):
+        return
+    if isinstance(value, (int, float)):
+        if not finite_number(value):
+            raise BatchError(
+                "sidecar", "InvalidSidecar", f"{path} must contain only finite numbers"
+            )
+        return
+    if isinstance(value, list):
+        for index, item in enumerate(value):
+            _validate_summary_json(item, f"{path}[{index}]")
+        return
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if not isinstance(key, str) or not key:
+                raise BatchError(
+                    "sidecar", "InvalidSidecar", f"{path} has an invalid object key"
+                )
+            _validate_summary_json(item, f"{path}.{key}")
+        return
+    raise BatchError(
+        "sidecar", "InvalidSidecar", f"{path} contains an unsupported JSON value"
     )
+
+
+def validate_music_extractor_summary(summary: Any) -> dict[str, Any]:
+    """Validate aggregate-only MusicExtractor data and its storage bound."""
+
+    summary = _require_object(summary, "sidecar.music_extractor_summary")
+    _validate_summary_json(summary, "sidecar.music_extractor_summary")
+    for path in MUSIC_EXTRACTOR_VECTOR_PATHS:
+        value = _summary_value(summary, path)
+        if (
+            not isinstance(value, list)
+            or not value
+            or not all(finite_number(item) for item in value)
+        ):
+            raise BatchError(
+                "sidecar",
+                "InvalidSidecar",
+                f"music_extractor_summary.{path} must be a nonempty numeric array",
+            )
+    for path in MUSIC_EXTRACTOR_SCALAR_PATHS:
+        if not finite_number(_summary_value(summary, path)):
+            raise BatchError(
+                "sidecar",
+                "InvalidSidecar",
+                f"music_extractor_summary.{path} must be a finite number",
+            )
+    try:
+        encoded = canonical_json(summary)
+    except (TypeError, ValueError, OverflowError) as error:
+        raise BatchError(
+            "sidecar", "InvalidSidecar", f"music_extractor_summary is not compact key-sorted JSON: {error}"
+        ) from error
+    if len(encoded) > MUSIC_EXTRACTOR_SUMMARY_MAX_BYTES:
+        raise BatchError(
+            "sidecar",
+            "InvalidSidecar",
+            f"music_extractor_summary compact JSON is {len(encoded)} bytes; "
+            f"limit is {MUSIC_EXTRACTOR_SUMMARY_MAX_BYTES}",
+        )
+    return summary
+
+
+def _pool_json_value(value: Any) -> Any:
+    if hasattr(value, "tolist"):
+        return _pool_json_value(value.tolist())
+    if hasattr(value, "item") and not isinstance(value, (str, bytes, bytearray)):
+        return _pool_json_value(value.item())
+    if isinstance(value, (list, tuple)):
+        return [_pool_json_value(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _pool_json_value(item) for key, item in value.items()}
+    return value
+
+
+def music_extractor_summary_from_pool(pool: Any) -> dict[str, Any]:
+    """Convert only a MusicExtractor summary Pool; never accept its frames Pool."""
+
+    summary: dict[str, Any] = {}
+    for name in sorted(pool.descriptorNames()):
+        if not isinstance(name, str) or not name or any(
+            not component for component in name.split(".")
+        ):
+            raise RuntimeError(f"invalid MusicExtractor descriptor name {name!r}")
+        components = name.split(".")
+        current = summary
+        for component in components[:-1]:
+            existing = current.setdefault(component, {})
+            if not isinstance(existing, dict):
+                raise RuntimeError(f"conflicting MusicExtractor descriptor {name!r}")
+            current = existing
+        if components[-1] in current:
+            raise RuntimeError(f"duplicate MusicExtractor descriptor {name!r}")
+        current[components[-1]] = _pool_json_value(pool[name])
+    try:
+        return validate_music_extractor_summary(summary)
+    except BatchError as error:
+        raise RuntimeError(error.message) from error
 
 
 def compute_mean_embedding(embeddings: Any, np: Any) -> list[float]:
@@ -662,6 +786,7 @@ def validate_sidecar(sidecar: Any, expected_source_sha256: str) -> dict[str, Any
             "models",
             "status",
             "mean_embedding",
+            "music_extractor_summary",
             "genres",
             "low_level",
             "runtime",
@@ -695,6 +820,8 @@ def validate_sidecar(sidecar: Any, expected_source_sha256: str) -> dict[str, Any
                     "InvalidSidecar",
                     f"mean_embedding[{index}] must be a finite number",
                 )
+    if sidecar.get("music_extractor_summary") is not None:
+        validate_music_extractor_summary(sidecar["music_extractor_summary"])
 
     source = _require_object(sidecar["source"], "sidecar.source")
     _require_fields(
@@ -855,6 +982,8 @@ def validate_sidecar(sidecar: Any, expected_source_sha256: str) -> dict[str, Any
             "genre_wall_seconds",
             "genre_peak_rss_bytes",
             "genre_internal_seconds",
+            "music_extractor_wall_seconds",
+            "music_extractor_peak_rss_bytes",
             "low_level_wall_seconds",
             "low_level_peak_rss_bytes",
             "loudness_wall_seconds",
@@ -922,11 +1051,15 @@ class EssentiaAnalyzer:
 
             if not all(
                 hasattr(es, name)
-                for name in ("TensorflowPredict2D", "TensorflowPredictEffnetDiscogs")
+                for name in (
+                    "TensorflowPredict2D",
+                    "TensorflowPredictEffnetDiscogs",
+                    "MusicExtractor",
+                )
             ):
                 raise ImportError(
-                    "essentia-standard does not expose the required TensorFlow algorithms; "
-                    "do not install the non-TensorFlow essentia package alongside it"
+                    "essentia-standard does not expose the required TensorFlow/MusicExtractor "
+                    "algorithms; do not install the non-TensorFlow essentia package alongside it"
                 )
         except ImportError as error:
             raise BatchError(
@@ -1012,9 +1145,12 @@ class EssentiaAnalyzer:
                 input="model/Placeholder",
                 output="model/Sigmoid",
             )
+            self.music_extractor = es.MusicExtractor()
         except Exception as error:
             raise BatchError(
-                "setup", "ModelInitializationFailed", f"could not initialize local Essentia models: {error}"
+                "setup",
+                "ModelInitializationFailed",
+                f"could not initialize local Essentia models/extractors: {error}",
             ) from error
         self._identity = {
             "implementation": f"my-buddy-matt/essentia-analyzer-v{RUNNER_VERSION}",
@@ -1039,6 +1175,10 @@ class EssentiaAnalyzer:
                 "mean_embedding": (
                     f"{EMBEDDING_DIMENSIONS} float32 values; arithmetic mean over "
                     "embedding timestamps; stored as little-endian BLOB"
+                ),
+                "music_extractor_summary": (
+                    "summary Pool only; frames Pool discarded without inspection; "
+                    f"compact key-sorted JSON limited to {MUSIC_EXTRACTOR_SUMMARY_MAX_BYTES} bytes"
                 ),
                 "threshold": self.threshold,
                 "loudness": "FFmpeg ebur128=peak=true",
@@ -1141,9 +1281,26 @@ class EssentiaAnalyzer:
                     entry["label"] for entry in scores if entry["score"] >= self.threshold
                 ],
             }
+            # The genre result owns its scores; release large inference inputs
+            # before MusicExtractor allocates its summary and frames Pools.
+            del audio_16k, embeddings, predictions, means
         except Exception as error:
             raise BatchError("genres", type(error).__name__, str(error)) from error
         genre_wall = time.perf_counter() - genre_started
+
+        # MusicExtractor returns aggregate and per-frame Pools. Only the summary
+        # Pool is inspected; release the frames Pool before any further work.
+        summary_started = time.perf_counter()
+        try:
+            summary_pool, frames_pool = self.music_extractor(str(source.path))
+            del frames_pool
+            music_extractor_summary = music_extractor_summary_from_pool(summary_pool)
+            del summary_pool
+        except Exception as error:
+            raise BatchError(
+                "music_extractor", type(error).__name__, str(error)
+            ) from error
+        summary_wall = time.perf_counter() - summary_started
 
         low_level = null_low_level()
         low_started = time.perf_counter()
@@ -1199,11 +1356,14 @@ class EssentiaAnalyzer:
             },
             "models": copy.deepcopy(MODEL_PROVENANCE),
             "mean_embedding": mean_embedding,
+            "music_extractor_summary": music_extractor_summary,
             "genres": genres,
             "low_level": low_level,
             "runtime": {
                 "genre_wall_seconds": genre_wall,
                 "genre_peak_rss_bytes": peak_rss_bytes(),
+                "music_extractor_wall_seconds": summary_wall,
+                "music_extractor_peak_rss_bytes": peak_rss_bytes(),
                 "low_level_wall_seconds": low_wall,
                 "low_level_peak_rss_bytes": peak_rss_bytes(),
                 "loudness_wall_seconds": loudness_wall,
@@ -1469,6 +1629,7 @@ class BatchRunner:
                 "analyzer": analysis.get("analyzer"),
                 "models": analysis.get("models"),
                 "mean_embedding": analysis.get("mean_embedding"),
+                "music_extractor_summary": analysis.get("music_extractor_summary"),
                 "genres": analysis.get("genres"),
                 "low_level": analysis.get("low_level"),
                 "runtime": analysis.get("runtime"),

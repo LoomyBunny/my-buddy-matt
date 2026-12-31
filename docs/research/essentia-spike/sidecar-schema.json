@@ -60,6 +60,54 @@
       "items": { "type": "number" },
       "description": "Optional arithmetic mean of the Discogs-EffNet embedding timestamps. The importer stores exactly 1280 finite values as a 5120-byte little-endian float32 BLOB; missing or null values remain NULL."
     },
+    "music_extractor_summary": {
+      "type": ["object", "null"],
+      "required": ["lowlevel", "tonal", "rhythm"],
+      "properties": {
+        "lowlevel": {
+          "type": "object",
+          "required": ["mfcc", "spectral_centroid"],
+          "properties": {
+            "mfcc": {
+              "type": "object",
+              "required": ["mean"],
+              "properties": {
+                "mean": { "type": "array", "minItems": 1, "items": { "type": "number" } }
+              }
+            },
+            "spectral_centroid": {
+              "type": "object",
+              "required": ["mean"],
+              "properties": {
+                "mean": { "type": "number" }
+              }
+            }
+          }
+        },
+        "tonal": {
+          "type": "object",
+          "required": ["hpcp"],
+          "properties": {
+            "hpcp": {
+              "type": "object",
+              "required": ["mean"],
+              "properties": {
+                "mean": { "type": "array", "minItems": 1, "items": { "type": "number" } }
+              }
+            }
+          }
+        },
+        "rhythm": {
+          "type": "object",
+          "required": ["bpm", "danceability"],
+          "properties": {
+            "bpm": { "type": "number" },
+            "danceability": { "type": "number" }
+          }
+        }
+      },
+      "description": "Optional aggregate-only Essentia MusicExtractor summary Pool converted from dot-separated descriptor names. Additional summary descriptors are allowed; per-frame Pools are never accepted. The importer requires the shown paths, finite JSON numbers, and compact key-sorted UTF-8 JSON no larger than 204800 bytes; serializer-specific number formatting is checked independently at each boundary. Missing or null values remain SQL NULL."
+    },
     "genres": {
       "type": "object",
       "additionalProperties": false,
@@ -133,6 +181,8 @@
         "genre_wall_seconds": { "type": "number", "minimum": 0 },
         "genre_peak_rss_bytes": { "type": "integer", "minimum": 0 },
         "genre_internal_seconds": { "type": "number", "minimum": 0 },
+        "music_extractor_wall_seconds": { "type": "number", "minimum": 0 },
+        "music_extractor_peak_rss_bytes": { "type": "integer", "minimum": 0 },
         "low_level_wall_seconds": { "type": "number", "minimum": 0 },
         "low_level_peak_rss_bytes": { "type": "integer", "minimum": 0 },
         "loudness_wall_seconds": { "type": "number", "minimum": 0 },

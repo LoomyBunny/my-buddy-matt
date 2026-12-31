@@ -63,6 +63,28 @@ class FakeArray:
     def tolist(self):
         return self.values
 
+    def __getitem__(self, index):
+        return self.values[index]
+
+
+class FakePoolValue:
+    def __init__(self, value):
+        self.value = value
+
+    def tolist(self):
+        return self.value
+
+
+class FakePool:
+    def __init__(self, values):
+        self.values = values
+
+    def descriptorNames(self):
+        return list(self.values)
+
+    def __getitem__(self, name):
+        return self.values[name]
+
 
 class FakeNumpy:
     float32 = object()
@@ -79,6 +101,17 @@ class FakeNumpy:
             return math.isfinite(value)
 
         return FakeArray(finite(values.values))
+
+
+def fake_music_extractor_summary():
+    return {
+        "lowlevel": {
+            "mfcc": {"mean": [0.25, -0.5]},
+            "spectral_centroid": {"mean": 1400.0},
+        },
+        "tonal": {"hpcp": {"mean": [0.1, 0.2, 0.3]}},
+        "rhythm": {"bpm": 120.0, "danceability": 0.75},
+    }
 
 
 class FakeAnalyzer:
@@ -157,6 +190,7 @@ class FakeAnalyzer:
             "mean_embedding": [
                 float(index) for index in range(batch.EMBEDDING_DIMENSIONS)
             ],
+            "music_extractor_summary": fake_music_extractor_summary(),
             "genres": {
                 "type": "multi-label",
                 "aggregation": "fake arithmetic mean",
@@ -420,6 +454,13 @@ class EssentiaBatchTests(unittest.TestCase):
             len(sidecar["mean_embedding"]), batch.EMBEDDING_DIMENSIONS
         )
         self.assertEqual(sidecar["mean_embedding"][:3], [0.0, 1.0, 2.0])
+        self.assertEqual(
+            sidecar["music_extractor_summary"], fake_music_extractor_summary()
+        )
+        self.assertLessEqual(
+            len(batch.canonical_json(sidecar["music_extractor_summary"])),
+            batch.MUSIC_EXTRACTOR_SUMMARY_MAX_BYTES,
+        )
         self.assertEqual(sidecar["analyzer"]["name"], "essentia")
         self.assertEqual(sidecar["analyzer"]["version"], "fake-1")
         self.assertEqual(
@@ -831,6 +872,108 @@ class EssentiaBatchTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "non-finite"):
             batch.compute_mean_embedding(FakeArray(non_finite), FakeNumpy())
 
+    def test_music_extractor_pool_becomes_nested_summary_json(self):
+        pool = FakePool(
+            {
+                "lowlevel.mfcc.mean": FakePoolValue([0.25, -0.5]),
+                "lowlevel.spectral_centroid.mean": FakePoolValue(1400.0),
+                "tonal.hpcp.mean": FakePoolValue([0.1, 0.2, 0.3]),
+                "rhythm.bpm": FakePoolValue(120.0),
+                "rhythm.danceability": 0.75,
+                "metadata.version.extractor": "music 2.0",
+            }
+        )
+
+        summary = batch.music_extractor_summary_from_pool(pool)
+
+        self.assertEqual(summary["lowlevel"]["mfcc"]["mean"], [0.25, -0.5])
+        self.assertEqual(
+            summary["lowlevel"]["spectral_centroid"]["mean"], 1400.0
+        )
+        self.assertEqual(summary["tonal"]["hpcp"]["mean"], [0.1, 0.2, 0.3])
+        self.assertEqual(summary["rhythm"]["bpm"], 120.0)
+        self.assertEqual(summary["rhythm"]["danceability"], 0.75)
+        self.assertEqual(summary["metadata"]["version"]["extractor"], "music 2.0")
+
+    def test_enrichment_emits_summary_and_never_reads_frames_pool(self):
+        class FakeEs:
+            @staticmethod
+            def MonoLoader(**kwargs):
+                return lambda: [0.1, 0.2]
+
+            @staticmethod
+            def RhythmExtractor2013(**kwargs):
+                return lambda audio: (120.0, None, 1.5)
+
+            @staticmethod
+            def KeyExtractor():
+                return lambda audio: ("C", "major", 0.8)
+
+            @staticmethod
+            def Energy():
+                return lambda audio: sum(value * value for value in audio)
+
+        class FramesMustNotBeRead:
+            def descriptorNames(self):
+                raise AssertionError("frames pool must be discarded without inspection")
+
+        class FakeMusicExtractor:
+            def __init__(self):
+                self.calls = []
+
+            def __call__(self, path):
+                self.calls.append(path)
+                return (
+                    FakePool(
+                        {
+                            "lowlevel.mfcc.mean": [0.25, -0.5],
+                            "lowlevel.spectral_centroid.mean": 1400.0,
+                            "tonal.hpcp.mean": [0.1, 0.2, 0.3],
+                            "rhythm.bpm": 120.0,
+                            "rhythm.danceability": 0.75,
+                        }
+                    ),
+                    FramesMustNotBeRead(),
+                )
+
+        analyzer = object.__new__(batch.EssentiaAnalyzer)
+        analyzer.es = FakeEs()
+        analyzer.np = FakeNumpy()
+        analyzer.embedding_model = lambda audio: [[0.0] * batch.EMBEDDING_DIMENSIONS]
+        analyzer.classifier_model = lambda embeddings: [[0.5] * batch.GENRE_COUNT]
+        analyzer.music_extractor = FakeMusicExtractor()
+        analyzer.classes = [f"genre_{index}" for index in range(batch.GENRE_COUNT)]
+        analyzer.threshold = 0.5
+        analyzer.essentia_version = "fake-1"
+        analyzer.runtime_version = "fake-1"
+        analyzer.numpy_version = "fake-1"
+        analyzer.ffmpeg_version = "fake-1"
+        analyzer._loudness = lambda path: {
+            "algorithm": "fake",
+            "integrated_lufs": -14.0,
+            "loudness_range_lu": 4.0,
+            "true_peak_dbfs": -1.0,
+        }
+        source = batch.AnalysisSource(
+            track_id=1,
+            media_file_id=10,
+            path=Path("song.flac"),
+            relative_path="song.flac",
+            sha256="a" * 64,
+            duration_seconds=1.0,
+        )
+
+        enrichment = analyzer.analyze(source)
+
+        self.assertEqual(analyzer.music_extractor.calls, [str(source.path)])
+        self.assertEqual(
+            enrichment["music_extractor_summary"], fake_music_extractor_summary()
+        )
+        self.assertGreaterEqual(
+            enrichment["runtime"]["music_extractor_wall_seconds"], 0.0
+        )
+        self.assertIn("music_extractor_peak_rss_bytes", enrichment["runtime"])
+
     def test_native_essentia_logging_is_suppressed(self):
         fake_essentia = mock.Mock()
         fake_essentia.ENone = 0
@@ -894,6 +1037,67 @@ class EssentiaBatchTests(unittest.TestCase):
                 with self.assertRaises(batch.BatchError) as caught:
                     batch.validate_sidecar(invalid, source_sha256)
                 self.assertEqual(caught.exception.kind, "InvalidSidecar")
+
+    def test_music_extractor_summary_validation_is_optional_and_strict(self):
+        self.add_track(1)
+        report = batch.run_batch(
+            self.options(import_enabled=False), FakeAnalyzer(), FakeImporter()
+        )
+        sidecar = json.loads(Path(report["tracks"][0]["sidecar_path"]).read_text())
+        source_sha256 = sidecar["source"]["sha256"]
+        sidecar["music_extractor_summary"] = fake_music_extractor_summary()
+        batch.validate_sidecar(sidecar, source_sha256)
+
+        legacy = copy.deepcopy(sidecar)
+        del legacy["music_extractor_summary"]
+        batch.validate_sidecar(legacy, source_sha256)
+        legacy["music_extractor_summary"] = None
+        batch.validate_sidecar(legacy, source_sha256)
+
+        missing = copy.deepcopy(sidecar)
+        del missing["music_extractor_summary"]["lowlevel"]["mfcc"]["mean"]
+        wrong_type = copy.deepcopy(sidecar)
+        wrong_type["music_extractor_summary"]["rhythm"]["bpm"] = [120.0]
+        non_finite = copy.deepcopy(sidecar)
+        non_finite["music_extractor_summary"]["rhythm"]["danceability"] = math.nan
+        overflowing_integer = copy.deepcopy(sidecar)
+        overflowing_integer["music_extractor_summary"]["rhythm"]["bpm"] = 10**10000
+        oversized = copy.deepcopy(sidecar)
+        oversized["music_extractor_summary"]["padding"] = "x" * 204800
+        for name, invalid_summary in {
+            "missing": missing["music_extractor_summary"],
+            "wrong_type": wrong_type["music_extractor_summary"],
+            "non_finite": non_finite["music_extractor_summary"],
+            "overflowing_integer": overflowing_integer["music_extractor_summary"],
+            "oversized": oversized["music_extractor_summary"],
+        }.items():
+            with self.subTest(name=name):
+                invalid = copy.deepcopy(sidecar)
+                invalid["music_extractor_summary"] = invalid_summary
+                with self.assertRaises(batch.BatchError) as caught:
+                    batch.validate_sidecar(invalid, source_sha256)
+                self.assertEqual(caught.exception.kind, "InvalidSidecar")
+
+    def test_recorded_music_extractor_summary_matches_contract(self):
+        summary = json.loads(
+            (
+                ROOT
+                / "docs"
+                / "research"
+                / "essentia-spike"
+                / "music-extractor-summary.example.json"
+            ).read_text()
+        )
+
+        batch.validate_music_extractor_summary(summary)
+
+        def descriptor_count(value):
+            if isinstance(value, dict):
+                return sum(descriptor_count(item) for item in value.values())
+            return 1
+
+        self.assertEqual(descriptor_count(summary), 584)
+        self.assertEqual(len(batch.canonical_json(summary)), 106139)
 
     def test_generated_sidecar_matches_repository_json_schema(self):
         try:

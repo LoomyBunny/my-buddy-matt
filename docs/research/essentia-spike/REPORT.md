@@ -135,11 +135,15 @@ Use `<track-filename>.essentia.json`, written atomically and keyed by the **sour
 2. model names, versions, URLs, and hashes;
 3. all 87 label/index/score entries in metadata class order, multi-label semantics, frame count, aggregation, and the chosen threshold;
 4. the optional 1280-value `mean_embedding`, calculated as the arithmetic mean over embedding timestamps (missing/null remains backward-compatible and imports as SQL `NULL`);
-5. BPM/confidence, key/scale/strength, explicitly defined energy/RMS, and LUFS/LRA/true peak with the loudness algorithm named;
-6. wall time/peak RSS where available, plus structured warnings/errors and `null` for unavailable optional descriptors—never silently drop failed stages.
+5. the optional aggregate-only `music_extractor_summary`, with required MFCC/spectral/HPCP/rhythm paths and a 200 KiB compact-JSON bound (missing/null remains backward-compatible and imports as SQL `NULL`);
+6. BPM/confidence, key/scale/strength, explicitly defined energy/RMS, and LUFS/LRA/true peak with the loudness algorithm named;
+7. wall time/peak RSS where available and structured warnings/errors; legacy/partial sidecars use `null` for unavailable optional descriptors.
+
+For newly generated runner-v3 Enrichment, MusicExtractor is required: a stage failure rejects that Track's sidecar. Missing/null summary data is a legacy import compatibility path, not permission to silently omit a failed stage.
 
 - JSON Schema: [`sidecar-schema.json`](sidecar-schema.json)
 - Concrete valid example for this run, including all 87 scores: [`sidecar.example.json`](sidecar.example.json)
+- Recorded MusicExtractor output, size measurements, and approved ABBA timing evidence: [`music-extractor-summary-measurement.md`](music-extractor-summary-measurement.md), [`music-extractor-summary.example.json`](music-extractor-summary.example.json), and [`music-extractor-abba-report.json`](music-extractor-abba-report.json)
 - The example passes local `jsonschema` validation and structural checks for 87 unique, ordered labels and source-hash equality.
 
 **Recommendation:** proceed with a local-only sidecar spike using the pinned wheel/graph hashes and offline inference. Revalidate accuracy and runtime on a representative labeled set before relying on recommendations, and resolve the model-license discrepancy before any production distribution.
