@@ -126,6 +126,7 @@ fn weights() -> MixWeights {
         genre: 0.0,
         history: 0.0,
         sonic: 0.0,
+        embedding: 0.0,
         diversity: 0.0,
     }
 }

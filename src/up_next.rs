@@ -194,8 +194,8 @@ pub(super) fn fingerprint(value: &impl Serialize) -> Result<String> {
 }
 
 pub(super) fn weights_fingerprint(weights: &MixWeights) -> Result<String> {
-    // Prepared v2 lists use only the local base score. Sonic and diversity
-    // weights belong to request-specific Mix transitions, not this ordering.
+    // Prepared v2 lists use only the local base score. Sonic, embedding, and
+    // diversity weights belong to request-specific Mix transitions, not this ordering.
     fingerprint(&(weights.genre, weights.history))
 }
 
@@ -640,6 +640,7 @@ mod tests {
         let weights = MixWeights::default();
         let mut mix_transitions = weights.clone();
         mix_transitions.sonic += 0.1;
+        mix_transitions.embedding += 0.1;
         mix_transitions.diversity += 0.1;
         assert_eq!(
             weights_fingerprint(&weights).unwrap(),

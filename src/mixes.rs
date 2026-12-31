@@ -15,6 +15,8 @@ use crate::library::normalize_component;
 use crate::metadata_coverage::corrections::{self, CORRECTED_METADATA_POLICY_VERSION};
 
 const DEFAULT_MIX_SIZE: usize = 25;
+const MEAN_EMBEDDING_DIMENSIONS: usize = 1280;
+const MEAN_EMBEDDING_BYTES: usize = MEAN_EMBEDDING_DIMENSIONS * std::mem::size_of::<f32>();
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum MixKind {
@@ -85,11 +87,17 @@ impl MixKind {
     }
 }
 
+fn weight_is_zero(value: &f64) -> bool {
+    *value == 0.0
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MixWeights {
     pub genre: f64,
     pub history: f64,
     pub sonic: f64,
+    #[serde(default, skip_serializing_if = "weight_is_zero")]
+    pub embedding: f64,
     pub diversity: f64,
 }
 
@@ -99,6 +107,7 @@ impl Default for MixWeights {
             genre: 0.45,
             history: 0.35,
             sonic: 0.15,
+            embedding: 0.0,
             diversity: 0.05,
         }
     }
@@ -111,6 +120,7 @@ impl MixWeights {
             genre: env_weight("MIX_GENRE_WEIGHT", defaults.genre),
             history: env_weight("MIX_HISTORY_WEIGHT", defaults.history),
             sonic: env_weight("MIX_SONIC_WEIGHT", defaults.sonic),
+            embedding: env_weight("MIX_EMBEDDING_WEIGHT", defaults.embedding),
             diversity: env_weight("MIX_DIVERSITY_WEIGHT", defaults.diversity),
         }
     }
@@ -156,6 +166,8 @@ pub struct MixTrack {
     pub(crate) musical_key: Option<String>,
     pub(crate) energy: Option<f64>,
     pub(crate) lufs: Option<f64>,
+    pub(crate) mean_embedding: Option<Vec<f32>>,
+    pub(crate) embedding_model_sha256: Option<String>,
     pub(crate) all_full_listens: i64,
     pub(crate) full_listens_30: i64,
     pub(crate) full_listens_90: i64,
@@ -571,10 +583,11 @@ impl Default for MixCache {
 
 fn weights_cache_key(weights: &MixWeights) -> String {
     format!(
-        "{}:{}:{}:{}",
+        "{}:{}:{}:{}:{}",
         weights.genre.to_bits(),
         weights.history.to_bits(),
         weights.sonic.to_bits(),
+        weights.embedding.to_bits(),
         weights.diversity.to_bits()
     )
 }
@@ -594,6 +607,8 @@ struct CandidateRow {
     energy: Option<f64>,
     lufs: Option<f64>,
     genre_scores_json: Option<String>,
+    mean_embedding: Option<Vec<u8>>,
+    embedding_model_sha256: Option<String>,
     all_full_listens: i64,
     full_listens_30: i64,
     full_listens_90: i64,
@@ -767,7 +782,14 @@ async fn generate_candidate(
 
     // Load all available tracks, filter by eligibility in Rust so the
     // combined ranking score can influence pool membership.
-    let all_rows = load_candidate_rows(pool, user_id, &cutoff_30, &cutoff_90).await?;
+    let all_rows = load_candidate_rows(
+        pool,
+        user_id,
+        &cutoff_30,
+        &cutoff_90,
+        weights.embedding > 0.0,
+    )
+    .await?;
     let eligible_rows = all_rows
         .into_iter()
         .filter(|row| is_eligible(row, kind))
@@ -789,9 +811,8 @@ async fn generate_candidate(
     .await?;
 
     // Fill remaining slots with any available Tracks not already selected.
-    // With positive feedback, eligible and fill Tracks are ranked together so
-    // a like can affect the complete subsequent Mix rather than only storage.
-    // With no positive signal this preserves the original rank-then-fill path.
+    // Positive feedback or opt-in embedding similarity ranks eligible and fill
+    // Tracks together. With neither, preserve the original rank-then-fill path.
     let target_size = mix_size();
     let mut fill_tracks = Vec::new();
     if eligible_tracks.len() < target_size {
@@ -807,6 +828,7 @@ async fn generate_candidate(
             &cutoff_90,
             &exclude_ids,
             fill_count,
+            weights.embedding > 0.0,
         )
         .await?;
         fill_tracks = tracks_from_rows(pool, user_id, fill_rows)
@@ -815,7 +837,7 @@ async fn generate_candidate(
             .filter(|track| feedback.allows(track.id, &track.artist_ids))
             .collect();
     }
-    let tracks = if feedback.has_positive() {
+    let tracks = if feedback.has_positive() || weights.embedding != 0.0 {
         let mut combined = eligible_tracks;
         combined.extend(fill_tracks);
         rank_tracks(
@@ -867,6 +889,17 @@ async fn generate_candidate(
             "scanner_generation": correction.scan.scanner_generation.as_deref(),
         },
     });
+    if weights.embedding != 0.0 {
+        let embedding_models = load_embedding_models(pool).await?;
+        selection_inputs["embedding"] = json!({
+            "field": "mean_embedding",
+            "dimensions": MEAN_EMBEDDING_DIMENSIONS,
+            "similarity": "cosine scaled from [-1, 1] to [0, 1]",
+            "missing_value_policy": "neutral (0.5), never exclusionary",
+            "model_compatibility": "exact models.embedding.sha256 match; unknown or mismatched identities are neutral",
+            "models": embedding_models,
+        });
+    }
     if !feedback.is_empty() {
         selection_inputs["feedback"] = json!({
             "schema_version": feedback::FEEDBACK_SCHEMA_VERSION,
@@ -910,8 +943,15 @@ async fn load_candidate_rows(
     user_id: i64,
     cutoff_30: &str,
     cutoff_90: &str,
+    include_embeddings: bool,
 ) -> Result<Vec<CandidateRow>, MixError> {
-    let sql = "WITH play_stats AS (\
+    let embedding_columns = if include_embeddings {
+        "e.mean_embedding AS mean_embedding, json_extract(e.provenance_json, '$.models.embedding.sha256') AS embedding_model_sha256"
+    } else {
+        "NULL AS mean_embedding, NULL AS embedding_model_sha256"
+    };
+    let sql = format!(
+        "WITH play_stats AS (\
            SELECT track_id, \
              COUNT(*) AS all_full_listens, \
              SUM(CASE WHEN crossed_at >= ? THEN 1 ELSE 0 END) AS full_listens_30, \
@@ -924,6 +964,7 @@ async fn load_candidate_rows(
          SELECT t.id, t.title, t.duration_ms, t.album_id, a.title AS album_title, \
            ar.id AS album_artist_id, ar.name AS album_artist_name, t.genre AS legacy_genre, \
            e.bpm, e.musical_key, e.energy, e.lufs, e.genre_scores_json, \
+           {embedding_columns}, \
            COALESCE(ps.all_full_listens, 0) AS all_full_listens, \
            COALESCE(ps.full_listens_30, 0) AS full_listens_30, \
            COALESCE(ps.full_listens_90, 0) AS full_listens_90, \
@@ -935,8 +976,9 @@ async fn load_candidate_rows(
          LEFT JOIN play_stats ps ON ps.track_id = t.id \
          LEFT JOIN track_enrichment e ON e.track_id = t.id \
            AND e.source_media_file_id = t.preferred_media_file_id \
-         ORDER BY t.id";
-    sqlx::query_as::<_, CandidateRow>(sql)
+         ORDER BY t.id"
+    );
+    sqlx::query_as::<_, CandidateRow>(&sql)
         .bind(cutoff_30)
         .bind(cutoff_90)
         .bind(user_id)
@@ -966,7 +1008,13 @@ async fn load_fill_rows(
     cutoff_90: &str,
     exclude_ids: &[i64],
     limit: usize,
+    include_embeddings: bool,
 ) -> Result<Vec<CandidateRow>, MixError> {
+    let embedding_columns = if include_embeddings {
+        "e.mean_embedding AS mean_embedding, json_extract(e.provenance_json, '$.models.embedding.sha256') AS embedding_model_sha256"
+    } else {
+        "NULL AS mean_embedding, NULL AS embedding_model_sha256"
+    };
     if exclude_ids.is_empty() || limit == 0 {
         // No Track ID exclusions means every feedback-eligible Track can fill.
         let sql = format!(
@@ -983,6 +1031,7 @@ async fn load_fill_rows(
          SELECT t.id, t.title, t.duration_ms, t.album_id, a.title AS album_title, \
            ar.id AS album_artist_id, ar.name AS album_artist_name, t.genre AS legacy_genre, \
            e.bpm, e.musical_key, e.energy, e.lufs, e.genre_scores_json, \
+           {embedding_columns}, \
            COALESCE(ps.all_full_listens, 0) AS all_full_listens, \
            COALESCE(ps.full_listens_30, 0) AS full_listens_30, \
            COALESCE(ps.full_listens_90, 0) AS full_listens_90, \
@@ -1025,6 +1074,7 @@ async fn load_fill_rows(
          SELECT t.id, t.title, t.duration_ms, t.album_id, a.title AS album_title, \
            ar.id AS album_artist_id, ar.name AS album_artist_name, t.genre AS legacy_genre, \
            e.bpm, e.musical_key, e.energy, e.lufs, e.genre_scores_json, \
+           {embedding_columns}, \
            COALESCE(ps.all_full_listens, 0) AS all_full_listens, \
            COALESCE(ps.full_listens_30, 0) AS full_listens_30, \
            COALESCE(ps.full_listens_90, 0) AS full_listens_90, \
@@ -1073,6 +1123,24 @@ async fn tracks_from_rows(
     Ok(tracks)
 }
 
+fn decode_mean_embedding(bytes: Option<&[u8]>) -> Option<Vec<f32>> {
+    let bytes = bytes?;
+    if bytes.len() != MEAN_EMBEDDING_BYTES {
+        return None;
+    }
+    let (chunks, []) = bytes.as_chunks::<{ std::mem::size_of::<f32>() }>() else {
+        return None;
+    };
+    let embedding = chunks
+        .iter()
+        .map(|chunk| f32::from_le_bytes(*chunk))
+        .collect::<Vec<_>>();
+    embedding
+        .iter()
+        .all(|value| value.is_finite())
+        .then_some(embedding)
+}
+
 fn row_into_track(row: CandidateRow, relations: &HashMap<i64, Relations>) -> MixTrack {
     let empty = Relations::default();
     let relations = relations.get(&row.id).unwrap_or(&empty);
@@ -1108,6 +1176,7 @@ fn row_into_track(row: CandidateRow, relations: &HashMap<i64, Relations>) -> Mix
         genres.join(", ")
     };
     let score = row.saved_score.unwrap_or(0.0);
+    let mean_embedding = decode_mean_embedding(row.mean_embedding.as_deref());
     MixTrack {
         id: row.id,
         title: row.title,
@@ -1143,6 +1212,8 @@ fn row_into_track(row: CandidateRow, relations: &HashMap<i64, Relations>) -> Mix
         musical_key: row.musical_key,
         energy: row.energy,
         lufs: row.lufs,
+        mean_embedding,
+        embedding_model_sha256: row.embedding_model_sha256,
         all_full_listens: row.all_full_listens,
         full_listens_30: row.full_listens_30,
         full_listens_90: row.full_listens_90,
@@ -1265,6 +1336,23 @@ async fn load_analyzer_versions(pool: &SqlitePool) -> Result<Value, MixError> {
             .map(|(name, version, track_count)| {
                 json!({"name": name, "version": version, "track_count": track_count})
             })
+            .collect(),
+    ))
+}
+
+async fn load_embedding_models(pool: &SqlitePool) -> Result<Value, MixError> {
+    let rows = sqlx::query_as::<_, (Option<String>, i64)>(
+        "SELECT json_extract(provenance_json, '$.models.embedding.sha256') AS model_sha256, \
+            COUNT(*) AS track_count \
+         FROM track_enrichment WHERE mean_embedding IS NOT NULL \
+         GROUP BY model_sha256 ORDER BY model_sha256",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|error| internal(error, "failed to load embedding model provenance"))?;
+    Ok(Value::Array(
+        rows.into_iter()
+            .map(|(sha256, track_count)| json!({"sha256": sha256, "track_count": track_count}))
             .collect(),
     ))
 }
@@ -1513,6 +1601,76 @@ fn transition_score(previous: &MixTrack, candidate: &MixTrack) -> f64 {
     (bpm + key + energy + loudness) / 4.0
 }
 
+fn cosine_similarity(left: &[f32], right: &[f32]) -> Option<f64> {
+    if left.is_empty()
+        || left.len() != right.len()
+        || left
+            .iter()
+            .chain(right.iter())
+            .any(|value| !value.is_finite())
+    {
+        return None;
+    }
+
+    let mut dot = 0.0;
+    let mut dot_correction = 0.0;
+    let mut left_squared_norm = 0.0;
+    let mut right_squared_norm = 0.0;
+    for (left, right) in left.iter().zip(right) {
+        let left = f64::from(*left);
+        let right = f64::from(*right);
+        let product = left * right;
+        // Neumaier compensation retains small products that would otherwise
+        // be rounded away before a large canceling product arrives.
+        let next_dot = dot + product;
+        if dot.abs() >= product.abs() {
+            dot_correction += (dot - next_dot) + product;
+        } else {
+            dot_correction += (product - next_dot) + dot;
+        }
+        dot = next_dot;
+        left_squared_norm += left * left;
+        right_squared_norm += right * right;
+    }
+    let dot = dot + dot_correction;
+    if left_squared_norm == 0.0 || right_squared_norm == 0.0 {
+        return None;
+    }
+    // Avoid floating-point drift for the two mathematically exact extremes.
+    if left == right {
+        return Some(1.0);
+    }
+    if left.iter().zip(right).all(|(left, right)| *left == -*right) {
+        return Some(-1.0);
+    }
+
+    let similarity = dot / (left_squared_norm.sqrt() * right_squared_norm.sqrt());
+    if similarity.is_finite() {
+        Some(similarity.clamp(-1.0, 1.0))
+    } else {
+        None
+    }
+}
+
+fn embedding_similarity_score(previous: &MixTrack, candidate: &MixTrack) -> f64 {
+    match (&previous.mean_embedding, &candidate.mean_embedding) {
+        (Some(left), Some(right)) => {
+            match (
+                &previous.embedding_model_sha256,
+                &candidate.embedding_model_sha256,
+            ) {
+                (Some(left_model), Some(right_model))
+                    if !left_model.is_empty() && left_model == right_model =>
+                {
+                    cosine_similarity(left, right).map_or(0.5, |cosine| (cosine + 1.0) / 2.0)
+                }
+                _ => 0.5,
+            }
+        }
+        _ => 0.5,
+    }
+}
+
 fn key_compatibility(left: &str, right: &str) -> f64 {
     let left = left.trim().to_lowercase();
     let right = right.trim().to_lowercase();
@@ -1565,8 +1723,14 @@ fn anchored_ordering_score(
     base_score: f64,
     weights: &MixWeights,
 ) -> f64 {
-    base_score + weights.sonic * transition_score(previous, candidate)
-        - weights.diversity * diversity_penalty(previous, candidate)
+    let existing_score = base_score + weights.sonic * transition_score(previous, candidate)
+        - weights.diversity * diversity_penalty(previous, candidate);
+    if weights.embedding == 0.0 {
+        // Preserve the original expression bit-for-bit when the opt-in signal is off.
+        existing_score
+    } else {
+        existing_score + weights.embedding * embedding_similarity_score(previous, candidate)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1681,6 +1845,8 @@ pub(crate) async fn load_local_base_batch(
 ) -> Result<Vec<MixTrack>, MixError> {
     let cutoff_30 = (now - Duration::days(30)).to_rfc3339_opts(SecondsFormat::Millis, true);
     let cutoff_90 = (now - Duration::days(90)).to_rfc3339_opts(SecondsFormat::Millis, true);
+    // Prepared Up Next stores base scores only; do not read embedding BLOBs for
+    // request-specific anchored signals that this batch never evaluates.
     let sql = "WITH batch AS (\
          SELECT t.id \
          FROM tracks t \
@@ -1704,6 +1870,7 @@ pub(crate) async fn load_local_base_batch(
        SELECT t.id, t.title, t.duration_ms, t.album_id, a.title AS album_title, \
          ar.id AS album_artist_id, ar.name AS album_artist_name, t.genre AS legacy_genre, \
          e.bpm, e.musical_key, e.energy, e.lufs, e.genre_scores_json, \
+         NULL AS mean_embedding, NULL AS embedding_model_sha256, \
          COALESCE(ps.all_full_listens, 0) AS all_full_listens, \
          COALESCE(ps.full_listens_30, 0) AS full_listens_30, \
          COALESCE(ps.full_listens_90, 0) AS full_listens_90, \
@@ -1796,7 +1963,14 @@ pub async fn local_recommendations(
     let feedback = feedback::load_profile(pool, user_id)
         .await
         .map_err(|error| internal(error, "failed to load local recommendation feedback"))?;
-    let all_rows = load_candidate_rows(pool, user_id, &cutoff_30, &cutoff_90).await?;
+    let all_rows = load_candidate_rows(
+        pool,
+        user_id,
+        &cutoff_30,
+        &cutoff_90,
+        weights.embedding > 0.0,
+    )
+    .await?;
     let current_row = all_rows
         .iter()
         .find(|row| row.id == current_track_id)
@@ -2232,6 +2406,8 @@ pub async fn load_saved_mix(
                 musical_key: row.snapshot_musical_key,
                 energy: row.snapshot_energy,
                 lufs: row.snapshot_lufs,
+                mean_embedding: None,
+                embedding_model_sha256: None,
                 all_full_listens: 0,
                 full_listens_30: 0,
                 full_listens_90: 0,
@@ -2269,8 +2445,10 @@ pub async fn load_saved_mix(
 #[cfg(test)]
 mod tests {
     use super::{
-        GenreProfile, MixKind, MixTrack, MixWeights, diversity_penalty, key_compatibility,
-        local_history_score, rank_local_tracks, transition_score,
+        GenreProfile, MEAN_EMBEDDING_DIMENSIONS, MixKind, MixTrack, MixWeights,
+        anchored_ordering_score, cosine_similarity, decode_mean_embedding, diversity_penalty,
+        embedding_similarity_score, key_compatibility, local_history_score, rank_local_tracks,
+        transition_score, weights_cache_key,
     };
     use std::collections::HashMap;
 
@@ -2300,6 +2478,8 @@ mod tests {
             musical_key: Some("C major".to_string()),
             energy: Some(0.5),
             lufs: Some(-14.0),
+            mean_embedding: None,
+            embedding_model_sha256: Some("test-model".to_string()),
             all_full_listens: 0,
             full_listens_30: 0,
             full_listens_90: 0,
@@ -2321,6 +2501,130 @@ mod tests {
         right.energy = None;
         right.lufs = None;
         assert_eq!(transition_score(&left, &right), 0.5);
+    }
+
+    #[test]
+    fn cosine_similarity_has_exact_extremes_and_rejects_undefined_vectors() {
+        let vector = [1.0, 2.0, 3.0];
+        let opposite = [-1.0, -2.0, -3.0];
+        assert_eq!(cosine_similarity(&vector, &vector), Some(1.0));
+        assert_eq!(cosine_similarity(&vector, &opposite), Some(-1.0));
+        assert_eq!(cosine_similarity(&[1.0, 0.0], &[0.0, 1.0]), Some(0.0));
+        let large = 2_f32.powi(30);
+        let small = 2_f32.powi(-30);
+        assert_eq!(
+            cosine_similarity(&[large, small, large, small], &[1.0, 1.0, -1.0, -1.0],),
+            Some(0.0),
+            "compensated summation preserves canceling products of very different scales"
+        );
+        assert_eq!(cosine_similarity(&[0.0, 0.0], &[0.0, 0.0]), None);
+        assert_eq!(cosine_similarity(&[1.0], &[1.0, 2.0]), None);
+        assert_eq!(cosine_similarity(&[f32::NAN], &[1.0]), None);
+    }
+
+    #[test]
+    fn mean_embedding_blob_decoding_is_little_endian_and_validated() {
+        let values = (0..MEAN_EMBEDDING_DIMENSIONS)
+            .map(|index| index as f32 - 640.0)
+            .collect::<Vec<_>>();
+        let bytes = values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect::<Vec<_>>();
+        assert_eq!(decode_mean_embedding(Some(&bytes)), Some(values));
+
+        assert_eq!(decode_mean_embedding(Some(&bytes[..bytes.len() - 1])), None);
+        let mut non_finite = bytes;
+        non_finite[..4].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert_eq!(decode_mean_embedding(Some(&non_finite)), None);
+        assert_eq!(decode_mean_embedding(None), None);
+    }
+
+    #[test]
+    fn missing_zero_mismatched_embeddings_and_models_are_neutral() {
+        let mut previous = track(1, 1, vec![1]);
+        let mut candidate = track(2, 2, vec![2]);
+        assert_eq!(embedding_similarity_score(&previous, &candidate), 0.5);
+
+        previous.mean_embedding = Some(vec![1.0, 0.0]);
+        assert_eq!(embedding_similarity_score(&previous, &candidate), 0.5);
+        candidate.mean_embedding = Some(vec![0.0, 0.0]);
+        assert_eq!(embedding_similarity_score(&previous, &candidate), 0.5);
+        candidate.mean_embedding = Some(vec![1.0]);
+        assert_eq!(embedding_similarity_score(&previous, &candidate), 0.5);
+
+        candidate.mean_embedding = Some(vec![1.0, 0.0]);
+        assert_eq!(embedding_similarity_score(&previous, &candidate), 1.0);
+        candidate.mean_embedding = Some(vec![-1.0, 0.0]);
+        assert_eq!(embedding_similarity_score(&previous, &candidate), 0.0);
+        candidate.embedding_model_sha256 = Some("other-model".to_string());
+        assert_eq!(embedding_similarity_score(&previous, &candidate), 0.5);
+        candidate.embedding_model_sha256 = None;
+        assert_eq!(embedding_similarity_score(&previous, &candidate), 0.5);
+        previous.embedding_model_sha256 = Some(String::new());
+        candidate.embedding_model_sha256 = Some(String::new());
+        assert_eq!(embedding_similarity_score(&previous, &candidate), 0.5);
+    }
+
+    #[test]
+    fn zero_embedding_weight_preserves_the_existing_score_bit_for_bit() {
+        let mut previous = track(1, 1, vec![1]);
+        let mut candidate = track(2, 2, vec![2]);
+        previous.mean_embedding = Some(vec![1.0, 0.0]);
+        candidate.mean_embedding = Some(vec![-1.0, 0.0]);
+        let weights = MixWeights::default();
+        let base_score = 0.37;
+        let existing = base_score + weights.sonic * transition_score(&previous, &candidate)
+            - weights.diversity * diversity_penalty(&previous, &candidate);
+        assert_eq!(
+            anchored_ordering_score(&previous, &candidate, base_score, &weights).to_bits(),
+            existing.to_bits()
+        );
+    }
+
+    #[test]
+    fn embedding_weight_dominates_the_default_transition_signal() {
+        let profile = GenreProfile {
+            theme: "mixed".to_string(),
+            weights: HashMap::new(),
+        };
+        let mut anchor = track(99, 99, vec![99]);
+        anchor.mean_embedding = Some(vec![1.0, 0.0]);
+        let mut similar = track(2, 2, vec![2]);
+        similar.mean_embedding = Some(vec![1.0, 0.0]);
+        similar.bpm = Some(160.0);
+        let mut opposite = track(1, 1, vec![1]);
+        opposite.mean_embedding = Some(vec![-1.0, 0.0]);
+
+        let mut weights = MixWeights {
+            genre: 0.0,
+            history: 0.0,
+            sonic: 0.15,
+            embedding: 0.0,
+            diversity: 0.0,
+        };
+        let baseline = rank_local_tracks(
+            vec![similar.clone(), opposite.clone()],
+            &profile,
+            &weights,
+            chrono::Utc::now(),
+            &anchor,
+            &FeedbackProfile::default(),
+        );
+        assert_eq!(baseline[0].id, opposite.id);
+
+        weights.embedding = 1.0;
+        let ranked = rank_local_tracks(
+            vec![similar.clone(), opposite],
+            &profile,
+            &weights,
+            chrono::Utc::now(),
+            &anchor,
+            &FeedbackProfile::default(),
+        );
+        assert_eq!(ranked[0].id, similar.id);
+        let expected = 0.15 * transition_score(&anchor, &similar) + 1.0;
+        assert!((ranked[0].score - expected).abs() < 0.000_001);
     }
 
     #[test]
@@ -2374,6 +2678,7 @@ mod tests {
             genre: 0.0,
             history: 0.0,
             sonic: 1.0,
+            embedding: 0.0,
             diversity: 0.0,
         };
         let mut anchor = track(99, 99, vec![99]);
@@ -2413,7 +2718,51 @@ mod tests {
     fn weights_have_finite_defaults() {
         let weights = MixWeights::default();
         assert!(weights.genre > 0.0 && weights.history > 0.0 && weights.sonic > 0.0);
+        assert_eq!(weights.embedding, 0.0);
         assert_eq!(MixKind::ALL.len(), 4);
+    }
+
+    #[test]
+    fn zero_embedding_weight_preserves_legacy_weight_json() {
+        let weights = MixWeights::default();
+        let serialized = serde_json::to_value(&weights).unwrap();
+        assert_eq!(
+            serialized,
+            serde_json::json!({
+                "genre": 0.45,
+                "history": 0.35,
+                "sonic": 0.15,
+                "diversity": 0.05,
+            })
+        );
+        let legacy: MixWeights = serde_json::from_value(serialized).unwrap();
+        assert_eq!(legacy.embedding, 0.0);
+    }
+
+    #[test]
+    fn embedding_weight_changes_the_candidate_cache_key() {
+        let disabled = MixWeights::default();
+        let mut enabled = disabled.clone();
+        enabled.embedding = 1.0;
+        assert_ne!(weights_cache_key(&disabled), weights_cache_key(&enabled));
+    }
+
+    #[test]
+    fn embedding_weight_reads_its_environment_variable() {
+        let previous = std::env::var_os("MIX_EMBEDDING_WEIGHT");
+        // SAFETY: no other lib test reads or writes this variable, and the
+        // previous value is restored immediately after the single configuration read.
+        unsafe { std::env::set_var("MIX_EMBEDDING_WEIGHT", "1.0") };
+        let configured = MixWeights::from_env();
+        // SAFETY: restore the process environment changed by the block above.
+        unsafe {
+            match previous {
+                Some(value) => std::env::set_var("MIX_EMBEDDING_WEIGHT", value),
+                None => std::env::remove_var("MIX_EMBEDDING_WEIGHT"),
+            }
+        }
+        assert_eq!(configured.embedding, 1.0);
+        assert_eq!(MixWeights::default().embedding, 0.0);
     }
 }
 
