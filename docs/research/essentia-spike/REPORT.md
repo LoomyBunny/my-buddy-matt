@@ -134,8 +134,9 @@ Use `<track-filename>.essentia.json`, written atomically and keyed by the **sour
 1. source hash/duration and analyzer/runtime versions;
 2. model names, versions, URLs, and hashes;
 3. all 87 label/index/score entries in metadata class order, multi-label semantics, frame count, aggregation, and the chosen threshold;
-4. BPM/confidence, key/scale/strength, explicitly defined energy/RMS, and LUFS/LRA/true peak with the loudness algorithm named;
-5. wall time/peak RSS where available, plus structured warnings/errors and `null` for unavailable optional descriptors—never silently drop failed stages.
+4. the optional 1280-value `mean_embedding`, calculated as the arithmetic mean over embedding timestamps (missing/null remains backward-compatible and imports as SQL `NULL`);
+5. BPM/confidence, key/scale/strength, explicitly defined energy/RMS, and LUFS/LRA/true peak with the loudness algorithm named;
+6. wall time/peak RSS where available, plus structured warnings/errors and `null` for unavailable optional descriptors—never silently drop failed stages.
 
 - JSON Schema: [`sidecar-schema.json`](sidecar-schema.json)
 - Concrete valid example for this run, including all 87 scores: [`sidecar.example.json`](sidecar.example.json)

@@ -6,6 +6,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
 import io
 import json
+import math
 from pathlib import Path
 import shutil
 import sqlite3
@@ -24,6 +25,60 @@ assert SPEC is not None and SPEC.loader is not None
 batch = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = batch
 SPEC.loader.exec_module(batch)
+
+
+class FakeArray:
+    def __init__(self, values):
+        self.values = values
+
+    @property
+    def ndim(self):
+        return 2 if self.values and isinstance(self.values[0], list) else 1
+
+    @property
+    def shape(self):
+        if self.ndim == 2:
+            return (len(self.values), len(self.values[0]) if self.values else 0)
+        return (len(self.values),)
+
+    def mean(self, axis, dtype=None):
+        assert axis == 0
+        return FakeArray(
+            [
+                math.fsum(row[column] for row in self.values) / len(self.values)
+                for column in range(self.shape[1])
+            ]
+        )
+
+    def all(self):
+        def flattened(values):
+            for value in values:
+                if isinstance(value, list):
+                    yield from flattened(value)
+                else:
+                    yield value
+
+        return all(flattened(self.values))
+
+    def tolist(self):
+        return self.values
+
+
+class FakeNumpy:
+    float32 = object()
+
+    @staticmethod
+    def asarray(values, dtype=None):
+        return values if isinstance(values, FakeArray) else FakeArray(values)
+
+    @staticmethod
+    def isfinite(values):
+        def finite(value):
+            if isinstance(value, list):
+                return [finite(item) for item in value]
+            return math.isfinite(value)
+
+        return FakeArray(finite(values.values))
 
 
 class FakeAnalyzer:
@@ -99,6 +154,9 @@ class FakeAnalyzer:
                 "runtime": "fake analyzer; no Essentia imports",
             },
             "models": copy.deepcopy(batch.MODEL_PROVENANCE),
+            "mean_embedding": [
+                float(index) for index in range(batch.EMBEDDING_DIMENSIONS)
+            ],
             "genres": {
                 "type": "multi-label",
                 "aggregation": "fake arithmetic mean",
@@ -358,6 +416,10 @@ class EssentiaBatchTests(unittest.TestCase):
             sidecar["source"]["sha256"], batch.sha256_file(alternate_path)
         )
         self.assertEqual(len(sidecar["genres"]["scores"]), 87)
+        self.assertEqual(
+            len(sidecar["mean_embedding"]), batch.EMBEDDING_DIMENSIONS
+        )
+        self.assertEqual(sidecar["mean_embedding"][:3], [0.0, 1.0, 2.0])
         self.assertEqual(sidecar["analyzer"]["name"], "essentia")
         self.assertEqual(sidecar["analyzer"]["version"], "fake-1")
         self.assertEqual(
@@ -736,6 +798,39 @@ class EssentiaBatchTests(unittest.TestCase):
             self.assertEqual(batch.main(argv), 0)
             self.assertIn("no unscanned", output.getvalue())
 
+    def test_mean_embedding_is_the_arithmetic_mean_of_every_frame(self):
+        matrix = FakeArray(
+            [
+                [float(column) for column in range(batch.EMBEDDING_DIMENSIONS)],
+                [
+                    float(column + 2)
+                    for column in range(batch.EMBEDDING_DIMENSIONS)
+                ],
+            ]
+        )
+
+        mean = batch.compute_mean_embedding(matrix, FakeNumpy())
+
+        self.assertEqual(len(mean), batch.EMBEDDING_DIMENSIONS)
+        self.assertEqual(
+            mean,
+            [
+                float(column + 1)
+                for column in range(batch.EMBEDDING_DIMENSIONS)
+            ],
+        )
+
+    def test_mean_embedding_rejects_wrong_shapes_and_non_finite_values(self):
+        with self.assertRaisesRegex(RuntimeError, "unexpected embedding shape"):
+            batch.compute_mean_embedding(
+                FakeArray([[0.0] * (batch.EMBEDDING_DIMENSIONS - 1)]),
+                FakeNumpy(),
+            )
+        non_finite = [[0.0] * batch.EMBEDDING_DIMENSIONS]
+        non_finite[0][0] = math.nan
+        with self.assertRaisesRegex(RuntimeError, "non-finite"):
+            batch.compute_mean_embedding(FakeArray(non_finite), FakeNumpy())
+
     def test_native_essentia_logging_is_suppressed(self):
         fake_essentia = mock.Mock()
         fake_essentia.ENone = 0
@@ -769,6 +864,36 @@ class EssentiaBatchTests(unittest.TestCase):
         self.assertTrue(all(path.stat().st_size <= 1024 for path in logs))
         self.assertIn("Track 99", log_path.read_text())
         self.assertEqual(batch.LOGGER.handlers, [])
+
+    def test_mean_embedding_sidecar_validation_is_optional_and_strict(self):
+        self.add_track(1)
+        report = batch.run_batch(
+            self.options(import_enabled=False), FakeAnalyzer(), FakeImporter()
+        )
+        sidecar = json.loads(Path(report["tracks"][0]["sidecar_path"]).read_text())
+        source_sha256 = sidecar["source"]["sha256"]
+
+        legacy = copy.deepcopy(sidecar)
+        del legacy["mean_embedding"]
+        batch.validate_sidecar(legacy, source_sha256)
+        legacy["mean_embedding"] = None
+        batch.validate_sidecar(legacy, source_sha256)
+
+        cases = {
+            "short": [0.0] * (batch.EMBEDDING_DIMENSIONS - 1),
+            "long": [0.0] * (batch.EMBEDDING_DIMENSIONS + 1),
+            "boolean": [True] + [0.0] * (batch.EMBEDDING_DIMENSIONS - 1),
+            "non_numeric": ["bad"]
+            + [0.0] * (batch.EMBEDDING_DIMENSIONS - 1),
+            "object": {},
+        }
+        for name, value in cases.items():
+            with self.subTest(name=name):
+                invalid = copy.deepcopy(sidecar)
+                invalid["mean_embedding"] = value
+                with self.assertRaises(batch.BatchError) as caught:
+                    batch.validate_sidecar(invalid, source_sha256)
+                self.assertEqual(caught.exception.kind, "InvalidSidecar")
 
     def test_generated_sidecar_matches_repository_json_schema(self):
         try:

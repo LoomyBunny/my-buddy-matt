@@ -53,6 +53,13 @@
       }
     },
     "status": { "enum": ["ok", "partial", "failed"] },
+    "mean_embedding": {
+      "type": ["array", "null"],
+      "minItems": 1280,
+      "maxItems": 1280,
+      "items": { "type": "number" },
+      "description": "Optional arithmetic mean of the Discogs-EffNet embedding timestamps. The importer stores exactly 1280 finite values as a 5120-byte little-endian float32 BLOB; missing or null values remain NULL."
+    },
     "genres": {
       "type": "object",
       "additionalProperties": false,

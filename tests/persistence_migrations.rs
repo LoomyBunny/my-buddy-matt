@@ -6,10 +6,11 @@ use sqlx::{Row, SqlitePool};
 use tempfile::tempdir;
 
 /// Reviewed migration ledger. Version 18 is deliberately absent: that number
-/// is reserved for the enrichment-queue workstream (HANDOFF.md workstream H),
-/// and 0019 is the reviewed anchor-aware Up Next migration (#31).
+/// is reserved for the enrichment-queue workstream (HANDOFF.md workstream H).
+/// 0019 is the reviewed anchor-aware Up Next migration (#31), and 0020 adds
+/// the optional mean embedding (#34).
 const EXPECTED_MIGRATION_VERSIONS: &[i64] = &[
-    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 19,
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 19, 20,
 ];
 const CURRENT_APPLICATION_TABLES: &[&str] = &[
     "albums",
@@ -198,6 +199,13 @@ fn assert_current_schema_sql(snapshot: &Snapshot) {
     ] {
         assert_schema_fragment(snapshot, "index", name, "recommendation_feedback", fragment);
     }
+    assert_schema_fragment(
+        snapshot,
+        "table",
+        "track_enrichment",
+        "track_enrichment",
+        "mean_embedding BLOB CHECK (mean_embedding IS NULL OR length(mean_embedding) = 5120)",
+    );
     // Reviewed anchor-aware Up Next objects (#31, migration 0019).
     for (name, fragment) in [
         (
@@ -523,11 +531,29 @@ async fn upgrade_0015_to_current_preserves_all_existing_rows_then_is_idempotent(
         .map(|row| (schema_key(row), row))
         .collect::<BTreeMap<_, _>>();
     for (key, row) in &before_schema {
-        assert_eq!(
-            upgraded_schema.get(key).copied(),
-            Some(*row),
-            "existing schema SQL changed for {key:?}"
-        );
+        let upgraded_row = upgraded_schema.get(key).copied().unwrap_or_else(|| {
+            panic!("existing schema object disappeared during upgrade: {key:?}")
+        });
+        if key.1 == "track_enrichment" && key.0 == "table" {
+            // Migration 0020 is the sole reviewed change to an existing table:
+            // one nullable column appended without altering any older column.
+            let old_sql = schema_sql(row);
+            // SQLite formats ADD COLUMN with a newline before the comma;
+            // normalize that formatting only for this reviewed comparison.
+            let upgraded_sql = schema_sql(upgraded_row).replace(" ,", ",");
+            assert_eq!(upgraded_sql.matches("mean_embedding BLOB").count(), 1);
+            assert_eq!(
+                upgraded_sql.replace(", mean_embedding BLOB CHECK (mean_embedding IS NULL OR length(mean_embedding) = 5120)", ""),
+                old_sql,
+                "migration 0020 changed more than the reviewed mean_embedding column"
+            );
+        } else {
+            assert_eq!(
+                Some(upgraded_row),
+                Some(*row),
+                "existing schema SQL changed for {key:?}"
+            );
+        }
     }
     let new_schema_keys = upgraded_schema
         .keys()
@@ -546,11 +572,31 @@ async fn upgrade_0015_to_current_preserves_all_existing_rows_then_is_idempotent(
         if table == "_sqlx_migrations" {
             continue;
         }
-        assert_eq!(
-            upgraded.tables.get(table),
-            Some(rows),
-            "0015 -> current changed existing table {table}"
-        );
+        let upgraded_rows = upgraded
+            .tables
+            .get(table)
+            .unwrap_or_else(|| panic!("existing table disappeared during upgrade: {table}"));
+        if table == "track_enrichment" {
+            assert_eq!(upgraded_rows.len(), rows.len());
+            for (old_row, upgraded_row) in rows.iter().zip(upgraded_rows) {
+                assert_eq!(
+                    &upgraded_row[..old_row.len()],
+                    old_row.as_slice(),
+                    "migration 0020 changed a pre-existing track_enrichment value"
+                );
+                assert_eq!(
+                    &upgraded_row[old_row.len()..],
+                    &["null".to_string(), "NULL".to_string()],
+                    "existing enrichment must gain a NULL mean_embedding"
+                );
+            }
+        } else {
+            assert_eq!(
+                Some(upgraded_rows),
+                Some(rows),
+                "0015 -> current changed existing table {table}"
+            );
+        }
     }
     let new_tables = upgraded
         .tables
@@ -568,8 +614,8 @@ async fn upgrade_0015_to_current_preserves_all_existing_rows_then_is_idempotent(
     }
     let before_ledger = &before.tables["_sqlx_migrations"];
     let upgraded_ledger = &upgraded.tables["_sqlx_migrations"];
-    // 0016, 0017, and 0019 follow the 0015 baseline; 0018 remains reserved.
-    assert_eq!(upgraded_ledger.len(), before_ledger.len() + 3);
+    // 0016, 0017, 0019, and 0020 follow the 0015 baseline; 0018 remains reserved.
+    assert_eq!(upgraded_ledger.len(), before_ledger.len() + 4);
     assert_eq!(
         &upgraded_ledger[..before_ledger.len()],
         before_ledger.as_slice(),
